@@ -100,7 +100,7 @@ describe("renderExample", () => {
 });
 
 describe("line-break safety", () => {
-  const SEPS: [string, string][] = [["LS", "\u2028"], ["PS", "\u2029"], ["NEL", "\u0085"], ["VT", "\v"], ["FF", "\f"], ["NUL", "\0"], ["CR", "\r"]];
+  const SEPS: [string, string][] = [["LS", "\u2028"], ["PS", "\u2029"], ["NEL", "\u0085"], ["VT", "\v"], ["FF", "\f"], ["NUL", "\0"], ["CR", "\r"], ["FS", "\x1c"], ["GS", "\x1d"], ["RS", "\x1e"], ["US", "\x1f"]];
   const base = { required: false, managed: false, unknownDecorators: [] };
   for (const [name, ch] of SEPS) {
     it(`a description or @example containing ${name} yields exactly the schema keys`, () => {
