@@ -14,7 +14,7 @@ import { parseEnvSpecDotEnvFile } from "@env-spec/parser";
 import { PathNotAllowedError, gitignoreWarnings, resolveAllowedPath, type Project } from "./project.js";
 import { encodeValue } from "./quoting.js";
 import { scanCodeForKeys } from "./scan.js";
-import { ITEM_DECORATORS, loadSchema, schemaHeaderIssues, stripBom } from "./schema.js";
+import { ITEM_DECORATORS, isPrintableValueFileDecorator, loadSchema, schemaHeaderIssues, stripBom } from "./schema.js";
 import { ValueFileError, label, listEnvWithNotes, readValues, valueLayerUnknownDecorators } from "./status.js";
 
 export interface CheckReport {
@@ -38,7 +38,7 @@ export interface CheckReport {
   unknownDecorators: string[];
   /** Schema header problems (decorator names only) that leave defaults at sensitive: misspelled, item-only or detached decorators. */
   headerDecoratorIssues: string[];
-  /** Unknown decorators in value files on entries that are NOT listed (withheld names): a count, never a name. */
+  /** Unknown decorators in value files that are not shown (not a short near-miss of a built-in, or on a withheld key): a count, never a name. */
   hiddenUnknownDecorators: number;
   /** Sensitive keys whose value falls in a short length bucket. The KEY only, never a length. */
   shortSecrets: string[];
@@ -169,7 +169,7 @@ export function runCheck(project: Project): CheckReport {
     r.exampleOutOfDate = example.size !== schemaKeys.size || [...schemaKeys].some((k) => !example.has(k));
   }
 
-  r.gitignoreWarnings = gitignoreWarnings(project);
+  r.gitignoreWarnings = gitignoreWarnings(project, label); // env-specific file names are never printed
   r.exportLines = filesWithExportLines(project, r.cannotVerify);
 
   // Everything below derives from values: all of it or none of it.
@@ -194,11 +194,14 @@ export function runCheck(project: Project): CheckReport {
     return r;
   }
 
-  // Unknown decorators in applied value files: the key is named only when listEnvWithNotes lists it.
+  // Unknown decorators in applied value files. A value file holds secrets and a decorator name is any identifier,
+  // so a pasted token fits: name it only when it is a short near-miss of a built-in item decorator AND its key is
+  // one listEnvWithNotes lists. Everything else is counted, never named (neither the decorator nor the key).
   const listed = new Set(entries.map((e) => e.key));
   const fromValues = valueLayerUnknownDecorators(project);
-  r.unknownDecorators = sorted([...r.unknownDecorators, ...fromValues.filter((u) => listed.has(u.key)).map((u) => `${u.key} @${printable(u.name)}`)]);
-  r.hiddenUnknownDecorators = fromValues.filter((u) => !listed.has(u.key)).length;
+  const shown = (u: { key: string; name: string }) => listed.has(u.key) && isPrintableValueFileDecorator(u.name);
+  r.unknownDecorators = sorted([...r.unknownDecorators, ...fromValues.filter(shown).map((u) => `${u.key} @${printable(u.name)}`)]);
+  r.hiddenUnknownDecorators = fromValues.filter((u) => !shown(u)).length;
   r.missingValue = sorted(entries.filter((e) => !e.undeclared && e.required && e.masked.state === "unset").map((e) => e.key));
   r.invalidValue = sorted(entries.filter((e) => !e.sensitive && e.valid === false).map((e) => e.key));
   r.undeclaredInValues = sorted(entries.filter((e) => e.undeclared).map((e) => e.key));
@@ -228,7 +231,7 @@ export function formatCheck(r: CheckReport): string {
     lines.push(`unknown decorator: ${d} (a misspelled marker: the key is treated as sensitive)`);
   }
   for (const h of r.headerDecoratorIssues) lines.push(`schema header: ${h}; the defaults stay sensitive`);
-  if (r.hiddenUnknownDecorators > 0) lines.push(`${r.hiddenUnknownDecorators} unknown decorators on entries not listed here (names withheld)`);
+  if (r.hiddenUnknownDecorators > 0) lines.push(`${r.hiddenUnknownDecorators} unknown decorators in value files (names withheld; the keys are treated as sensitive)`);
   for (const k of r.shortSecrets) lines.push(`short secret: ${k}`);
   if (r.parserSensitive.length > 0) lines.push(...r.parserSensitive.map((k) => `docker run may misread the value of: ${k}`));
   if (r.secretParserWarnings > 0) {

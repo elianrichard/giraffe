@@ -166,8 +166,9 @@ function gitEnv(): NodeJS.ProcessEnv {
  * One warning per value file git does not ignore (it may hold secrets and could be committed).
  * Uses `git check-ignore` (exit 0 ignored, 1 not ignored). If git is missing, the root is not a repo,
  * or anything else goes wrong, returns a single "cannot verify" warning. Never throws.
+ * `display` maps a file name to the text shown (check passes status's `label`, so env-specific names are never printed).
  */
-export function gitignoreWarnings(project: Project): string[] {
+export function gitignoreWarnings(project: Project, display: (name: string) => string = (n) => n): string[] {
   try {
     const warnings: string[] = [];
     for (const name of project.valueFiles) {
@@ -183,7 +184,7 @@ export function gitignoreWarnings(project: Project): string[] {
           return ["Cannot verify .gitignore coverage of the value files (git timed out)."];
         }
         if ((e as { status?: number }).status === 1) {
-          warnings.push(`${name} is not ignored by git: it may hold secrets and could be committed.`);
+          warnings.push(`${display(name)} is not ignored by git: it may hold secrets and could be committed.`);
         } else {
           return ["Cannot verify .gitignore coverage of the value files (git unavailable or not a git repository)."];
         }

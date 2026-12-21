@@ -417,7 +417,7 @@ describe("fix round 1", () => {
     expect(text).not.toContain(name);
     expect(text).not.toContain("@weird");
     expect(r.hiddenUnknownDecorators).toBe(1);
-    expect(formatCheck(r)).toContain("1 unknown decorators on entries not listed here (names withheld)");
+    expect(formatCheck(r)).toContain("1 unknown decorators in value files (names withheld; the keys are treated as sensitive)");
   });
 
   it("reports a misspelled schema header decorator", () => {
@@ -519,3 +519,101 @@ describe("fix round 3: export detection is linear", () => {
   });
 });
 
+
+describe("fix round 4: value-file decorator names are never printed unless they are short near-misses", () => {
+  const TOKENS = [
+    "ghp_Zq8wX3mK7vT2pL9rB4nC6yH1jD5fG0sA8eQw", // ghp_ + 36 alphanumerics
+    "sk_live_51HqZr7XkP2mWv9TbN4cJ8dYf",
+    "AKIAZQ7XK2MW9TBN4CJ8",
+  ];
+  const SCHEMA = "# @required\nAPI_KEY=\n";
+  const BASE = { ".env.schema": SCHEMA, "src/a.ts": "process.env.API_KEY\n", ".env.example": "API_KEY=\n" };
+  const COUNT_LINE = "- 1 unknown decorators in value files (names withheld; the keys are treated as sensitive)";
+  const cmd = async () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCheckCommand(dir, [], { out: (s) => out.push(s), err: (s) => err.push(s) });
+    return { code, text: [...out, ...err].join("\n") };
+  };
+
+  /** Every 6-character window of `s`: none may appear anywhere in the output. */
+  function expectNoPieceOf(s: string, text: string): void {
+    for (let i = 0; i + 6 <= s.length; i++) expect(text, `window ${s.slice(i, i + 6)}`).not.toContain(s.slice(i, i + 6));
+  }
+
+  for (const file of [".env", ".env.local"]) {
+    for (const token of TOKENS) {
+      it(`a token-shaped decorator on a listed key in ${file} is counted, never named (${token.slice(0, 4)}...)`, async () => {
+        const files: Record<string, string> = { ...BASE, ".env": "API_KEY=abc\n" };
+        files[file] = `# @${token}\nAPI_KEY=abcdefghijklmnopqrstuvwxyz\n`;
+        const r = runCheck(project(files));
+        expect(r.cannotVerify).toEqual([]); // the parser accepted the name: the absence below is not vacuous
+        expect(r.hiddenUnknownDecorators).toBe(1);
+        expect(r.unknownDecorators).toEqual([]);
+        const formatted = formatCheck(r);
+        expect(formatted.split("\n")).toContain(COUNT_LINE);
+        expectNoPieceOf(token, formatted);
+        expectNoPieceOf(token, JSON.stringify(r));
+        const { code, text } = await cmd();
+        expect(code).toBe(1);
+        expect(text).toContain(COUNT_LINE);
+        expectNoPieceOf(token, text);
+      });
+    }
+  }
+
+  it("a near-miss of a built-in on a listed key is still named, in .env and in .env.local", () => {
+    const r = runCheck(project({ ...BASE, ".env": "# @sensitve=false\nAPI_KEY=abcdefghijklmnopqrstuvwxyz\n", ".env.local": "# @Sensitive\n# @sensitiv\nAPI_KEY=abcdefghijklmnopqrstuvwxyz\n" }));
+    expect(r.cannotVerify).toEqual([]);
+    expect(r.unknownDecorators).toEqual(["API_KEY @Sensitive", "API_KEY @sensitiv", "API_KEY @sensitve"]);
+    expect(r.hiddenUnknownDecorators).toBe(0);
+    expect(formatCheck(r)).toContain("- unknown decorator: API_KEY @sensitve (a misspelled marker: the key is treated as sensitive)");
+  });
+
+  it("a name far from every built-in, or too long, is counted even on a listed key", () => {
+    const r = runCheck(project({ ...BASE, ".env": "# @weird\n# @sensitiveSensitive\nAPI_KEY=abcdefghijklmnopqrstuvwxyz\n" }));
+    expect(r.cannotVerify).toEqual([]);
+    expect(r.unknownDecorators).toEqual([]);
+    expect(r.hiddenUnknownDecorators).toBe(2);
+    const text = formatCheck(r) + JSON.stringify(r);
+    expect(text).not.toContain("weird");
+    expect(text).not.toContain("sensitiveSensitive");
+  });
+
+  it("a token-shaped decorator on a withheld token-shaped undeclared key names neither", () => {
+    const key = "Xq9TokenBody7zQwErT";
+    const token = TOKENS[0]!;
+    const r = runCheck(project({ ...BASE, ".env": `API_KEY=abcdefghijklmnopqrstuvwxyz\n# @${token}\n${key}==\n` }));
+    expect(r.cannotVerify).toEqual([]);
+    expect(r.hiddenUnknownDecorators).toBe(1);
+    const formatted = formatCheck(r);
+    expect(formatted.split("\n")).toContain(COUNT_LINE);
+    for (const text of [formatted, JSON.stringify(r)]) {
+      expectNoPieceOf(token, text);
+      expectNoPieceOf(key, text);
+    }
+  });
+
+  it("a near-miss on a withheld key is counted, not named", () => {
+    const key = "Xq9TokenBody7zQwErT";
+    const r = runCheck(project({ ...BASE, ".env": `API_KEY=abcdefghijklmnopqrstuvwxyz\n# @sensitve\n${key}==\n` }));
+    expect(r.cannotVerify).toEqual([]);
+    expect(r.unknownDecorators).toEqual([]);
+    expect(r.hiddenUnknownDecorators).toBe(1);
+    expectNoPieceOf(key, formatCheck(r) + JSON.stringify(r));
+  });
+
+  it("schema-file unknown decorators keep being named (the schema holds no secrets)", () => {
+    const r = runCheck(project({ ".env.schema": "# @sensitve=false\nA=\n\n# @Sensitive\nB=\n", "src/a.ts": "process.env.A; process.env.B\n", ".env.example": "A=\nB=\n", ".env": "A=1\nB=2\n" }));
+    expect(r.unknownDecorators).toEqual(["A @sensitve", "B @Sensitive"]);
+    expect(formatCheck(r)).toContain("- unknown decorator: A @sensitve (a misspelled marker: the key is treated as sensitive)");
+  });
+
+  it("gitignore warnings never print an environment-specific file name", () => {
+    project({ ...BASE, ".env": "API_KEY=abcdefghijklmnopqrstuvwxyz\n", ".env.zqprodenv": "API_KEY=x\n" });
+    fs.writeFileSync(path.join(dir, ".gitignore"), ".env\n");
+    const r = runCheck(findProject(dir));
+    expect(r.gitignoreWarnings).toEqual(["an environment-specific value file is not ignored by git: it may hold secrets and could be committed."]);
+    expect(formatCheck(r) + JSON.stringify(r)).not.toContain("zqprodenv");
+  });
+});

@@ -163,6 +163,25 @@ function editDistance(a: string, b: string): number {
   return prev[b.length]!;
 }
 
+/** True when `name` is within the typo distance of a known name, ignoring case (1 edit, 2 for names of 8+ characters). */
+function nearMissOf(name: string, known: Iterable<string>): boolean {
+  const lower = name.toLowerCase();
+  const limit = name.length >= 8 ? 2 : 1;
+  for (const k of known) if (editDistance(k.toLowerCase(), lower) <= limit) return true;
+  return false;
+}
+
+const MAX_ITEM_DECORATOR_LEN = Math.max(...[...ITEM_DECORATORS].map((n) => n.length));
+
+/**
+ * True when a decorator name may be SHOWN although it came from a value file (which holds secrets, so any
+ * identifier after `@` could be a pasted token): only a short near-miss of a built-in item decorator
+ * (`@sensitve`, `@Sensitive`), never longer than the longest built-in name + 2. Anything else is counted, not named.
+ */
+export function isPrintableValueFileDecorator(name: string): boolean {
+  return name.length <= MAX_ITEM_DECORATOR_LEN + 2 && /^[A-Za-z][A-Za-z0-9_-]*$/.test(name) && nearMissOf(name, ITEM_DECORATORS);
+}
+
 /**
  * Header problems that silently leave the schema's defaults at "sensitive" (decorator NAMES only, never values):
  * an item-only decorator in the root header or any decorator in a detached comment block (varlock rejects the
@@ -176,7 +195,7 @@ export function schemaHeaderIssues(bytes: Uint8Array): string[] {
   for (const b of file.orphanCommentBlocks) for (const d of b.decoratorsArray) out.push(`@${d.name} (in a comment block detached from any item)`);
   for (const d of file.decoratorsArray) {
     if (ITEM_ONLY_LOWER.has(d.name.toLowerCase())) out.push(`@${d.name} (an item decorator in the schema header)`);
-    else if (!ROOT_DECORATORS.includes(d.name) && ROOT_DECORATORS.some((r) => editDistance(r.toLowerCase(), d.name.toLowerCase()) <= (d.name.length >= 8 ? 2 : 1))) {
+    else if (!ROOT_DECORATORS.includes(d.name) && nearMissOf(d.name, ROOT_DECORATORS)) {
       out.push(`@${d.name} (not a recognised header decorator)`);
     }
   }
