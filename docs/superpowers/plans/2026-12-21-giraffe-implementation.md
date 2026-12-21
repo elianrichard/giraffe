@@ -46,23 +46,23 @@ The inputs most likely to bite a user that the spec implies but does not spell o
 package.json  tsconfig.json  vitest.config.ts  .gitignore
 src/cli/index.ts            command registry + dispatch, --version
 src/cli/{init,check,example,ui,mcp,set}.ts
-src/core/atomicWrite.ts     atomicWriteFile
-src/core/lineEditor.ts      byte-level key/value line edits
+src/core/atomic-write.ts     atomicWriteFile
+src/core/line-editor.ts      byte-level key/value line edits
 src/core/quoting.ts         encodeValue + consumer warnings
 src/core/schema.ts          read-only loadSchema via @env-spec/parser
-src/core/guardedWrite.ts    write with unintended-change guard
+src/core/guarded-write.ts    write with unintended-change guard
 src/core/project.ts         findProject, resolveAllowedPath, gitignoreWarnings
 src/core/mask.ts            maskValue, redact
 src/core/status.ts          listEnv (masked entries, validity)
 src/core/scan.ts            code scan for env key usage
 src/core/check.ts           runCheck, formatCheck
 src/core/example.ts         renderExample, writeExample
-src/core/schemaEdit.ts      SchemaChange, classifyChange, submit/approve/undo, change log
-src/core/dockerParity.ts    runParity
+src/core/schema-edit.ts      SchemaChange, classifyChange, submit/approve/undo, change log
+src/core/docker-parity.ts    runParity
 src/ui/{server,requests}.ts  hardened server, request store
 src/ui/public/{index.html,app.js,app.css}
 src/mcp/server.ts           MCP tools
-src/agent/claudeSetup.ts    Claude Code settings plan/apply/verify
+src/agent/claude-setup.ts    Claude Code settings plan/apply/verify
 test/                       mirrors src/, plus test/fixtures/
 .github/workflows/{ci,release,scorecard}.yml   .github/{dependabot.yml,ISSUE_TEMPLATE/*,pull_request_template.md}
 README.md LICENSE NOTICE SECURITY.md CODE_OF_CONDUCT.md CONTRIBUTING.md SUPPORT.md CHANGELOG.md
@@ -87,25 +87,25 @@ bench/                      benchmark harness and fixture generator (Task 18)
 
 ### Task 2: Atomic file write
 
-**Files:** Create `src/core/atomicWrite.ts`; Test `test/core/atomicWrite.test.ts`.
+**Files:** Create `src/core/atomic-write.ts`; Test `test/core/atomic-write.test.ts`.
 
 **Interfaces:** Produces `export function atomicWriteFile(path: string, data: Uint8Array, mode = 0o600): void`.
 
 - [ ] **Step 1: Failing tests:** `writes data and sets mode 0600`; `leaves no temp file after success`; `existing file untouched and temp removed when rename fails` (make the target a directory); `refuses to follow an existing temp path` (pre-create it; expect a retry with a new random name, not an overwrite).
-- [ ] **Step 2: Run** `npx vitest run test/core/atomicWrite.test.ts` — expect FAIL.
+- [ ] **Step 2: Run** `npx vitest run test/core/atomic-write.test.ts` — expect FAIL.
 - [ ] **Step 3: Implement:** temp name `.<basename>.<random>.tmp` in the same directory, opened with flag `wx`, `fsync`, `chmod`, `rename`; remove the temp file in a `finally` on failure.
 - [ ] **Step 4: Run** — expect PASS.
 - [ ] **Step 5: Commit:** `feat: atomic file writes`.
 
 ### Task 3: Line-based editor
 
-**Files:** Create `src/core/lineEditor.ts`; Test `test/core/lineEditor.test.ts`, fixtures `test/fixtures/{plain,crlf,bom}.env` (fake values only).
+**Files:** Create `src/core/line-editor.ts`; Test `test/core/line-editor.test.ts`, fixtures `test/fixtures/{plain,crlf,bom}.env` (fake values only).
 
 **Interfaces:**
 - Produces: `export class KeyNotFoundError extends Error`; `export class AmbiguousKeyError extends Error { lines: number[] }`; `export function findKeyLines(file: Uint8Array, key: string): number[]` (1-based, matches optional `export` prefix); `export interface EditSpan { start: number; oldLines: number; newLines: number }` (`start` is the 0-based index of the first changed line, counted after a leading BOM is set aside; a multiline value is several lines); `export interface EditResult { bytes: Uint8Array; span: EditSpan }`; `export function setLiteralValue(file: Uint8Array, key: string, encodedValue: string): EditResult`; `export function appendKey(file: Uint8Array, key: string, encodedValue: string): EditResult` (span: `oldLines: 0`); `export function renameKey(file: Uint8Array, from: string, to: string): EditResult` (key text only, value bytes untouched). Every edit reports exactly which lines it replaced so Task 6 can verify that nothing outside that span changed, even when the line count changes.
 
 - [ ] **Step 1: Failing tests** (each asserts a byte-level diff of exactly one line): `changes only the matched line` (plain, CRLF, BOM variants; line count and CR count unchanged; BOM kept); `keeps an existing export prefix`; `keeps an inline comment after the value`; `throws KeyNotFoundError when absent`; `throws AmbiguousKeyError listing both lines and does not modify input` (Review Focus 2); `appendKey adds a newline first when the file lacks a trailing one`; `renameKey leaves the value bytes identical`; `error messages never contain the value`. Plus the 15 risk cases from the spec's "Editor policy" (input → only the target value's bytes change): `API_KEY = old` keeps spacing; `A=old # keep` keeps the comment; `A="old # x"` replaced as `A="new"`; a multiline quoted value is replaced as a whole span; `A="say \"hi\""` → `A="say \"bye\""`; new value `a#b` is written `A="a#b"`; `export A=old` keeps `export`; `A=1\nA=2` raises AmbiguousKeyError; `A.B-C=old` and `A=old` edit only the exact key; `A=$(date)` and `exec("x")` on other lines stay byte-identical; `A=$OTHER` is never expanded; BOM at offset 0 survives; CRLF survives; no trailing newline stays absent; `# A=old` commented line is never edited while `A=real` is; empty `KEY=` stays empty; NUL bytes, non-UTF-8 bytes and a 1 MB line survive untouched. Plus (advisor review) quote state must be tracked across lines: `a line "B=fake" inside another key's multiline double-quoted value is not a definition: findKeyLines and setLiteralValue ignore it and it never raises AmbiguousKeyError`, and the same for varlock's triple-quote and triple-backtick multiline forms; `span is reported correctly: replacing a 3-line value with a 1-line value gives {oldLines:3,newLines:1}; appendKey gives oldLines 0; every byte outside the span is identical in input and output`. The approach is a line scanner that carries an "inside quoted value" state, not a per-line regex alone.
-- [ ] **Step 2: Run** `npx vitest run test/core/lineEditor.test.ts` — expect FAIL.
+- [ ] **Step 2: Run** `npx vitest run test/core/line-editor.test.ts` — expect FAIL.
 - [ ] **Step 3: Implement** as above. Approach: strip BOM, split on `\n` keeping terminators, match `^(export\s+)?KEY\s*=`, replace from after `=` to the end of the value (quote-aware, stopping before a trailing ` #` comment), re-add BOM. Never parse or rewrite non-matching lines.
 - [ ] **Step 4: Run** — expect PASS.
 - [ ] **Step 5: Commit:** `feat: byte-level line editor`.
@@ -136,14 +136,14 @@ bench/                      benchmark harness and fixture generator (Task 18)
 
 ### Task 6: Guarded write
 
-**Files:** Create `src/core/guardedWrite.ts`; Test `test/core/guardedWrite.test.ts`.
+**Files:** Create `src/core/guarded-write.ts`; Test `test/core/guarded-write.test.ts`.
 
 **Interfaces:** Consumes `atomicWriteFile` (Task 2) and `EditResult` (Task 3). Produces `export class WriteGuardError extends Error`; `export interface GuardedWriteResult { durable: boolean }`; `export function guardedWrite(path: string, edit: (original: Uint8Array) => EditResult, opts?: { validate?: (bytes: Uint8Array) => void }): GuardedWriteResult`. Callers never count lines: the guard uses the span the edit reports.
 
 **Contract from Task 2:** `atomicWriteFile` can throw AFTER the rename landed (a real EIO on the directory fsync), so "it threw" does not mean "nothing was written".
 
 - [ ] **Step 1: Failing tests:** `writes when only the reported span changed`; `a 3-line value replaced by a 1-line value passes (line count changes)`; `appendKey results pass`; `throws WriteGuardError and leaves the file untouched when any byte outside the span differs`; `throws when opts.validate rejects the result (for example it no longer parses as a schema/value file)`; `when atomicWriteFile throws, the file is read back: if it equals the intended bytes the result is {durable:false} and nothing is restored or rewritten; if it equals the original nothing was written and the original error is rethrown; anything else restores the original and throws a WriteGuardError that names the path only` (inject a throw after the rename for the first case); `error messages never contain file contents`.
-- [ ] **Step 2: Run** `npx vitest run test/core/guardedWrite.test.ts` — expect FAIL.
+- [ ] **Step 2: Run** `npx vitest run test/core/guarded-write.test.ts` — expect FAIL.
 - [ ] **Step 3: Implement:** compute the edit in memory; verify the bytes before the span and the bytes after it are identical between original and result (compare as lines with terminators); write atomically; read back and apply the read-back rule above.
 - [ ] **Step 4: Run** — expect PASS.
 - [ ] **Step 5: Commit:** `feat: guarded writes`.
@@ -198,7 +198,7 @@ bench/                      benchmark harness and fixture generator (Task 18)
 
 ### Task 11: Schema edits, widening and change log
 
-**Files:** Create `src/core/schemaEdit.ts`; Test `test/core/schemaEdit.test.ts`.
+**Files:** Create `src/core/schema-edit.ts`; Test `test/core/schema-edit.test.ts`.
 
 **Interfaces:** Consumes `guardedWrite`, `lineEditor`, `SchemaItem`. Produces:
 ```ts
@@ -220,7 +220,7 @@ export function readChangeLog(project: Project): ChangeLogEntry[]
 Log lives in `.giraffe/changes.jsonl` (mode 0600, structure only, never values); held changes in `.giraffe/pending.json`.
 
 - [ ] **Step 1: Failing tests:** `add defaults to sensitive` (expected schema text: description comment, `# @sensitive`, then `KEY=`; confirm the decorator syntax against the @env-spec docs before fixing the string); `set-sensitive false on a sensitive key is widening and is held, not applied`; `set-constraint on a secret key that has a value is widening`; `set-constraint on a secret key with no value is safe`; `rename of a secret key with a value is widening, and an applied rename also renames the line in value files without touching its value bytes`; `remove and set-description are safe`; `every AI change appears in the log with actor ai`; `undo restores the exact previous schema bytes`; `the log and pending files contain no value text`. Anti-bypass rules (advisor review; the AI reaches this code through MCP `propose_schema_change`, so every input is hostile): `add with sensitive:false is widening and is held`; `set-constraint accepts only an allowlist of decorators (@type, @required, @example); @sensitive, @defaultSensitive, @redactLogs, @preventLeaks and anything else are rejected`; `set-description containing \n or \r, or starting with @, is rejected`; `key names in add and rename must match ^[A-Za-z_][A-Za-z0-9_]*$`; `remove then add of a key that has a value, with sensitive:false, is widening`; `classifyChange compares each valued key's effective exposure before and after the change, so any loosening is widening regardless of change kind`.
-- [ ] **Step 2: Run** `npx vitest run test/core/schemaEdit.test.ts` — expect FAIL.
+- [ ] **Step 2: Run** `npx vitest run test/core/schema-edit.test.ts` — expect FAIL.
 - [ ] **Step 3: Implement** line-based schema edits via `guardedWrite`. Append to the change log only after `guardedWrite` returns, and log the actual outcome (`applied`, or `applied` with `durable:false`); a throw from `guardedWrite` never produces a log entry that says the change landed. The parser's `envSpecUpdater` is not used unless a spike shows it is byte-safe for the edits above (open item in the spec).
 - [ ] **Step 4: Run** — expect PASS.
 - [ ] **Step 5: Commit:** `feat: schema edits with widening rules`.
@@ -263,24 +263,24 @@ Log lives in `.giraffe/changes.jsonl` (mode 0600, structure only, never values);
 
 ### Task 15: Claude Code setup (`giraffe init`)
 
-**Files:** Create `src/agent/claudeSetup.ts`, `src/cli/init.ts`; Test `test/agent/claudeSetup.test.ts`.
+**Files:** Create `src/agent/claude-setup.ts`, `src/cli/init.ts`; Test `test/agent/claude-setup.test.ts`.
 
 **Interfaces:** Consumes `Project`. Produces `export interface SetupStatus { readDeny: string[]; readDenyMissing: string[]; sandboxReadDeny: 'configured' | 'not-configured' | 'unverified'; strictMode: boolean; mcpRegistered: boolean }`; `export function planClaudeSetup(project: Project): { diff: string; apply: () => void }`; `export function verifyClaudeSetup(project: Project): SetupStatus`. Writes `.claude/settings.json` (merging, never replacing existing keys) and `.mcp.json`.
 
 - [ ] **Step 1: Failing tests:** `deny rules enumerate each actual value file (Read(./.env), Read(./.env.local), …) and never match .env.schema or .env.example` (the AI must keep reading the schema); `existing settings keys are preserved`; `plan shows a diff and writes nothing until apply is called`; `verify reports a value file not covered by a deny rule (readDenyMissing)`; `sandboxReadDeny is "unverified" and no sandbox key is written until the setting name is confirmed`; `init output ends with the limits statement` (exact text in Step 3).
-- [ ] **Step 2: Run** `npx vitest run test/agent/claudeSetup.test.ts` — expect FAIL.
+- [ ] **Step 2: Run** `npx vitest run test/agent/claude-setup.test.ts` — expect FAIL.
 - [ ] **Step 3: Implement.** Before writing the sandbox setting, fetch the current Claude Code settings reference and confirm the exact key for denying shell reads (the spike could not; the permissions docs list `Read` deny rules and sandbox `credentials`/`allowRead`). If it cannot be confirmed, leave it out and report "not configured". Limits statement printed by `init` and `check`: "Claude can still read .env with a shell command or a script if your sandbox allows it. A Read deny rule and sandbox settings narrow this; they are not a security boundary. Run `giraffe init --verify` to see what is in place." The command prompts before writing; `--yes` skips the prompt.
 - [ ] **Step 4: Run** — expect PASS.
 - [ ] **Step 5: Commit:** `feat: claude code setup`.
 
 ### Task 16: Docker parity
 
-**Files:** Create `src/core/dockerParity.ts`; Modify `src/core/check.ts` (feed `parserSensitive`); Test `test/core/dockerParity.test.ts` (skipped with a message when `docker` is absent).
+**Files:** Create `src/core/docker-parity.ts`; Modify `src/core/check.ts` (feed `parserSensitive`); Test `test/core/docker-parity.test.ts` (skipped with a message when `docker` is absent).
 
 **Interfaces:** Produces `export interface ParityResult { key: string; varlock: string | null; compose: string | null; dockerRun: string | null; agree: boolean }`; `export function runParity(project: Project, valueFile: string): ParityResult[]`.
 
 - [ ] **Step 1: Failing tests:** `plain value agrees across all three`; `'pa ss # $HOME "q"' is read correctly by varlock and compose but not by docker run` (spike result); `a value with a single quote is reported with the real result from each consumer, and the quoting table in Task 4 is updated to match`; `a file with an export line makes docker run fail and is reported`; `skips with a clear message when docker is not installed or no local image is available (never pulls an image)`.
-- [ ] **Step 2: Run** `npx vitest run test/core/dockerParity.test.ts` — expect FAIL (or skip without docker).
+- [ ] **Step 2: Run** `npx vitest run test/core/docker-parity.test.ts` — expect FAIL (or skip without docker).
 - [ ] **Step 3: Implement:** write a temp Compose file that uses `${KEY}`, run `docker compose --env-file <file> config`; run `docker run --pull never --env-file <file> <local image>`; read varlock with `varlock load --format json` if installed; use `execFile` with argument arrays, never a shell string; temp files in a fresh directory.
 - [ ] **Step 4: Run** — expect PASS.
 - [ ] **Step 5: Commit:** `feat: docker parity checks`.
