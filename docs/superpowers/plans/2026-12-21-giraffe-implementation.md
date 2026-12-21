@@ -6,7 +6,7 @@
 
 **Architecture:** One TypeScript package. A shared `src/core` (project discovery, read-only schema parsing, a byte-level line editor with guarded atomic writes, masking, checks) sits under three thin layers: CLI (`src/cli`), local UI server (`src/ui`), and MCP server (`src/mcp`). The MCP layer can write only the schema file and never a value; values are written only from the UI or the CLI.
 
-**Tech Stack:** TypeScript (ESM), Node 20+, `tsc` only for build (no bundler), `vitest` for tests, `node:http` and `node:util` `parseArgs` (no web or CLI framework), `@env-spec/parser` 0.6.4 (read-only), `@modelcontextprotocol/sdk` (+ `zod`, its peer).
+**Tech Stack:** TypeScript (ESM), Node 22+ (the parser and vitest require it; Node 20 is end-of-life), `tsc` only for build (no bundler), `vitest` for tests, `node:http` and `node:util` `parseArgs` (no web or CLI framework), `@env-spec/parser` 0.6.4 (read-only), `@modelcontextprotocol/sdk` (+ `zod`, its peer).
 
 **Spec:** `docs/superpowers/specs/2026-12-21-env-manager-design.md` (approved 2026-12-21). Read it first; it holds the reasoning behind every rule below.
 
@@ -80,7 +80,7 @@ bench/                      benchmark harness and fixture generator (Task 18)
 
 - [ ] **Step 1: Write failing tests** in `test/cli/index.test.ts`: `prints version for --version` (output equals `package.json` version, exit 0); `unknown command exits 2 and lists commands`.
 - [ ] **Step 2: Run** `npx vitest run test/cli/index.test.ts` — expect FAIL (module missing).
-- [ ] **Step 3: Implement** the files above. Dependencies: `npm install @env-spec/parser@0.6.4 @modelcontextprotocol/sdk zod` and dev `typescript vitest @types/node`, always with `--ignore-scripts`; commit the lockfile. `package.json`: `"type":"module"`, `"engines":{"node":">=20"}`, `"repository"` set to the real repo URL (needed for provenance), `"files":["dist"]`.
+- [ ] **Step 3: Implement** the files above. Dependencies: `npm install @env-spec/parser@0.6.4 @modelcontextprotocol/sdk zod` and dev `typescript vitest @types/node`, always with `--ignore-scripts`; commit the lockfile. `package.json`: `"type":"module"`, `"engines":{"node":">=22"}`, `"repository"` set to the real repo URL (needed for provenance), `"files":["dist"]`.
 - [ ] **Step 4: Run** the same test — expect PASS; `npx tsc --noEmit` — expect no errors.
 - [ ] **Step 5: Commit** (if authorized): `feat: scaffold giraffe cli`.
 
@@ -289,7 +289,7 @@ Log lives in `.giraffe/changes.jsonl` (mode 0600, structure only, never values);
 - [ ] **Step 1: Failing tests:** `runtime dependencies are exactly @env-spec/parser, @modelcontextprotocol/sdk, zod`; `no source file outside src/ui/server.ts calls fetch, http.request or https.request` (no outbound network, no telemetry); `package.json has a repository field and a files whitelist`; `the README contains the limits statement from Task 15 verbatim`; `LICENSE is Apache-2.0 and NOTICE exists`; `SECURITY.md names a private reporting channel, a 14-day acknowledgement and a 60-day fix target`; `every uses: line in .github/workflows is pinned to a 40-character commit SHA`; `every workflow sets top-level permissions to contents: read`; `README, package description and CLI --help say "unofficial companion to varlock" and the name varlock is never used as a prefix of the package name`; `no error text produced by the CLI contains a seeded secret value`.
 - [ ] **Step 2: Run** `npx vitest run test/repo/policy.test.ts` — expect FAIL.
 - [ ] **Step 3: Implement.**
-  - `ci.yml`: matrix Node 20, 22, 24 on ubuntu, macos and windows; `npm ci --ignore-scripts`; lint (one tool: Biome), typecheck, test; gitleaks; CodeQL; dependency review and `npm audit`. Actions pinned by SHA; top-level `permissions: contents: read`.
+  - `ci.yml`: matrix Node 22 and 24 on ubuntu, macos and windows; `npm ci --ignore-scripts`; lint (one tool: Biome), typecheck, test; gitleaks; CodeQL; dependency review and `npm audit`. Actions pinned by SHA; top-level `permissions: contents: read`.
   - `release.yml`: Changesets release on `main`, `id-token: write` only on the publish job, `npm publish --provenance --access public` via npm trusted publishing (no stored token).
   - `dependabot.yml` for npm and GitHub Actions. Issue forms (bug report with giraffe version, Node, OS and agent fields; feature request) and a PR template with a checklist (tests, changeset, docs, no secrets in logs).
   - Community files per the spec: `LICENSE` (Apache-2.0) and `NOTICE`; `SECURITY.md` (private vulnerability reporting, 14-day acknowledgement, 60-day fix target for medium or higher, supported versions, a note that 0.x minors may break); `CODE_OF_CONDUCT.md` (Contributor Covenant); `CONTRIBUTING.md` (setup, test commands, the "no secret values in tests, logs or fixtures" rule); `SUPPORT.md`; `CHANGELOG.md` (from Changesets).
