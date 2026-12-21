@@ -64,6 +64,12 @@ describe("redact", () => {
     expect(redact("ab and abc", ["ab", "abc", "", "a"])).toBe("ab and [redacted]");
   });
 
+  it("counts the minimum secret length in code points, not UTF-16 units", () => {
+    expect("🔑x".length).toBe(3);
+    expect(redact("a 🔑x b", ["🔑x"])).toBe("a 🔑x b"); // 2 code points: ignored
+    expect(redact("a 🔑xy b", ["🔑xy"])).toBe("a [redacted] b");
+  });
+
   it("does not mangle its own marker when a secret appears inside it", () => {
     expect(redact("hunter2-xyz and act", ["hunter2-xyz", "act"])).toBe("[redacted] and [redacted]");
   });
@@ -104,6 +110,13 @@ describe("createRedactor", () => {
     }
   });
 
+  it("flush redacts a completed match that was held back for a longer secret", () => {
+    const r = createRedactor(["abc", "abcdef"]);
+    const out = r.push("x abc") + r.flush();
+    expect(out).toBe("x [redacted]");
+    expect(out).not.toContain("abc");
+  });
+
   it("flush releases a held partial that never completed, and is reusable", () => {
     const r = createRedactor(["hunter2-secret"]);
     expect(r.push("hunter2-")).toBe("");
@@ -142,6 +155,26 @@ describe("redactError", () => {
     expect((out as unknown as { found: string }).found).toBe("KEY=[redacted]\nOTHER=1");
     expect(((out.cause as Error).cause as Error).message).toBe("at [redacted] here");
     expect((out as unknown as { nested: { list: string[] } }).nested.list[0]).toBe("x [redacted]");
+  });
+
+  it("scrubs the error name", () => {
+    const err = new Error("m");
+    err.name = `Err-${SECRET}`;
+    expect(redactError(err, [SECRET]).name).toBe("Err-[redacted]");
+  });
+
+  it("scrubs a name inherited from the prototype (not an own field)", () => {
+    class Custom extends Error {}
+    Custom.prototype.name = `Proto-${SECRET}`;
+    expect(Object.hasOwn(new Custom("m"), "name")).toBe(false);
+    expect(redactError(new Custom("m"), [SECRET]).name).toBe("Proto-[redacted]");
+  });
+
+  it("scrubs the keys of own enumerable fields", () => {
+    const err = Object.assign(new Error("m"), { [`key-${SECRET}`]: 1 });
+    const out = redactError(err, [SECRET]);
+    expect(Object.keys(out).join(",")).not.toContain(SECRET);
+    expect(Object.keys(out)).toContain("key-[redacted]");
   });
 
   it("does not mutate the original", () => {

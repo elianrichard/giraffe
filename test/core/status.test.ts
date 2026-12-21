@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { redact, redactError } from "../../src/core/mask.js";
 import { findProject, PathNotAllowedError, type Project } from "../../src/core/project.js";
-import { collectSecrets, listEnv, listEnvWithNotes, readValues, type EnvEntry } from "../../src/core/status.js";
+import { collectSecrets, listEnv, listEnvWithNotes, readValues, ValueFileError, type EnvEntry } from "../../src/core/status.js";
 
 let dir: string;
 beforeEach(() => {
@@ -94,14 +94,14 @@ describe("listEnv", () => {
 
   it("validates enum, port, url, number, boolean and startsWith; an unset value is null", () => {
     const schema = [
-      "# @type=enum(dev, prod)", "ENUM=",
-      "# @type=port", "PORT=",
-      "# @type=url", "URL=",
-      "# @type=number", "NUM=",
-      "# @type=boolean", "BOOL=",
-      "# @type=startsWith(sk_)", "SW=",
-      "# @type=port", "UNSET_PORT=",
-      "# @type=number(min=1)", "NUM_MIN=",
+      "# @sensitive=false", "# @type=enum(dev, prod)", "ENUM=",
+      "# @sensitive=false", "# @type=port", "PORT=",
+      "# @sensitive=false", "# @type=url", "URL=",
+      "# @sensitive=false", "# @type=number", "NUM=",
+      "# @sensitive=false", "# @type=boolean", "BOOL=",
+      "# @sensitive=false", "# @type=startsWith(sk_)", "SW=",
+      "# @sensitive=false", "# @type=port", "UNSET_PORT=",
+      "# @sensitive=false", "# @type=number(min=1)", "NUM_MIN=",
       "",
     ].join("\n");
     const good = listEnv(project({ ".env.schema": schema, ".env": "ENUM=dev\nPORT=8080\nURL=https://a.example/x\nNUM=3.5\nBOOL=yes\nSW=sk_abc\nNUM_MIN=0\n" }));
@@ -158,9 +158,11 @@ describe("load order", () => {
     expect(after.some((e) => e.undeclared)).toBe(false);
   });
 
-  it("an empty value in a later file overrides an earlier one (the later file wins)", () => {
-    const e = listEnv(project({ ".env.schema": "K=\n", ".env": `K=${LONG}\n`, ".env.local": "K=\n" }));
-    expect(entry(e, "K").masked).toEqual({ state: "unset" });
+  it("a bare KEY= in a later file sets no value and does not override a lower layer; KEY=\"\" does", () => {
+    const bare = listEnv(project({ ".env.schema": "K=\n", ".env": `K=${LONG}\n`, ".env.local": "K=\n" }));
+    expect(entry(bare, "K").masked).toEqual({ state: "set", length: 26, last4: "wxyz" });
+    fs.writeFileSync(path.join(dir, ".env.local"), 'K=""\n');
+    expect(entry(listEnv(findProject(dir)), "K").masked).toEqual({ state: "unset" });
   });
 
   const ENV_SCHEMA = "# @currentEnv=$APP_ENV\n\n# @sensitive=false\nAPP_ENV=\n# @sensitive=false\nK=\n";
@@ -194,6 +196,13 @@ describe("load order", () => {
     expect(r.notes).toHaveLength(1);
   });
 
+  it("a bare APP_ENV= in .env.local does not hide the value from a lower layer (no note)", () => {
+    const p = project({ ".env.schema": ENV_SCHEMA, ".env": "APP_ENV=staging\nK=base\n", ".env.local": "APP_ENV=\n", ".env.staging": "K=staging-value\n" });
+    const r = listEnvWithNotes(p);
+    expect(entry(r.entries, "K").masked.full).toBe("staging-value");
+    expect(r.notes).toEqual([]);
+  });
+
   it("an environment name that is not a plain token is not applied", () => {
     const p = project({ ".env.schema": ENV_SCHEMA, ".env": "APP_ENV=../x\nK=base\n" });
     const r = listEnvWithNotes(p);
@@ -212,7 +221,7 @@ describe("unreadable value files", () => {
     const p = project({ ".env.schema": "K=\nJ=\n", ".env": `J=${LONG}\n`, ".env.local": `K="${secret}\nZ=1\n` });
     const { entries, notes } = listEnvWithNotes(p);
     expect(entry(entries, "J").masked).toEqual({ state: "set", length: 26, last4: "wxyz" });
-    expect(entry(entries, "K").masked).toEqual({ state: "unset" });
+    expect(entry(entries, "K").masked).toEqual({ state: "set" }); // the broken file names K: unknown, never a lower value
     expect(notes).toHaveLength(1);
     expect(notes[0]).toContain(".env.local");
     expect(JSON.stringify({ entries, notes })).not.toContain(secret);
@@ -291,5 +300,186 @@ describe("collectSecrets", () => {
     const secrets = collectSecrets(p);
     expect(redact("x unterminated-secret-value y", secrets)).not.toContain("unterminated-secret-value");
     expect(redact("x other-raw-secret y", secrets)).not.toContain("other-raw-secret");
+  });
+});
+
+describe("validity never describes a sensitive value", () => {
+  const CASES: Array<[string, string, string]> = [
+    ["enum", "enum(dev, production)", "production"],
+    ["single-option enum", "enum(hunter2)", "hunter2"],
+    ["string(startsWith)", "string(startsWith=sk_live_)", "sk_live_9f8e7"],
+    ["startsWith", "startsWith(sk_live_)", "sk_live_9f8e7"],
+    ["url", "url", "https://a.example/x"],
+    ["number", "number", "123456"],
+    ["port", "port", "8080"],
+    ["boolean", "boolean", "true"],
+  ];
+  for (const [label, type, value] of CASES) {
+    it(`${label}: valid is null when sensitive, a boolean when explicitly non-sensitive`, () => {
+      const sensitive = listEnv(project({ ".env.schema": `# @type=${type}\nV=\n`, ".env": `V=${value}\n` }));
+      expect(entry(sensitive, "V").valid).toBeNull();
+      fs.writeFileSync(path.join(dir, ".env.schema"), `# @sensitive=false\n# @type=${type}\nV=\n`);
+      expect(entry(listEnv(findProject(dir)), "V").valid).toBe(true);
+    });
+  }
+
+  it("a string(startsWith=) mismatch is false for a non-sensitive key; other options give null", () => {
+    const p = project({
+      ".env.schema": "# @sensitive=false\n# @type=string(startsWith=sk_)\nA=\n# @sensitive=false\n# @type=string(startsWith=sk_, minLength=3)\nB=\n",
+      ".env": "A=pk_x\nB=sk_x\n",
+    });
+    expect(entry(listEnv(p), "A").valid).toBe(false);
+    expect(entry(listEnv(p), "B").valid).toBeNull();
+  });
+
+  it("an undeclared key has valid null", () => {
+    expect(entry(listEnv(project({ ".env.schema": "A=\n", ".env": "X=8080\n" })), "X").valid).toBeNull();
+  });
+});
+
+describe("sensitivity across layers", () => {
+  const URL = "postgres://admin:hunter2-very-secret@db/prod";
+  const schema = "# @sensitive=false\nDB_URL=\n";
+
+  it("a @sensitive decorator in a value file makes the key sensitive although the schema says false", () => {
+    const p = project({ ".env.schema": schema, ".env.local": `# @sensitive\nDB_URL=${URL}\n` });
+    const e = entry(listEnv(p), "DB_URL");
+    expect(e.sensitive).toBe(true);
+    expect(e.masked.full).toBeUndefined();
+    expect(JSON.stringify(e)).not.toContain("hunter2");
+    expect(collectSecrets(p)).toContain(URL);
+  });
+
+  it("@proxy in a value file forces sensitive", () => {
+    const p = project({ ".env.schema": schema, ".env": `# @proxy\nDB_URL=${URL}\n` });
+    expect(entry(listEnv(p), "DB_URL")).toMatchObject({ sensitive: true, masked: { state: "set" } });
+    expect(entry(listEnv(p), "DB_URL").masked.full).toBeUndefined();
+    expect(collectSecrets(p)).toContain(URL);
+  });
+
+  it("a literal @sensitive=false in a value file cannot make a schema-sensitive key readable", () => {
+    const p = project({ ".env.schema": "DB_URL=\n", ".env": `# @sensitive=false\nDB_URL=${URL}\n` });
+    expect(entry(listEnv(p), "DB_URL").sensitive).toBe(true);
+  });
+
+  it("explicit false everywhere keeps the key readable", () => {
+    const p = project({ ".env.schema": schema, ".env": "# @sensitive=false\nDB_URL=plain-value\n" });
+    expect(entry(listEnv(p), "DB_URL")).toMatchObject({ sensitive: false, masked: { full: "plain-value" } });
+    expect(collectSecrets(p)).not.toContain("plain-value");
+  });
+});
+
+describe("a broken higher layer fails closed", () => {
+  const OLD = "OLD-value-aaaaaaaaaaaaaaaa-OLD1";
+  const NEW = "NEW-value-bbbbbbbbbbbbbbbb-NEW2";
+  const files = () => ({ ".env.schema": "K=\nJ=\nU=\n", ".env": `K=${OLD}\nJ=${OLD}\n`, ".env.local": `K=${NEW}\nU=${NEW}\nBAD="unterminated\n` });
+
+  it("keys named in an unparseable applied layer report set with no length, last4 or validity", () => {
+    const p = project(files());
+    const { entries, notes } = listEnvWithNotes(p);
+    expect(entry(entries, "K").masked).toEqual({ state: "set" });
+    expect(entry(entries, "K").valid).toBeNull();
+    expect(entry(entries, "U").masked).toEqual({ state: "set" });
+    expect(entry(entries, "J").masked).toMatchObject({ last4: "OLD1" }); // untouched by the broken file
+    expect(entry(entries, "BAD")).toMatchObject({ undeclared: true, sensitive: true, masked: { state: "set" } });
+    expect(JSON.stringify(entry(entries, "K"))).not.toContain("OLD1");
+    expect(JSON.stringify({ entries, notes })).not.toContain("NEW2");
+  });
+
+  it("readValues without a file throws ValueFileError naming only the file; per-file reads still work", () => {
+    const p = project(files());
+    let err: Error | undefined;
+    try {
+      readValues(p);
+    } catch (e) {
+      err = e as Error;
+    }
+    expect(err).toBeInstanceOf(ValueFileError);
+    expect(err!.message).toBe("Could not parse value file: .env.local");
+    expect(readValues(p, ".env").get("K")).toBe(OLD);
+    expect(() => readValues(p, ".env.local")).toThrow(ValueFileError);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("an unreadable applied layer hides lower-layer details and makes readValues throw", () => {
+    const p = project({ ".env.schema": "K=\n", ".env": `K=${OLD}\n`, ".env.local": `K=${NEW}\n` });
+    fs.chmodSync(path.join(dir, ".env.local"), 0o000);
+    try {
+      const { entries, notes } = listEnvWithNotes(p);
+      expect(entry(entries, "K").masked).toEqual({ state: "set" });
+      expect(notes.length).toBeGreaterThan(0);
+      expect(() => readValues(p)).toThrow(ValueFileError);
+    } finally {
+      fs.chmodSync(path.join(dir, ".env.local"), 0o600);
+    }
+  });
+});
+
+describe("notes never carry a value-derived file name", () => {
+  it("an environment-specific file that fails is labelled generically, not by its name", () => {
+    const p = project({
+      ".env.schema": "# @currentEnv=$APP_ENV\n\nAPP_ENV=\nK=\n",
+      ".env": "APP_ENV=prod-eu-7\n",
+      ".env.prod-eu-7": 'K="unterminated\n',
+    });
+    const { entries, notes } = listEnvWithNotes(p);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatch(/environment-specific/);
+    const json = JSON.stringify({ entries, notes });
+    for (const win of ["prod-", "od-eu", "d-eu-", "-eu-7"]) expect(json.includes(win), win).toBe(false);
+    expect(entry(entries, "K").masked).toEqual({ state: "set" });
+    expect(() => readValues(p)).toThrow(/environment-specific/);
+    try {
+      readValues(p);
+    } catch (e) {
+      expect((e as Error).message).not.toContain("prod-eu-7");
+    }
+  });
+});
+
+describe("collectSecrets registers values, never key names", () => {
+  it("a reference's key name is not a secret; redact leaves it alone", () => {
+    const p = project({ ".env.schema": "BASE=\nDERIVED=\n", ".env": `BASE=base-secret-value\nDERIVED=\${BASE}\n` });
+    const secrets = collectSecrets(p);
+    expect(secrets).toContain("base-secret-value");
+    expect(secrets).not.toContain("BASE");
+    expect(redact("key BASE is missing", secrets)).toBe("key BASE is missing");
+  });
+
+  it("literal arguments of an opaque call are registered", () => {
+    const p = project({ ".env.schema": "X=\n", ".env": 'X=exec("echo literal-arg-secret")\n' });
+    expect(collectSecrets(p).some((s) => s.includes("literal-arg-secret"))).toBe(true);
+  });
+});
+
+describe("raw-scan fallback for a file the parser rejects", () => {
+  const scan = (body: string): string[] => collectSecrets(project({ ".env.schema": "K=\n", ".env": body }));
+  const BREAK = 'BREAK="unterminated\n';
+
+  it("registers a bare value written before a trailing comment", () => {
+    const s = scan(`K=sk-inline-secret-value-123 # rotate me\n${BREAK}`);
+    expect(redact("x sk-inline-secret-value-123 y", s)).toBe("x [redacted] y");
+  });
+
+  it("registers a quoted value before a trailing comment", () => {
+    const s = scan(`K="quoted-secret-value-123" # rotate me\n${BREAK}`);
+    expect(redact("x quoted-secret-value-123 y", s)).toBe("x [redacted] y");
+  });
+
+  it("registers a token on its own line (no =)", () => {
+    const s = scan(`pasted-token-no-equals-456\n${BREAK}`);
+    expect(redact("x pasted-token-no-equals-456 y", s)).toBe("x [redacted] y");
+  });
+
+  it("registers each continuation line of a triple-quoted block, and the whole block", () => {
+    const s = scan(`K="""first-secret-line-aaa\nsecond-secret-line-bbb\nthird-secret-line-ccc"""\n${BREAK}`);
+    for (const part of ["first-secret-line-aaa", "second-secret-line-bbb", "third-secret-line-ccc"]) {
+      expect(redact(`x ${part} y`, s), part).toBe("x [redacted] y");
+    }
+    expect(redact("a first-secret-line-aaa\nsecond-secret-line-bbb\nthird-secret-line-ccc b", s)).toBe("a [redacted] b");
+  });
+
+  it("registers continuation lines of an unterminated quote", () => {
+    const s = scan('K="open-secret-first-line\nopen-secret-second-line\n');
+    expect(redact("x open-secret-second-line y", s)).toBe("x [redacted] y");
   });
 });

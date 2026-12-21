@@ -34,7 +34,7 @@ export function maskValue(value: string | undefined, sensitive: boolean): Masked
 
 function usableSecrets(secrets: Iterable<string>): string[] {
   const set = new Set<string>();
-  for (const s of secrets) if (typeof s === "string" && s.length >= MIN_REDACT_LENGTH) set.add(s);
+  for (const s of secrets) if (typeof s === "string" && Array.from(s).length >= MIN_REDACT_LENGTH) set.add(s); // code points
   return [...set].sort((a, b) => b.length - a.length); // longest first
 }
 

@@ -38,18 +38,20 @@ export interface EnvEntry {
 
 /** A read or parse failure. Message: the file name and fixed text only, never content. */
 export class ValueFileError extends Error {
-  constructor(name: string, what: "read" | "parse") {
+  constructor(name: string, readonly what: "read" | "parse") {
     super(`Could not ${what} value file: ${name}`);
     this.name = "ValueFileError";
   }
 }
 
 /** A value as the parser reads it. `managed`: a function call, reference or literal collection (not a plain value). */
-type Cell = { kind: "static"; text: string } | { kind: "managed" };
+type Cell = { kind: "static"; text: string } | { kind: "managed" } | { kind: "unknown" };
 interface TypeInfo {
   name: string;
-  /** Static argument texts; undefined for an argument that is not a plain value (e.g. `min=1`). */
+  /** Static positional argument texts; undefined for an argument that is not a plain value. */
   args: Array<string | undefined>;
+  /** Named options (`startsWith=sk_`); undefined for a value that is not plain. */
+  named: Map<string, string | undefined>;
 }
 interface Layer {
   name: string;
@@ -57,6 +59,8 @@ interface Layer {
   /** Every written form of every plain value under each key: resolved text, raw text with quotes, raw text without. */
   forms: Map<string, string[]>;
   types: Map<string, TypeInfo>;
+  /** Keys carrying a `@sensitive` that is not literally false, or `@proxy`: sensitive whatever other layers say. */
+  marked: Set<string>;
   /** `@currentEnv=$VAR` in the file's header: the variable name, or null when declared in some other shape. */
   currentEnv?: string | null;
 }
@@ -70,7 +74,8 @@ function leaves(node: unknown, out: Set<string>): void {
     const q = node.data.quote;
     if (q && raw.startsWith(q) && raw.endsWith(q) && raw.length >= 2 * q.length) out.add(raw.slice(q.length, raw.length - q.length));
   } else if (node instanceof ParsedEnvSpecFunctionCall) {
-    leaves(node.data.args, out);
+    // ref() arguments are KEY NAMES, not secrets: registering them would mangle legitimate text.
+    if (node.name !== "ref") leaves(node.data.args, out);
   } else if (
     node instanceof ParsedEnvSpecFunctionArgs ||
     node instanceof ParsedEnvSpecArrayLiteral ||
@@ -83,21 +88,23 @@ function leaves(node: unknown, out: Set<string>): void {
 }
 
 function classify(node: unknown): Cell {
-  if (node === undefined) return { kind: "static", text: "" };
   if (node instanceof ParsedEnvSpecStaticValue) return { kind: "static", text: staticText(node) ?? "" };
   return { kind: "managed" };
 }
 
+const plain = (a: unknown): string | undefined =>
+  a instanceof ParsedEnvSpecStaticValue && a.value !== undefined ? String(a.unescapedValue) : undefined;
+
 function typeInfo(node: unknown): TypeInfo | undefined {
   if (node instanceof ParsedEnvSpecFunctionCall) {
-    return {
-      name: node.name,
-      args: node.data.args.values.map((a: unknown) =>
-        a instanceof ParsedEnvSpecStaticValue && a.value !== undefined ? String(a.unescapedValue) : undefined,
-      ),
-    };
+    const info: TypeInfo = { name: node.name, args: [], named: new Map() };
+    for (const a of node.data.args.values as unknown[]) {
+      if (a instanceof ParsedEnvSpecKeyValuePair) info.named.set(a.key, plain(a.value));
+      else info.args.push(plain(a));
+    }
+    return info;
   }
-  if (node instanceof ParsedEnvSpecStaticValue && typeof node.value === "string") return { name: node.value, args: [] };
+  if (node instanceof ParsedEnvSpecStaticValue && typeof node.value === "string") return { name: node.value, args: [], named: new Map() };
   return undefined;
 }
 
@@ -112,7 +119,7 @@ function readLayer(project: Project, name: string): Layer {
   }
   try {
     const file = parseEnvSpecDotEnvFile(text);
-    const layer: Layer = { name, cells: new Map(), forms: new Map(), types: new Map() };
+    const layer: Layer = { name, cells: new Map(), forms: new Map(), types: new Map(), marked: new Set() };
     const header = file.decoratorsArray.find((d) => d.name === "currentEnv");
     if (header) {
       const v = header.value;
@@ -120,7 +127,11 @@ function readLayer(project: Project, name: string): Layer {
       layer.currentEnv = ref instanceof ParsedEnvSpecStaticValue && typeof ref.value === "string" ? ref.value : null;
     }
     for (const it of file.configItems) {
-      layer.cells.set(it.key, classify(it.value));
+      // A bare `KEY=` sets no value (varlock 1.26.0): it must not override a lower layer. `KEY=""` does.
+      if (it.value !== undefined) layer.cells.set(it.key, classify(it.value));
+      const sens = it.decoratorsArray.filter((d) => d.name === "sensitive");
+      const literalFalse = sens.length > 0 && sens.every((d) => d.value instanceof ParsedEnvSpecStaticValue && d.value.value === false);
+      if ((sens.length > 0 && !literalFalse) || it.decoratorsArray.some((d) => d.name === "proxy")) layer.marked.add(it.key);
       const forms = new Set<string>();
       leaves(it.value, forms);
       layer.forms.set(it.key, [...(layer.forms.get(it.key) ?? []), ...forms]);
@@ -133,23 +144,54 @@ function readLayer(project: Project, name: string): Layer {
   }
 }
 
+/** A layer that could not be used. `keys`: the key names recovered by a raw scan, or null when the file could not be read at all. */
+interface Failed {
+  name: string;
+  what: "read" | "parse";
+  keys: Set<string> | null;
+}
 interface Effective {
   /** The schema layer, then the applied value files, lowest precedence first. */
   layers: Layer[];
+  failed: Failed[];
   notes: string[];
   schema: Layer | undefined;
+}
+
+const BASE_NAMES: ReadonlySet<string> = new Set([SCHEMA_NAME, ".env", ".env.local"]);
+/**
+ * How a file may be named in a note or error. An environment-specific file's name is derived from a VALUE
+ * (the current environment), so it is never printed: it would disclose that value.
+ */
+const label = (name: string) => (BASE_NAMES.has(name) ? name : "an environment-specific value file");
+
+/** Key names written in a file the parser rejects (best effort, line based). Null when it cannot be read. */
+function scanRawKeys(project: Project, name: string): Set<string> | null {
+  try {
+    const text = stripBom(readFileSync(resolveAllowedPath(project, name))).text;
+    const keys = new Set<string>();
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=/.exec(line);
+      if (m) keys.add(m[1]!);
+    }
+    return keys;
+  } catch {
+    return null;
+  }
 }
 
 /** Layers in varlock's load order. Files outside it (.env.bak, .env.sample, ...) are never read here. */
 function effectiveLayers(project: Project): Effective {
   const notes: string[] = [];
+  const failed: Failed[] = [];
   const present = new Set(project.valueFiles);
   const tryRead = (name: string): Layer | undefined => {
     try {
       return readLayer(project, name);
     } catch (e) {
       if (e instanceof ValueFileError || e instanceof PathNotAllowedError) {
-        notes.push(`${name} could not be read or parsed, so its values are not shown; the values below may be incomplete.`);
+        failed.push({ name, what: e instanceof ValueFileError ? e.what : "read", keys: scanRawKeys(project, name) });
+        notes.push(`${label(name)} could not be read or parsed, so its values are not shown; the values below may be incomplete.`);
         return undefined;
       }
       throw e;
@@ -180,7 +222,7 @@ function effectiveLayers(project: Project): Effective {
       }
     }
   }
-  return { layers, notes, schema };
+  return { layers, failed, notes, schema };
 }
 
 /** The winning cell per key across the layers, later overriding earlier. */
@@ -191,12 +233,25 @@ function merge(layers: Layer[]): Map<string, Cell> {
 }
 
 /**
- * INTERNAL: resolved plain values, never returned through MCP or any API. With `file` (an allowlisted name):
- * that one file's own values. Without: the effective values in load order. Managed values (function calls,
- * references) are not plain values and are absent. Throws ValueFileError (name only).
+ * INTERNAL: resolved plain values, never returned through MCP or any API.
+ * - With `file` (an allowlisted name): that one file's own values. Throws PathNotAllowedError for a name off
+ *   the allowlist, ValueFileError (name only) if that file cannot be read or parsed.
+ * - Without: the effective values in load order. FAILS CLOSED: throws ValueFileError (fixed text, file label
+ *   only) if any applied layer cannot be read or parsed, because a stale lower-layer value would be wrong.
+ * Managed values (function calls, references) are not plain values and are absent.
  */
 export function readValues(project: Project, file?: string): Map<string, string> {
-  const cells = file === undefined ? merge(effectiveLayers(project).layers) : readLayer(project, file).cells;
+  let cells: Map<string, Cell>;
+  if (file === undefined) {
+    const eff = effectiveLayers(project);
+    const bad = eff.failed[0];
+    if (bad) {
+      throw new ValueFileError(label(bad.name), bad.what);
+    }
+    cells = merge(eff.layers);
+  } else {
+    cells = readLayer(project, file).cells;
+  }
   const out = new Map<string, string>();
   for (const [k, c] of cells) if (c.kind === "static") out.set(k, c.text);
   return out;
@@ -207,22 +262,34 @@ export function readValues(project: Project, file?: string): Map<string, string>
 
 const BOOLEANS = new Set(["true", "false", "t", "f", "yes", "no", "on", "off", "1", "0"]);
 
+/**
+ * Validity of a PLAIN, NON-SENSITIVE value only (the caller never asks for a sensitive one: a boolean such as
+ * "is exactly one of the enum options" or "starts with sk_live_" would disclose the value or a prefix of it).
+ * varlock 1.26.0 has no `startsWith` type: its prefix check is the `startsWith` option of `string`, so that
+ * is the supported form; the `startsWith(prefix)` type-name form is kept because it costs nothing.
+ */
 function validate(t: TypeInfo | undefined, value: string): boolean | null {
   if (!t) return null;
   const known = t.args.every((a) => a !== undefined);
+  const noOptions = t.args.length === 0 && t.named.size === 0;
   switch (t.name) {
+    case "string": {
+      const prefix = t.named.get("startsWith");
+      if (t.args.length > 0 || t.named.size !== 1 || prefix === undefined) return null;
+      return value.startsWith(prefix);
+    }
     case "enum":
-      return known ? t.args.includes(value) : null;
+      return known && t.named.size === 0 ? t.args.includes(value) : null;
     case "startsWith":
-      return known && t.args.length === 1 ? value.startsWith(t.args[0]!) : null;
+      return known && t.named.size === 0 && t.args.length === 1 ? value.startsWith(t.args[0]!) : null;
     case "boolean":
-      return t.args.length === 0 ? BOOLEANS.has(value.toLowerCase()) : null;
+      return noOptions ? BOOLEANS.has(value.toLowerCase()) : null;
     case "number":
-      return t.args.length === 0 ? value.trim() !== "" && Number.isFinite(Number(value)) : null;
+      return noOptions ? value.trim() !== "" && Number.isFinite(Number(value)) : null;
     case "port":
-      return t.args.length === 0 ? /^\d{1,5}$/.test(value) && Number(value) <= 65535 : null;
+      return noOptions ? /^\d{1,5}$/.test(value) && Number(value) <= 65535 : null;
     case "url":
-      if (t.args.length !== 0) return null;
+      if (!noOptions) return null;
       try {
         new URL(value);
         return true;
@@ -240,24 +307,35 @@ function validate(t: TypeInfo | undefined, value: string): boolean | null {
 /** `listEnv` plus the notes (environment-specific files not applied, unreadable files). Notes never contain values. */
 export function listEnvWithNotes(project: Project): { entries: EnvEntry[]; notes: string[] } {
   const items = loadSchema(project.schemaPath); // throws a path-only error if the schema is unusable
-  const { layers, notes, schema } = effectiveLayers(project);
+  const { layers, failed, notes, schema } = effectiveLayers(project);
   const effective = merge(layers);
+  // A layer we could not use may override anything: its keys (recovered by a raw scan) are reported as set with
+  // no detail, even when a lower layer has them. An unreadable file with unknown keys hides every present value.
+  const hidden = new Set<string>();
+  let hideAllPresent = false;
+  for (const f of failed) {
+    if (f.keys === null) hideAllPresent = true;
+    else for (const k of f.keys) hidden.add(k);
+  }
+  const marked = (key: string) => layers.some((l) => l.marked.has(key)) || hidden.has(key);
   const declared = new Set(items.map((i) => i.key));
   const entries: EnvEntry[] = [];
   const seen = new Set<string>();
 
-  const build = (key: string, base: Omit<EnvEntry, "masked" | "valid" | "managed" | "key"> & { managed: boolean }): EnvEntry => {
+  const build = (key: string, base: Omit<EnvEntry, "masked" | "valid" | "key">): EnvEntry => {
+    const sensitive = base.sensitive || marked(key);
     const cell = effective.get(key);
     const managed = base.managed || cell?.kind === "managed";
     let masked: MaskedValue;
     let valid: boolean | null = null;
-    if (cell === undefined) masked = { state: "unset" };
-    else if (cell.kind === "managed") masked = { state: "set" }; // computed by a function: set, but no length or last4
+    if (hidden.has(key) || (hideAllPresent && cell !== undefined)) masked = { state: "set" };
+    else if (cell === undefined) masked = { state: "unset" };
+    else if (cell.kind !== "static") masked = { state: "set" }; // computed by a function: set, but no length or last4
     else {
-      masked = maskValue(cell.text, base.sensitive);
-      if (cell.text !== "") valid = validate(schema?.types.get(key), cell.text);
+      masked = maskValue(cell.text, sensitive);
+      if (!sensitive && cell.text !== "") valid = validate(schema?.types.get(key), cell.text);
     }
-    return { ...base, key, managed, masked, valid };
+    return { ...base, sensitive: sensitive || hidden.has(key) || (hideAllPresent && cell !== undefined), key, managed, masked, valid };
   };
 
   for (const item of items) {
@@ -266,7 +344,8 @@ export function listEnvWithNotes(project: Project): { entries: EnvEntry[]; notes
     const { key: _key, example: _example, unknownDecorators: _unknown, ...rest } = item;
     entries.push(build(item.key, { ...rest, undeclared: false }));
   }
-  for (const key of effective.keys()) {
+  const extra = new Set([...effective.keys(), ...hidden]);
+  for (const key of extra) {
     if (declared.has(key) || seen.has(key)) continue;
     seen.add(key);
     entries.push(build(key, { description: "", sensitive: true, required: false, managed: false, undeclared: true }));
@@ -281,7 +360,15 @@ export function listEnv(project: Project): EnvEntry[] {
 // ---------------------------------------------------------------------------------------------------
 // Secrets for redaction
 
-/** Last-resort scan for a file the parser rejects: everything after the first `=` of each non-comment line. */
+const QUOTES = ['"""', "```", '"', "'", "`"];
+const stripTrailingComment = (v: string) => v.replace(/\s+#.*$/, "");
+
+/**
+ * Fallback for a file the parser rejects. Deliberately a SUPERSET (over-registering is fail-safe; the 3-character
+ * minimum still applies): for every non-comment line, the text after the first `=` (quotes stripped, with and
+ * without a trailing comment), a whole line that has no `=` (a pasted token), and each continuation line of an
+ * open quote block separately and joined.
+ */
 function scanRawValues(project: Project, name: string, out: Set<string>): void {
   let text: string;
   try {
@@ -289,16 +376,56 @@ function scanRawValues(project: Project, name: string, out: Set<string>): void {
   } catch {
     return;
   }
+  const add = (v: string) => {
+    if (v !== "") out.add(v);
+    if (v.trim() !== v && v.trim() !== "") out.add(v.trim());
+  };
+  const addValue = (v: string) => {
+    add(v);
+    const bare = stripTrailingComment(v);
+    add(bare);
+    for (const q of QUOTES) {
+      if (bare.startsWith(q)) add(bare.endsWith(q) && bare.length >= 2 * q.length ? bare.slice(q.length, -q.length) : bare.slice(q.length));
+    }
+  };
+  let open: { delim: string; parts: string[] } | undefined;
+  const closeBlock = (line: string): boolean => {
+    const at = line.indexOf(open!.delim);
+    if (at < 0) {
+      open!.parts.push(line);
+      add(line);
+      const eq = line.indexOf("=");
+      if (eq >= 0) addValue(line.slice(eq + 1).trim()); // the block may be a mis-quoted file whose later lines are assignments
+      return false;
+    }
+    const last = line.slice(0, at);
+    open!.parts.push(last);
+    add(last);
+    add(open!.parts.join("\n"));
+    open = undefined;
+    return true;
+  };
   for (const line of text.split(/\r?\n/)) {
-    if (line.trimStart().startsWith("#")) continue;
+    if (open) {
+      closeBlock(line);
+      continue;
+    }
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
     const eq = line.indexOf("=");
-    if (eq < 0) continue;
+    if (eq < 0) {
+      add(trimmed);
+      continue;
+    }
     const v = line.slice(eq + 1).trim();
-    if (v) out.add(v);
-    const q = v[0];
-    if (q === '"' || q === "'" || q === "`") {
-      // an unterminated quote is the usual reason the parser rejects a file: take it with or without a closing quote
-      out.add(v.length >= 2 && v.endsWith(q) ? v.slice(1, -1) : v.slice(1));
+    addValue(v);
+    const delim = QUOTES.find((q) => v.startsWith(q));
+    if (delim) {
+      const rest = v.slice(delim.length);
+      if (rest.indexOf(delim) < 0) {
+        add(rest);
+        open = { delim, parts: [rest] }; // continues on the following lines (an unterminated quote runs to the next one)
+      }
     }
   }
 }
@@ -306,7 +433,9 @@ function scanRawValues(project: Project, name: string, out: Set<string>): void {
 /**
  * Every form of every sensitive value in the project, for redaction: the resolved text and the text as
  * written (quoted, with escapes), from the schema and EVERY value file (stale ones included: they still
- * hold real secrets that can end up in a message). Undeclared keys count as sensitive. Never throws.
+ * hold real secrets that can end up in a message). Sensitive = the schema says so, or any layer marks the
+ * key `@sensitive`/`@proxy`; undeclared keys count as sensitive. Key names and references are never
+ * registered. Never throws.
  */
 export function collectSecrets(project: Project): string[] {
   const out = new Set<string>();
@@ -316,14 +445,18 @@ export function collectSecrets(project: Project): string[] {
   } catch {
     // unusable schema: every key counts as sensitive
   }
+  const layers: Layer[] = [];
   for (const name of [SCHEMA_NAME, ...project.valueFiles]) {
     try {
-      const layer = readLayer(project, name);
-      for (const [key, forms] of layer.forms) {
-        if (sensitiveByKey.get(key) ?? true) for (const f of forms) out.add(f);
-      }
+      layers.push(readLayer(project, name));
     } catch {
       scanRawValues(project, name, out);
+    }
+  }
+  const marked = new Set(layers.flatMap((l) => [...l.marked]));
+  for (const layer of layers) {
+    for (const [key, forms] of layer.forms) {
+      if ((sensitiveByKey.get(key) ?? true) || marked.has(key)) for (const f of forms) out.add(f);
     }
   }
   return [...out];
