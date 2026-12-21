@@ -105,11 +105,16 @@ interface Parsed {
   sources: Sources;
 }
 
-/** Decorators varlock allows only on an item (verified against varlock 1.26.0). In a header they invalidate the file. */
-const ITEM_ONLY_DECORATORS = new Set([
-  "required", "optional", "sensitive", "public", "internal", "dynamic", "static",
-  "type", "example", "docsUrl", "docs", "tag", "icon", "deprecated", "placeholder", "proxy",
+/**
+ * varlock 1.26.0's built-in item decorators (builtInItemDecorators), exact case. An item carrying any other
+ * decorator (a typo such as `@Sensitive`, an invented one, a plugin's) never gets the header default.
+ * In a header they invalidate the file (all are item-only except `proxy`, kept here fail-safe).
+ */
+export const ITEM_DECORATORS: ReadonlySet<string> = new Set([
+  "required", "optional", "sensitive", "public", "internal", "dynamic", "static", "type", "example",
+  "docsUrl", "docs", "tag", "icon", "deprecated", "auditIgnore", "placeholder", "proxy",
 ]);
+const ITEM_ONLY_LOWER = new Set([...ITEM_DECORATORS].map((n) => n.toLowerCase()));
 
 /** varlock's built-in data types (frozen-boot-keys BaseDataTypes + the deprecated `simple-object` alias). Only these defer to the header default. */
 export const BUILTIN_TYPES: ReadonlySet<string> = new Set([
@@ -133,7 +138,7 @@ function headerDefaults(file: ParsedEnvSpecFile): { defaultSensitive: boolean } 
   // varlock rejects a file whose header holds an item-only decorator, or that has a decorator in a detached
   // comment block. The author's intent (probably a marker like @sensitive) is lost, so stay sensitive.
   if (file.orphanCommentBlocks.some((b) => b.decoratorsArray.length > 0)) return { defaultSensitive: true };
-  if (file.decoratorsArray.some((d) => ITEM_ONLY_DECORATORS.has(d.name))) return { defaultSensitive: true };
+  if (file.decoratorsArray.some((d) => ITEM_ONLY_LOWER.has(d.name.toLowerCase()))) return { defaultSensitive: true };
   const decs = file.decoratorsArray.filter((d) => d.name === "defaultSensitive");
   const only = decs.length === 1 ? decs[0] : undefined;
   const literalFalse = only?.value instanceof ParsedEnvSpecStaticValue && only.value.value === false;
@@ -157,7 +162,8 @@ function parseItem(it: ParsedEnvSpecConfigItem, defaultSensitive: boolean): Pars
   const publicTightens = named("public").some(
     (d) => !(d.value === undefined || (d.value instanceof ParsedEnvSpecStaticValue && d.value.value === true)),
   );
-  const noOwnMarker = sens.length === 0 && named("public").length === 0 && !proxied && builtinTypes;
+  const allRecognised = decorators.every((d) => ITEM_DECORATORS.has(d.name));
+  const noOwnMarker = allRecognised && sens.length === 0 && named("public").length === 0 && !proxied && builtinTypes;
   const explicitNonSensitive = !proxied && !publicTightens && (literalFalse || (noOwnMarker && !defaultSensitive));
 
   const req = named("required").at(-1);

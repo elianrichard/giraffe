@@ -527,6 +527,31 @@ describe("header @defaultSensitive", () => {
     });
   });
 
+  describe("unrecognised decorators", () => {
+    const hf = H("@defaultSensitive=false");
+    it("an item with a misspelled, wrong-case or invented decorator stays sensitive", () => {
+      for (const d of ["@Sensitive", "@SENSITIVE", "@senstive", "@secret", "@sensitve=true", "@Public"]) {
+        expect(sens(hf + `# ${d}\nK=x\n`), d).toBe(true);
+      }
+      expect(sens(hf + "# @required @secret\nK=x\n")).toBe(true);
+      expect(sens(hf + "K=x # @Sensitive\n")).toBe(true);
+    });
+    it("every valid varlock item decorator keeps the default (optional, icon, internal, auditIgnore ...)", () => {
+      for (const d of ["@optional", "@icon=mdi:key", "@required", "@internal", "@dynamic", "@static", "@docsUrl=https://x.y", "@docs(https://x.y)", "@tag=a", "@deprecated", "@auditIgnore", "@placeholder=x", "@example=1", "@type=port"]) {
+        expect(sens(hf + `# ${d}\nK=x\n`), d).toBe(false);
+      }
+    });
+    it("a header decorator is matched case-insensitively", () => {
+      expect(sens("# @defaultSensitive=false\n# @Sensitive\n\nK=x\n")).toBe(true);
+      expect(sens("# @defaultSensitive=false\n# @REQUIRED\n\nK=x\n")).toBe(true);
+      expect(sens("# @defaultSensitive=false\n# @auditIgnore\n\nK=x\n")).toBe(true);
+    });
+    it("the exact simulated varlock init header is honored", () => {
+      const header = "# This env file uses @env-spec - see https://varlock.dev/env-spec for more info\n#\n# @defaultRequired=infer @defaultSensitive=false\n# @generateTsTypes(path=env.d.ts)\n# ----------\n\n";
+      expect(sens(header + "K=1\n")).toBe(false);
+    });
+  });
+
   it("@proxy items are sensitive under header false; non-bare @public too", () => {
     const items = load(H("@defaultSensitive=false") + "# @proxy\nI=x\n\n# @sensitive=false @proxy\nJ=x\n\n# @public=false\nP=x\n\nOK=1\n");
     expect(["I", "J", "P", "OK"].map((k) => byKey(items, k).sensitive)).toEqual([true, true, true, false]);

@@ -730,6 +730,27 @@ describe("header @defaultSensitive=false", () => {
     expect(entry(listEnv(p), "I").sensitive).toBe(true);
   });
 
+  it("items with an unrecognised decorator are masked and registered, in the schema and in a value file", () => {
+    const secrets = ["SENTINEL-abc123XYZ-secret-9876", "wrong-Case-Marker-value-44", "valuefile-unknown-dec-5555"];
+    const p = project({
+      ".env.schema": HDR + `# @Sensitive\nA=\n\n# @secret\nB=\n\nC=\n\n# @optional\nOPT=\n\n# @icon=mdi:key\nICO=\n`,
+      ".env": `A=${secrets[0]}\nB=${secrets[1]}\nC=${secrets[2]}\nOPT=visible-opt\nICO=visible-ico\n`,
+      ".env.local": "# @secret\nC=" + secrets[2] + "\n",
+    });
+    const e = listEnv(p);
+    for (const k of ["A", "B", "C"]) expect(entry(e, k).sensitive, k).toBe(true);
+    expect(entry(e, "OPT")).toMatchObject({ sensitive: false });
+    expect(entry(e, "ICO")).toMatchObject({ sensitive: false });
+    const json = JSON.stringify(e);
+    for (const secret of secrets) {
+      const chars = Array.from(secret);
+      for (let i = 0; i + 5 <= chars.length - 4; i++) expect(json.includes(chars.slice(i, i + 5).join("")), secret).toBe(false); // last4 is shown by design
+    }
+    const reg = [...collectSecrets(p)];
+    for (const secret of secrets) expect(reg).toContain(secret);
+    expect(reg).not.toContain("visible-opt");
+  });
+
   it("mixed schema: no 5-char window of any sensitive value leaks, non-sensitive values are shown", () => {
     const secrets = ["SENTINEL-abc123XYZ-secret-9876", "another-Sentinel-Zq81-secret", "third-hidden-Value-77aa"];
     const p = project({

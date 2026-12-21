@@ -17,7 +17,7 @@ import {
 import { maskValue, type MaskedValue } from "./mask.js";
 import { staticText } from "./parse-compare.js";
 import { PathNotAllowedError, resolveAllowedPath, type Project } from "./project.js";
-import { isBuiltinTypeValue, loadSchema, stripBom } from "./schema.js";
+import { ITEM_DECORATORS, isBuiltinTypeValue, loadSchema, stripBom } from "./schema.js";
 
 const SCHEMA_NAME = ".env.schema";
 const ENV_NAME = /^[A-Za-z0-9_-]+$/;
@@ -147,6 +147,8 @@ function readLayer(project: Project, name: string): Layer {
       // A custom (non built-in) @type decides sensitivity itself, and the highest layer's type wins in varlock.
       // (The schema layer is handled item by item in loadSchema, where an explicit @sensitive=false still wins.)
       if (name !== SCHEMA_NAME && it.decoratorsArray.some((d) => d.name === "type" && !isBuiltinTypeValue(d.value))) layer.marked.add(it.key);
+      // An unrecognised decorator (typo, wrong case, plugin) may have been meant as a marker: stay sensitive.
+      if (name !== SCHEMA_NAME && it.decoratorsArray.some((d) => !ITEM_DECORATORS.has(d.name))) layer.marked.add(it.key);
       // Resolvers such as keychain() and varlock() imply sensitivity in varlock; so do other opaque calls here.
       if (hasOpaqueCall(it.value)) layer.marked.add(it.key);
       // A bare `KEY=` sets no value (varlock 1.26.0): it must not override a lower layer. `KEY=""` does.
