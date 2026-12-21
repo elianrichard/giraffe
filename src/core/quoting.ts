@@ -4,7 +4,8 @@
 // never silently alter a value. Every candidate form is verified read-only against
 // @env-spec/parser (the real varlock parser) and against the line editor before it is returned.
 
-import { ParsedEnvSpecStaticValue, parseEnvSpecDotEnvFile } from "@env-spec/parser";
+import { parseEnvSpecDotEnvFile } from "@env-spec/parser";
+import { staticText } from "./parse-compare.js";
 import { appendKey, findKeyLines, setLiteralValue } from "./line-editor.js";
 
 export type Consumer = "varlock" | "compose" | "docker-run";
@@ -39,11 +40,8 @@ function parserReads(text: string): string | null {
   try {
     const items = parseEnvSpecDotEnvFile(`K=${text}\nZ=1\n`).configItems;
     if (items.map((i) => i.key).join() !== "K,Z") return null;
-    const z = items[1]!.value;
-    if (!(z instanceof ParsedEnvSpecStaticValue) || String(z.value) !== "1") return null;
-    const v = items[0]!.value;
-    if (v === undefined) return "";
-    return v instanceof ParsedEnvSpecStaticValue ? String(v.value) : null;
+    if (staticText(items[1]!.value) !== "1") return null;
+    return staticText(items[0]!.value);
   } catch {
     return null;
   }
