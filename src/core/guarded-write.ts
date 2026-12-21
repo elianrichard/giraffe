@@ -154,8 +154,11 @@ export function guardedWrite(
   if (intended.equals(original)) return { durable: true };
 
   // Refuse to overwrite someone else's change made after our read (e.g. during `edit`). A residual
-  // window remains between this re-read and the rename; closing it needs OS-level locking.
+  // window remains between this re-read and the rename; closing it needs OS-level locking. Also not
+  // covered: lstat checks only the LAST path component (a directory swapped for a link after the
+  // caller's resolveAllowedPath is not noticed), and lstat -> read is not atomic.
   let current: Buffer | undefined;
+  let unreadable = false; // present but not readable (e.g. a directory): never "absent"
   try {
     if (lstatSync(path).isSymbolicLink()) {
       throw new WriteGuardError(path, "the target is a symbolic link", "SYMLINK_TARGET");
@@ -163,10 +166,10 @@ export function guardedWrite(
     current = readFileSync(path);
   } catch (e) {
     if (e instanceof WriteGuardError) throw e;
-    current = undefined;
+    unreadable = (e as NodeJS.ErrnoException).code !== "ENOENT";
   }
   // A file that was absent must still be absent; one that existed must be unchanged.
-  if (existed ? !current?.equals(original) : current !== undefined) {
+  if (unreadable || (existed ? !current?.equals(original) : current !== undefined)) {
     throw new WriteGuardError(path, "the file changed while it was being edited", "CONCURRENT_MODIFICATION");
   }
 

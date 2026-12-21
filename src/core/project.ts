@@ -5,7 +5,7 @@
 // must use the RETURNED real path for every read and write, never the name they asked for.
 
 import { execFileSync } from "node:child_process";
-import { readdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 /**
@@ -44,28 +44,43 @@ export class PathNotAllowedError extends Error {
   }
 }
 
-function isFileAt(p: string): boolean {
-  try {
-    return statSync(p).isFile();
-  } catch {
-    return false;
-  }
-}
-
 const rank = (name: string) => {
   const i = (VALUE_FILE_LOAD_ORDER as readonly string[]).indexOf(name);
   return i < 0 ? VALUE_FILE_LOAD_ORDER.length : i;
 };
 
-function listValueFiles(root: string): string[] {
-  const names = readdirSync(root, { withFileTypes: true })
+const isInside = (root: string, p: string) => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
+
+/**
+ * The real path of `<root>/<name>` if giraffe may touch it: a regular file whose realpath is inside the
+ * real root and not under `<root>/.git` (a link into .git/config plus a value write could plant
+ * `core.fsmonitor`, i.e. code execution). Otherwise undefined. The one predicate behind valueFiles,
+ * the schema marker and resolveAllowedPath.
+ */
+function allowedRealPath(realRoot: string, name: string): string | undefined {
+  try {
+    const real = realpathSync(join(realRoot, name));
+    if (!isInside(realRoot, real) || isInside(join(realRoot, ".git"), real) || !statSync(real).isFile()) return undefined;
+    return real;
+  } catch {
+    return undefined;
+  }
+}
+
+function listValueFiles(realRoot: string): string[] {
+  const names = readdirSync(realRoot, { withFileTypes: true })
     .filter((d) => (d.isFile() || d.isSymbolicLink()) && (d.name === ".env" || d.name.startsWith(".env.")))
     .map((d) => d.name)
-    .filter((n) => !NOT_VALUE_FILES.has(n));
+    .filter((n) => !NOT_VALUE_FILES.has(n) && allowedRealPath(realRoot, n) !== undefined);
   return names.sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
-/** Walk up from startDir to the directory holding .env.schema. Starts from the real path, so symlink loops cannot spin. */
+/**
+ * Walk up from startDir to the directory holding .env.schema. Starts from the real path, so symlink loops
+ * cannot spin. A `.env.schema` that is present but not acceptable (a link leaving the root, dangling, a
+ * directory) is NOT a marker and ends the search with NoSchemaError: silently continuing upward could
+ * adopt an unrelated parent project. `schemaPath` and `root` are real paths.
+ */
 export function findProject(startDir: string): Project {
   let dir: string;
   try {
@@ -74,8 +89,16 @@ export function findProject(startDir: string): Project {
     throw new NoSchemaError();
   }
   for (;;) {
-    if (isFileAt(join(dir, SCHEMA_NAME))) {
-      return { root: dir, schemaPath: join(dir, SCHEMA_NAME), valueFiles: listValueFiles(dir) };
+    let present = true;
+    try {
+      lstatSync(join(dir, SCHEMA_NAME));
+    } catch {
+      present = false;
+    }
+    if (present) {
+      const schemaPath = allowedRealPath(dir, SCHEMA_NAME);
+      if (schemaPath === undefined) throw new NoSchemaError();
+      return { root: dir, schemaPath, valueFiles: listValueFiles(dir) };
     }
     const parent = dirname(dir);
     if (parent === dir) throw new NoSchemaError(); // filesystem root
@@ -83,25 +106,51 @@ export function findProject(startDir: string): Project {
   }
 }
 
-const isInside = (root: string, p: string) => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
-
 /**
  * Resolve `requested` (a file name from the project's list, or its absolute path) to the REAL path of
  * that file. Anything else, and any file whose realpath leaves the root, throws PathNotAllowedError.
  */
 export function resolveAllowedPath(project: Project, requested: string): string {
-  const fail = () => new PathNotAllowedError();
   const name = isAbsolute(requested) ? relative(project.root, requested) : requested;
-  const allowed = new Set([...project.valueFiles, basename(project.schemaPath)]);
-  if (!allowed.has(name)) throw fail();
-  try {
-    const root = realpathSync(project.root);
-    const real = realpathSync(join(root, name));
-    if (!isInside(root, real) || !statSync(real).isFile()) throw fail();
-    return real;
-  } catch {
-    throw fail();
+  const allowed = new Set([...project.valueFiles, SCHEMA_NAME]);
+  if (allowed.has(name)) {
+    try {
+      const real = allowedRealPath(realpathSync(project.root), name);
+      if (real !== undefined) return real;
+    } catch {
+      // fall through
+    }
   }
+  throw new PathNotAllowedError();
+}
+
+const CREATABLE_NAMES: ReadonlySet<string> = new Set([".env", ".env.local"]); // nameable without an environment
+
+/**
+ * Path for CREATING a value file that may not exist yet (first save). Only `.env` / `.env.local`; the
+ * entry must be absent or an existing regular non-symlink file (a symlink, even dangling, or a directory
+ * is refused). Returns `<real root>/<name>`.
+ */
+export function resolveCreatablePath(project: Project, name: string): string {
+  if (!CREATABLE_NAMES.has(name)) throw new PathNotAllowedError();
+  try {
+    const target = join(realpathSync(project.root), name);
+    try {
+      if (!lstatSync(target).isFile()) throw new PathNotAllowedError(); // lstat: a symlink is not isFile()
+    } catch (e) {
+      if (e instanceof PathNotAllowedError || (e as NodeJS.ErrnoException).code !== "ENOENT") throw new PathNotAllowedError();
+    }
+    return target;
+  } catch {
+    throw new PathNotAllowedError();
+  }
+}
+
+/** The environment for git: ours, minus variables that would point git at some other repository. */
+function gitEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"]) delete env[k];
+  return env;
 }
 
 /**
@@ -114,12 +163,16 @@ export function gitignoreWarnings(project: Project): string[] {
     const warnings: string[] = [];
     for (const name of project.valueFiles) {
       try {
-        execFileSync("git", ["check-ignore", "-q", "--", name], {
+        execFileSync("git", ["-c", "core.fsmonitor=false", "check-ignore", "-q", "--", name], {
           cwd: project.root,
           timeout: GIT_TIMEOUT_MS,
           stdio: "ignore",
+          env: gitEnv(),
         });
       } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+          return ["Cannot verify .gitignore coverage of the value files (git timed out)."];
+        }
         if ((e as { status?: number }).status === 1) {
           warnings.push(`${name} is not ignored by git: it may hold secrets and could be committed.`);
         } else {

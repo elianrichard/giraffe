@@ -815,7 +815,7 @@ describe("guardedWrite: symlink targets and createIfMissing", () => {
     expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
   });
 
-  it("guardedWrite with opts.createIfMissing:true treats a missing file as empty, creates it exclusively with mode 0600; without the option a missing file still throws READ_FAILED", () => {
+  it("guardedWrite with opts.createIfMissing:true treats a missing file as empty, creates it exclusively (wx semantics via exclusive link, so a concurrent creator is never clobbered) with mode 0600, and the TOCTOU re-read treats still-absent as unchanged; without the option a missing file still throws READ_FAILED", () => {
     expect(codeOf(() => guardedWrite(file, newFile("A=1\n")))).toBe("READ_FAILED");
     expect(fs.existsSync(file)).toBe(false);
 
@@ -858,5 +858,40 @@ describe("guardedWrite: symlink targets and createIfMissing", () => {
     put("A=old\n");
     guardedWrite(file, (o) => setLiteralValue(o, "A", "new"), { createIfMissing: true });
     expect(read().toString()).toBe("A=new\n");
+  });
+
+  it("a file with IDENTICAL bytes appearing during the edit is still CONCURRENT_MODIFICATION, never durable:false", () => {
+    expect(
+      codeOf(() =>
+        guardedWrite(
+          file,
+          () => {
+            fs.writeFileSync(file, "A=1\n");
+            return newFile("A=1\n")();
+          },
+          { createIfMissing: true },
+        ),
+      ),
+    ).toBe("CONCURRENT_MODIFICATION");
+    expect(read().toString()).toBe("A=1\n");
+  });
+
+  it("an unreadable (non-ENOENT) target at the re-read is CONCURRENT_MODIFICATION, path-only", () => {
+    let err: unknown;
+    try {
+      guardedWrite(
+        file,
+        () => {
+          fs.mkdirSync(file); // appears as a directory
+          return newFile("A=1\n")();
+        },
+        { createIfMissing: true },
+      );
+    } catch (e) {
+      err = e;
+    }
+    expect((err as WriteGuardError).code).toBe("CONCURRENT_MODIFICATION");
+    expect((err as Error).message).toBe(`refusing to write ${file}: the file changed while it was being edited`);
+    expect(fs.statSync(file).isDirectory()).toBe(true);
   });
 });

@@ -10,6 +10,7 @@ import {
   gitignoreWarnings,
   NoSchemaError,
   resolveAllowedPath,
+  resolveCreatablePath,
   VALUE_FILE_LOAD_ORDER,
 } from "../../src/core/project.js";
 
@@ -93,6 +94,89 @@ describe("findProject", () => {
   });
 });
 
+describe("findProject: schema marker", () => {
+  it("a .env.schema symlink resolving outside the root is not accepted (NoSchemaError), nothing outside is read", () => {
+    fs.mkdirSync(path.join(dir, "p2"));
+    fs.writeFileSync(path.join(outside, "schema"), "X=\n");
+    fs.symlinkSync(path.join(outside, "schema"), path.join(dir, "p2", ".env.schema"));
+    expect(thrown(() => findProject(path.join(dir, "p2")))).toBeInstanceOf(NoSchemaError);
+  });
+
+  it("a dangling or directory .env.schema is not a marker either, and does not fall through to a parent project", () => {
+    fs.mkdirSync(path.join(dir, "d1", ".env.schema"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "d2"));
+    fs.symlinkSync("nope", path.join(dir, "d2", ".env.schema"));
+    expect(thrown(() => findProject(path.join(dir, "d1")))).toBeInstanceOf(NoSchemaError);
+    expect(thrown(() => findProject(path.join(dir, "d2")))).toBeInstanceOf(NoSchemaError);
+  });
+
+  it("an in-root .env.schema symlink yields the REAL schema path, and everything listed is a realpath inside root", () => {
+    fs.rmSync(path.join(dir, ".env.schema"));
+    fs.writeFileSync(path.join(dir, "schema.real"), "A=\n");
+    fs.symlinkSync("schema.real", path.join(dir, ".env.schema"));
+    touch(".env");
+    const p = findProject(dir);
+    expect(p.schemaPath).toBe(path.join(root, "schema.real"));
+    expect(resolveAllowedPath(p, ".env.schema")).toBe(p.schemaPath);
+    expect(p.root).toBe(root);
+  });
+
+  it("valueFiles omits symlinks to directories or outside files, and links into .git", () => {
+    fs.mkdirSync(path.join(dir, "adir"));
+    fs.symlinkSync("adir", path.join(dir, ".env.dirlink"));
+    fs.symlinkSync(path.join(outside, "x"), path.join(dir, ".env.dangling"));
+    fs.mkdirSync(path.join(dir, ".git"));
+    fs.writeFileSync(path.join(dir, ".git", "config"), "[core]\n");
+    fs.symlinkSync(".git/config", path.join(dir, ".env.local"));
+    touch(".env");
+    expect(findProject(dir).valueFiles).toEqual([".env"]);
+  });
+});
+
+describe("resolveAllowedPath: .git", () => {
+  it("refuses a value file whose realpath is under <root>/.git", () => {
+    fs.mkdirSync(path.join(dir, ".git"));
+    fs.writeFileSync(path.join(dir, ".git", "config"), "[core]\n");
+    fs.symlinkSync(".git/config", path.join(dir, ".env.local"));
+    const p = { ...findProject(dir), valueFiles: [".env.local"] }; // even if a caller lists it
+    expect(thrown(() => resolveAllowedPath(p, ".env.local")).message).toMatch(/not an allowed/);
+    expect(fs.readFileSync(path.join(dir, ".git", "config"), "utf8")).toBe("[core]\n");
+  });
+});
+
+describe("resolveCreatablePath", () => {
+  const NOT_ALLOWED = /not an allowed/;
+  it("returns <real root>/<name> for .env and .env.local, absent or an existing regular file", () => {
+    const p = findProject(dir);
+    expect(resolveCreatablePath(p, ".env")).toBe(path.join(root, ".env"));
+    touch(".env.local", "A=1\n");
+    expect(resolveCreatablePath(p, ".env.local")).toBe(path.join(root, ".env.local"));
+  });
+
+  it("refuses unknown names with the same fixed text as other refusals", () => {
+    const p = findProject(dir);
+    const msgs = new Set(
+      [".env.production", ".env.schema", "../.env", "sub/.env", "", path.join(root, ".env")].map(
+        (n) => thrown(() => resolveCreatablePath(p, n)).message,
+      ),
+    );
+    expect([...msgs]).toEqual([thrown(() => resolveAllowedPath(p, "nope")).message]);
+  });
+
+  it("refuses a dangling symlink, a symlink to a file, and a directory, creating nothing", () => {
+    const p = findProject(dir);
+    fs.symlinkSync(path.join(outside, "target"), path.join(dir, ".env"));
+    fs.writeFileSync(path.join(dir, "real"), "");
+    fs.symlinkSync("real", path.join(dir, ".env.local"));
+    expect(thrown(() => resolveCreatablePath(p, ".env")).message).toMatch(NOT_ALLOWED);
+    expect(thrown(() => resolveCreatablePath(p, ".env.local")).message).toMatch(NOT_ALLOWED);
+    expect(fs.existsSync(path.join(outside, "target"))).toBe(false);
+    fs.rmSync(path.join(dir, ".env"));
+    fs.mkdirSync(path.join(dir, ".env"));
+    expect(thrown(() => resolveCreatablePath(p, ".env")).message).toMatch(NOT_ALLOWED);
+  });
+});
+
 describe("resolveAllowedPath", () => {
   const NOT_ALLOWED = /not an allowed/;
 
@@ -121,7 +205,7 @@ describe("resolveAllowedPath", () => {
     fs.writeFileSync(path.join(outside, "secret.env"), "S=1\n");
     fs.symlinkSync(path.join(outside, "secret.env"), path.join(dir, ".env.production"));
     const p = findProject(dir);
-    expect(p.valueFiles).toContain(".env.production");
+    expect(p.valueFiles).not.toContain(".env.production"); // only entries resolveAllowedPath would accept are listed
     const bad = [
       "../.env",
       `../${path.basename(root)}/.env`,
@@ -168,7 +252,7 @@ describe("resolveAllowedPath", () => {
     expect(thrown(() => resolveAllowedPath(findProject(dir), ".env")).message).toMatch(NOT_ALLOWED);
   });
 
-  it("every writer is handed the resolved path: writing through an in-root symlink changes the target and keeps the link intact", () => {
+  it("every writer is handed the resolved path (a test writes through an in-root symlink and asserts the link target changed and the link itself is intact)", () => {
     fs.writeFileSync(path.join(dir, "real.env"), "A=old\n");
     fs.symlinkSync("real.env", path.join(dir, ".env"));
     const resolved = resolveAllowedPath(findProject(dir), ".env");
@@ -181,6 +265,22 @@ describe("resolveAllowedPath", () => {
 
 describe("gitignoreWarnings", () => {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+  const saved = { ...process.env };
+  beforeEach(() => {
+    // Isolate from the developer machine's git config (and from any GIT_DIR the test runner inherited).
+    const cfg = path.join(outside, "gitconfig");
+    fs.writeFileSync(cfg, "");
+    process.env.GIT_CONFIG_GLOBAL = cfg;
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    process.env.HOME = outside;
+    process.env.XDG_CONFIG_HOME = outside;
+    delete process.env.GIT_DIR;
+    delete process.env.GIT_WORK_TREE;
+  });
+  afterEach(() => {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  });
 
   it("gitignoreWarnings flags a value file that is not ignored", () => {
     git("init", "-q");
@@ -190,7 +290,7 @@ describe("gitignoreWarnings", () => {
     const w = gitignoreWarnings(findProject(dir));
     expect(w).toHaveLength(1);
     expect(w[0]).toContain(".env.production");
-    expect(w[0]).not.toContain("cannot verify");
+    expect(w[0]).not.toMatch(/cannot verify/i);
   });
 
   it("returns no warnings when every value file is ignored", () => {
