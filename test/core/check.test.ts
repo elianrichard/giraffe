@@ -1,0 +1,361 @@
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runCheckCommand } from "../../src/cli/check.js";
+import { formatCheck, runCheck, type CheckReport } from "../../src/core/check.js";
+import { findProject, type Project } from "../../src/core/project.js";
+import { scanCodeForKeys } from "../../src/core/scan.js";
+
+let dir: string;
+let outside: string;
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-check-"));
+  outside = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-check-outside-"));
+});
+afterEach(() => {
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(outside, { recursive: true, force: true });
+});
+
+const GITIGNORE = ".env\n.env.*\n!.env.schema\n!.env.example\n";
+
+/** A project in `dir` that is a git repo ignoring its value files, so gitignore warnings do not add noise. */
+function project(files: Record<string, string>, opts: { git?: boolean } = {}): Project {
+  if (opts.git !== false) {
+    execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
+    fs.writeFileSync(path.join(dir, ".gitignore"), GITIGNORE);
+  }
+  for (const [name, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    fs.writeFileSync(path.join(dir, name), content);
+  }
+  return findProject(dir);
+}
+
+const EMPTY: CheckReport = {
+  missingValue: [],
+  invalidValue: [],
+  undeclaredInCode: [],
+  undeclaredInValues: [],
+  unusedInSchema: [],
+  exampleOutOfDate: false,
+  parserSensitive: [],
+  secretParserWarnings: 0,
+  exportLines: [],
+  gitignoreWarnings: [],
+  unknownDecorators: [],
+  shortSecrets: [],
+  valueFileNotes: [],
+  cannotVerify: [],
+};
+
+// ---------------------------------------------------------------------------------------------------
+describe("scanCodeForKeys", () => {
+  it("finds every supported access form and the files that use them", () => {
+    project({
+      ".env.schema": "A=\n",
+      "src/a.ts": 'const a = process.env.DOT_KEY; const b = process.env["BRACKET_KEY"]; const c = import.meta.env.VITE_KEY;\n',
+      "src/b.py": 'import os\nx = os.environ["PY_BRACKET"]\ny = os.getenv("PY_GETENV")\n',
+      "cmd/main.go": 'package main\nvar v = os.Getenv("GO_KEY")\n',
+      "src/c.ts": "process.env.DOT_KEY\n",
+    });
+    const found = scanCodeForKeys(dir);
+    expect([...found.keys()].sort()).toEqual(["BRACKET_KEY", "DOT_KEY", "GO_KEY", "PY_BRACKET", "PY_GETENV", "VITE_KEY"]);
+    expect(found.get("DOT_KEY")).toEqual(["src/a.ts", "src/c.ts"]);
+    expect(found.get("GO_KEY")).toEqual(["cmd/main.go"]);
+  });
+
+  it("skips node_modules, .git, dist and every file whose name starts with .env", () => {
+    project({
+      ".env.schema": "A=\n",
+      "src/ok.ts": "process.env.WANTED\n",
+      "node_modules/pkg/i.js": "process.env.FROM_NODE_MODULES\n",
+      "dist/out.js": "process.env.FROM_DIST\n",
+      "sub/node_modules/x.js": "process.env.FROM_NESTED_NODE_MODULES\n",
+      ".git/hooks/h.js": "process.env.FROM_GIT\n",
+      ".env.bak.js": "process.env.FROM_ENV_BAK\n",
+      ".env.production.local.ts": "process.env.FROM_ENV_PROD\n",
+      ".env": "process.env.FROM_DOT_ENV\n",
+    });
+    expect([...scanCodeForKeys(dir).keys()]).toEqual(["WANTED"]);
+  });
+
+  it("never follows symlinks: not out of the root, not in a loop", () => {
+    fs.writeFileSync(path.join(outside, "leak.js"), "process.env.OUTSIDE_KEY\n");
+    project({ ".env.schema": "A=\n", "src/ok.ts": "process.env.INSIDE_KEY\n" });
+    fs.symlinkSync(outside, path.join(dir, "linked-dir"));
+    fs.symlinkSync(path.join(outside, "leak.js"), path.join(dir, "linked-file.js"));
+    fs.symlinkSync(dir, path.join(dir, "src", "loop"));
+    expect([...scanCodeForKeys(dir).keys()]).toEqual(["INSIDE_KEY"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+describe("runCheck drift", () => {
+  it("reports a key used in code but not in the schema", () => {
+    const r = runCheck(project({ ".env.schema": "# @sensitive=false\nKNOWN=\n", "src/a.ts": "process.env.KNOWN; process.env.MISSING_FROM_SCHEMA;\n" }));
+    expect(r.undeclaredInCode).toEqual(["MISSING_FROM_SCHEMA"]);
+  });
+
+  it("reports a schema key never used", () => {
+    const r = runCheck(project({ ".env.schema": "# @sensitive=false\nUSED=\n\n# @sensitive=false\nNEVER=\n", "src/a.ts": "process.env.USED\n" }));
+    expect(r.unusedInSchema).toEqual(["NEVER"]);
+  });
+
+  it("reports a required key with no value", () => {
+    const r = runCheck(
+      project({
+        ".env.schema": "# @required\nNEEDED=\n\n# @required\nHAVE=\n\n# @required\nMANAGED=concat(a,b)\n\nOPTIONAL=\n",
+        ".env": "HAVE=value-long-enough-here\n",
+      }),
+    );
+    expect(r.missingValue).toEqual(["NEEDED"]);
+  });
+
+  it("uses a bare KEY= in a value file as unset, a quoted empty string as unset", () => {
+    const r = runCheck(project({ ".env.schema": "# @required\nA=\n\n# @required\nB=\n", ".env": "A=\nB=\"\"\n" }));
+    expect(r.missingValue).toEqual(["A", "B"]);
+  });
+
+  it("lists keys whose values need quoting that docker run cannot read (parserSensitive)", () => {
+    const r = runCheck(
+      project({
+        ".env.schema": "# @defaultSensitive=false\n\nPLAIN=\n\nSPACED=\n\nHASHED=\n",
+        ".env": "PLAIN=simple\nSPACED='hello big world'\nHASHED='a #b'\n",
+      }),
+    );
+    expect(r.parserSensitive).toEqual(["HASHED", "SPACED"]);
+    expect(r.secretParserWarnings).toBe(0);
+  });
+
+  it("for sensitive keys the report carries a count only: never the name, never the value", () => {
+    const r = runCheck(
+      project({
+        ".env.schema": "# @sensitive\nTOKEN_WITH_SPACE=\n\n# @sensitive\nTOKEN_WITH_HASH=\n\n# @sensitive\nTOKEN_PLAIN=\n",
+        ".env": "TOKEN_WITH_SPACE='has a space in the value'\nTOKEN_WITH_HASH='x#y-secret-value-here'\nTOKEN_PLAIN=plainvalue-long-enough\nUNDECLARED=\"with space inside\"\n",
+        "src/a.ts": "process.env.TOKEN_WITH_SPACE; process.env.TOKEN_WITH_HASH; process.env.TOKEN_PLAIN; process.env.UNDECLARED;\n",
+      }),
+    );
+    expect(r.secretParserWarnings).toBe(3); // two declared + the undeclared key (always sensitive)
+    expect(r.parserSensitive).toEqual([]);
+    const text = JSON.stringify(r) + formatCheck(r);
+    expect(text).not.toContain("TOKEN_WITH_SPACE");
+    expect(text).not.toContain("TOKEN_WITH_HASH");
+    expect(text).not.toContain("has a space");
+    expect(formatCheck(r)).toContain("3 secret values may be misread by docker run; open giraffe ui to see which");
+  });
+
+  it("warns when a value file has export lines", () => {
+    const r = runCheck(project({ ".env.schema": "# @sensitive=false\nA=\n", ".env": "A=1\n", ".env.local": "export A=2\n" }));
+    expect(r.exportLines).toEqual([".env.local"]);
+  });
+
+  it("shortSecrets lists the key only, from the <8 and 8-15 length buckets of sensitive values", () => {
+    const r = runCheck(
+      project({
+        ".env.schema": "# @sensitive\nTINY=\n\n# @sensitive\nMEDIUM=\n\n# @sensitive\nBIGGER=\n\n# @sensitive\nLONG=\n\n# @sensitive=false\nPUBLIC_SHORT=\n",
+        ".env": "TINY=abc\nMEDIUM=abcdefghijkl\nBIGGER=abcdefghijklmnopqr\nLONG=abcdefghijklmnopqrstuvwxyz\nPUBLIC_SHORT=a\n",
+      }),
+    );
+    expect(r.shortSecrets).toEqual(["MEDIUM", "TINY"]);
+    expect(formatCheck(r)).not.toMatch(/\b(length|characters|chars)\b|<8|8-15/);
+  });
+
+  it("reports unknown decorators prominently, including misspelled markers that stay sensitive", () => {
+    const r = runCheck(
+      project({
+        ".env.schema": "# @defaultSensitive=false\n\n# @Sensitive\nTYPO=\n\n# @flavor=spicy\n# @icon=x\n# @optional\nOTHER=\n\n# @required\nFINE=\n",
+        ".env": "FINE=1\n",
+      }),
+    );
+    expect(r.unknownDecorators).toEqual(["OTHER @flavor", "TYPO @Sensitive"]);
+    expect(formatCheck(r)).toContain("unknown decorator: TYPO @Sensitive");
+  });
+
+  it("exampleOutOfDate compares key names of an existing .env.example with the schema, never its values", () => {
+    const schema = "# @sensitive=false\nA=\n\n# @sensitive=false\nB=\n";
+    expect(runCheck(project({ ".env.schema": schema, ".env.example": "A=\nB=\n" })).exampleOutOfDate).toBe(false);
+    fs.writeFileSync(path.join(dir, ".env.example"), "A=1\nOLD=sk-example-never-print-this\n");
+    const stale = runCheck(findProject(dir));
+    expect(stale.exampleOutOfDate).toBe(true);
+    expect(JSON.stringify(stale) + formatCheck(stale)).not.toContain("never-print");
+    fs.rmSync(path.join(dir, ".env.example"));
+    expect(runCheck(findProject(dir)).exampleOutOfDate).toBe(false); // no example: nothing to be out of date
+  });
+
+  it("an unparseable .env.example cannot be verified", () => {
+    const r = runCheck(project({ ".env.schema": "A=\n", ".env.example": 'A="unterminated\n' }));
+    expect(r.cannotVerify.join("\n")).toContain(".env.example");
+  });
+
+  it("reports a non-sensitive value that fails its @type by key only, and never lists a sensitive key as invalid", () => {
+    const r = runCheck(
+      project({
+        ".env.schema": "# @sensitive=false\n# @type=port\nPORT=\n\n# @sensitive\n# @type=enum(a,b)\nMODE=\n",
+        ".env": "PORT=notaport\nMODE=zzz\n",
+      }),
+    );
+    expect(r.invalidValue).toEqual(["PORT"]);
+  });
+
+  it("lists undeclared keys in value files (declared names only, as listEnv does)", () => {
+    const r = runCheck(project({ ".env.schema": "A=\n", ".env": "A=1\nSTRAY_KEY=1\n" }));
+    expect(r.undeclaredInValues).toEqual(["STRAY_KEY"]);
+  });
+
+  it("a clean project has no problems and says so", () => {
+    const p = project({
+      ".env.schema": "# @sensitive=false\n# @required\nA=\n",
+      ".env": "A=1\n",
+      "src/a.ts": "process.env.A\n",
+      ".env.example": "A=\n",
+    });
+    const r = runCheck(p);
+    expect(r).toEqual(EMPTY);
+    expect(formatCheck(r)).toBe("giraffe check: no problems found");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+describe("formatCheck", () => {
+  it("formatCheck output for the drift fixture matches the snapshot", () => {
+    fs.cpSync(new URL("../fixtures/drift", import.meta.url), dir, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
+    fs.writeFileSync(path.join(dir, ".gitignore"), GITIGNORE);
+    fs.writeFileSync(
+      path.join(dir, ".env"),
+      [
+        "PORT=3000",
+        "API_TOKEN=sk_live_abcdefghijklmnopqrstuvwxyz",
+        "SPACED_SECRET='has a space in this secret value'",
+        "SHORT_SECRET=abc",
+        "SITE_URL=not-a-url",
+        "TYPO_KEY=typo-secret-value-1234567890",
+        "UNUSED_KEY=x",
+        "",
+      ].join("\n"),
+    );
+    fs.writeFileSync(path.join(dir, ".env.local"), "export NOTE_TEXT='hello big world'\n");
+    const report = runCheck(findProject(dir));
+    const out = formatCheck(report);
+
+    expect(out).toBe(
+      [
+        "giraffe check: 11 problems found",
+        "- missing value: DB_PASSWORD (required)",
+        "- invalid value: SITE_URL",
+        "- used in code, not in .env.schema: PY_ONLY_KEY",
+        "- used in code, not in .env.schema: UNDECLARED_IN_CODE",
+        "- in .env.schema, never used in code: UNUSED_KEY",
+        "- unknown decorator: TYPO_KEY @Sensitive (a misspelled marker: the key is treated as sensitive)",
+        "- short secret: SHORT_SECRET",
+        "- docker run may misread the value of: NOTE_TEXT",
+        "- 1 secret values may be misread by docker run; open giraffe ui to see which",
+        "- export line in .env.local",
+        "- .env.example keys differ from .env.schema",
+        "Run giraffe ui to fix values.",
+      ].join("\n"),
+    );
+
+    // The sensitive key with a space is counted, never named; no secret value appears anywhere.
+    expect(report.secretParserWarnings).toBe(1);
+    expect(report.parserSensitive).toEqual(["NOTE_TEXT"]);
+    const everything = JSON.stringify(report) + out;
+    for (const leak of ["SPACED_SECRET", "has a space", "sk_live_", "abc", "typo-secret", "must-never-print", "3000"]) {
+      expect(everything).not.toContain(leak);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+describe("fail closed", () => {
+  const TOKEN_NAME = "Xq9TokenBody7zQ"; // `Xq9TokenBody7zQ==` pasted on its own line parses as this key with value "="
+  const SCHEMA = "# @required\n# @type=enum(alpha,beta)\nMODE=\n\n# @required\nAPI_KEY=\n";
+  const ENV = `MODE=zzz-not-an-option\nAPI_KEY=a-long-secret-value-0123456789\n${TOKEN_NAME}==\n`;
+  const noOk = (text: string) => {
+    expect(text).not.toMatch(/\bOK\b/i);
+    expect(text).not.toContain("all required keys are set");
+    expect(text).not.toContain("no problems");
+  };
+
+  it("check fails closed on a broken layer and prints nothing it must not", async () => {
+    project({ ".env.schema": SCHEMA, ".env": ENV, ".env.local": 'BROKEN="unterminated\n', "src/a.ts": "process.env.MODE; process.env.API_KEY;\n" });
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCheckCommand(dir, [], { out: (s) => out.push(s), err: (s) => err.push(s) });
+    const text = [...out, ...err].join("\n");
+
+    expect(code).toBe(1);
+    expect(text).toContain("cannot verify");
+    expect(text).toContain(".env.local"); // the file NAME only
+    noOk(text);
+    expect(text).not.toContain(TOKEN_NAME);
+    expect(text).not.toMatch(/invalid/i); // no validity line for the sensitive enum key
+    expect(text).not.toContain("zzz-not-an-option");
+    expect(text).not.toContain("unterminated");
+    expect(text).not.toContain("missing value"); // no value-derived list from a layer that cannot be trusted
+
+    const report = runCheck(findProject(dir));
+    expect(report.cannotVerify.length).toBeGreaterThan(0);
+    expect(JSON.stringify(report)).not.toContain(TOKEN_NAME);
+  });
+
+  it("with every layer readable, a withheld token name and a sensitive key's validity are still never printed", () => {
+    project({ ".env.schema": SCHEMA, ".env": ENV, "src/a.ts": "process.env.MODE; process.env.API_KEY;\n" });
+    const r = runCheck(findProject(dir));
+    const text = JSON.stringify(r) + formatCheck(r);
+    expect(r.invalidValue).toEqual([]);
+    expect(r.undeclaredInValues).toEqual([]);
+    expect(text).not.toContain(TOKEN_NAME);
+    expect(text).not.toContain("MODE");
+    expect(formatCheck(r)).not.toMatch(/invalid/i);
+    expect(text).toContain("hidden"); // the count-only note
+  });
+
+  it("an unreadable schema cannot be verified either", async () => {
+    project({ ".env.schema": 'A="unterminated\n', ".env": "A=1\n" });
+    const r = runCheck(findProject(dir));
+    expect(r.cannotVerify.length).toBeGreaterThan(0);
+    const text = formatCheck(r);
+    noOk(text);
+    expect(text).not.toContain("unterminated");
+  });
+
+  it("an environment-specific file that is not applied makes the result unverifiable", () => {
+    project({ ".env.schema": "# @currentEnv=$APP_ENV\n\n# @required\nAPP_ENV=\n", ".env.staging": "APP_ENV=x\n" });
+    const r = runCheck(findProject(dir));
+    expect(r.cannotVerify.length).toBeGreaterThan(0);
+    noOk(formatCheck(r));
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+describe("giraffe check command", () => {
+  const run = async (args: string[] = []) => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCheckCommand(dir, args, { out: (s) => out.push(s), err: (s) => err.push(s) });
+    return { code, out: out.join("\n"), err: err.join("\n") };
+  };
+
+  it("exits 0 and prints the clean message when nothing is wrong", async () => {
+    project({ ".env.schema": "# @sensitive=false\nA=\n", ".env": "A=1\n", "src/a.ts": "process.env.A\n", ".env.example": "A=\n" });
+    expect(await run()).toEqual({ code: 0, out: "giraffe check: no problems found", err: "" });
+  });
+
+  it("exits 1 and prints the report when a list is non-empty", async () => {
+    project({ ".env.schema": "# @required\nA=\n", ".env": "", "src/a.ts": "process.env.A\n" });
+    const r = await run();
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("missing value: A (required)");
+    expect(r.out.endsWith("Run giraffe ui to fix values.")).toBe(true);
+  });
+
+  it("exits 1 with a message when there is no project, and 2 for unexpected arguments", async () => {
+    expect((await run()).code).toBe(1);
+    expect((await run()).err).toContain(".env.schema");
+    expect((await run(["--bogus"])).code).toBe(2);
+  });
+});
