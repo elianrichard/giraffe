@@ -145,6 +145,44 @@ function headerDefaults(file: ParsedEnvSpecFile): { defaultSensitive: boolean } 
   return { defaultSensitive: !literalFalse };
 }
 
+/** Root (header) decorators varlock documents, used only to recognise a TYPO of one (plugins add others). */
+const ROOT_DECORATORS = [
+  "defaultSensitive", "defaultRequired", "currentEnv", "envFlag", "generateTypes", "generateTsTypes",
+  "redactLogs", "preventLeaks", "plugin", "import", "disable", "setValuesBulk", "init",
+];
+
+function editDistance(a: string, b: string): number {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[b.length]!;
+}
+
+/**
+ * Header problems that silently leave the schema's defaults at "sensitive" (decorator NAMES only, never values):
+ * an item-only decorator in the root header or any decorator in a detached comment block (varlock rejects the
+ * file, see headerDefaults), and a header decorator that is a near-miss of a root decorator (`@defaultSensitve`).
+ * Unrecognised names far from any known root decorator are not reported: plugins add their own.
+ */
+export function schemaHeaderIssues(bytes: Uint8Array): string[] {
+  const file = parseFile(stripBom(bytes).text);
+  if (!file) throw new Error("Failed to parse schema file");
+  const out: string[] = [];
+  for (const b of file.orphanCommentBlocks) for (const d of b.decoratorsArray) out.push(`@${d.name} (in a comment block detached from any item)`);
+  for (const d of file.decoratorsArray) {
+    if (ITEM_ONLY_LOWER.has(d.name.toLowerCase())) out.push(`@${d.name} (an item decorator in the schema header)`);
+    else if (!ROOT_DECORATORS.includes(d.name) && ROOT_DECORATORS.some((r) => editDistance(r.toLowerCase(), d.name.toLowerCase()) <= (d.name.length >= 8 ? 2 : 1))) {
+      out.push(`@${d.name} (not a recognised header decorator)`);
+    }
+  }
+  return [...new Set(out)];
+}
+
 function parseItem(it: ParsedEnvSpecConfigItem, defaultSensitive: boolean): Parsed {
   const decorators = it.decoratorsArray;
   const named = (name: string) => decorators.filter((d) => d.name === name);

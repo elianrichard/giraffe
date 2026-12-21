@@ -8,14 +8,14 @@
 // FAIL CLOSED: anything that makes a value-derived fact untrustworthy goes to `cannotVerify`, the value
 // lists are left empty, and the formatted report never says that all is well.
 
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnvSpecDotEnvFile } from "@env-spec/parser";
 import { PathNotAllowedError, gitignoreWarnings, resolveAllowedPath, type Project } from "./project.js";
 import { encodeValue } from "./quoting.js";
 import { scanCodeForKeys } from "./scan.js";
-import { ITEM_DECORATORS, loadSchema, stripBom } from "./schema.js";
-import { ValueFileError, listEnvWithNotes, readValues } from "./status.js";
+import { ITEM_DECORATORS, loadSchema, schemaHeaderIssues, stripBom } from "./schema.js";
+import { ValueFileError, label, listEnvWithNotes, readValues, valueLayerUnknownDecorators } from "./status.js";
 
 export interface CheckReport {
   /** Required schema keys with no value. */
@@ -36,6 +36,10 @@ export interface CheckReport {
   gitignoreWarnings: string[];
   /** `KEY @decorator` for every decorator varlock does not know (a misspelled marker leaves the key sensitive). */
   unknownDecorators: string[];
+  /** Schema header problems (decorator names only) that leave defaults at sensitive: misspelled, item-only or detached decorators. */
+  headerDecoratorIssues: string[];
+  /** Unknown decorators in value files on entries that are NOT listed (withheld names): a count, never a name. */
+  hiddenUnknownDecorators: number;
   /** Sensitive keys whose value falls in a short length bucket. The KEY only, never a length. */
   shortSecrets: string[];
   /** Count-only notes from the value listing (for example hidden entries with unusual names). */
@@ -46,9 +50,7 @@ export interface CheckReport {
 
 const SHORT_BUCKETS: ReadonlySet<string> = new Set(["<8", "8-15"]);
 const HIDDEN_NOTE = /^\d+ undeclared entries with unusual names were hidden\.$/;
-const BASE_NAMES: ReadonlySet<string> = new Set([".env", ".env.local"]);
-/** An environment-specific file name is derived from a value (the current environment): never printed. */
-const label = (name: string) => (BASE_NAMES.has(name) ? name : "an environment-specific value file");
+const NOT_VALUE_FILES: ReadonlySet<string> = new Set([".env.schema", ".env.example"]);
 const sorted = (xs: Iterable<string>) => [...new Set(xs)].sort();
 const printable = (s: string) => s.replace(/[^\x20-\x7e]/g, "?").slice(0, 64);
 
@@ -71,18 +73,37 @@ function exampleKeys(project: Project): Set<string> | undefined | null {
   }
 }
 
+/** Value files with a genuine `export KEY=v` item. Uses the parser's item offsets, so a line inside a quoted value never counts. */
 function filesWithExportLines(project: Project, cannotVerify: string[]): string[] {
   const out: string[] = [];
   for (const name of project.valueFiles) {
     try {
       const text = stripBom(readFileSync(resolveAllowedPath(project, name))).text;
-      if (/^[ \t]*export[ \t]/m.test(text)) out.push(label(name));
-    } catch (e) {
-      if (!(e instanceof PathNotAllowedError) && (e as NodeJS.ErrnoException).code === undefined) throw e;
+      for (const it of parseEnvSpecDotEnvFile(text).configItems) {
+        const start = (it.data as { _location?: { start?: { offset?: number } } })._location?.start?.offset;
+        if (typeof start !== "number") throw new Error("no location");
+        if (/^\s*export\s/.test(text.slice(start, start + 64))) {
+          out.push(label(name));
+          break;
+        }
+      }
+    } catch {
       cannotVerify.push(`${label(name)} could not be read to look for export lines`);
     }
   }
   return sorted(out);
+}
+
+/** `.env*` entries present in the root that listValueFiles refused (outside link, directory, dangling link): fixed text only. */
+function refusedValueFiles(project: Project): string[] {
+  try {
+    const allowed = new Set(project.valueFiles);
+    return readdirSync(project.root, { withFileTypes: true })
+      .filter((d) => (d.name === ".env" || d.name.startsWith(".env.")) && !NOT_VALUE_FILES.has(d.name.toLowerCase()) && !allowed.has(d.name))
+      .map((d) => `${label(d.name)} is not an allowed project file (a link leaving the project, a directory or a broken link), so its values cannot be verified`);
+  } catch {
+    return ["the project directory could not be listed, so value files cannot be verified"];
+  }
 }
 
 export function runCheck(project: Project): CheckReport {
@@ -98,6 +119,8 @@ export function runCheck(project: Project): CheckReport {
     exportLines: [],
     gitignoreWarnings: [],
     unknownDecorators: [],
+    headerDecoratorIssues: [],
+    hiddenUnknownDecorators: 0,
     shortSecrets: [],
     valueFileNotes: [],
     cannotVerify: [],
@@ -122,6 +145,12 @@ export function runCheck(project: Project): CheckReport {
     items.flatMap((i) => i.unknownDecorators.filter((d) => !ITEM_DECORATORS.has(d)).map((d) => `${i.key} @${printable(d)}`)),
   );
 
+  try {
+    r.headerDecoratorIssues = sorted(schemaHeaderIssues(readFileSync(project.schemaPath)).map(printable));
+  } catch {
+    r.cannotVerify.push("the schema header could not be checked");
+  }
+
   // .env.example: key names only, compared with the schema's.
   const example = exampleKeys(project);
   if (example === null) r.cannotVerify.push(".env.example could not be read or parsed");
@@ -134,7 +163,7 @@ export function runCheck(project: Project): CheckReport {
 
   // Everything below derives from values: all of it or none of it.
   let values: Map<string, string> | undefined;
-  const untrusted: string[] = [];
+  const untrusted: string[] = refusedValueFiles(project);
   try {
     values = readValues(project);
   } catch (e) {
@@ -154,6 +183,11 @@ export function runCheck(project: Project): CheckReport {
     return r;
   }
 
+  // Unknown decorators in applied value files: the key is named only when listEnvWithNotes lists it.
+  const listed = new Set(entries.map((e) => e.key));
+  const fromValues = valueLayerUnknownDecorators(project);
+  r.unknownDecorators = sorted([...r.unknownDecorators, ...fromValues.filter((u) => listed.has(u.key)).map((u) => `${u.key} @${printable(u.name)}`)]);
+  r.hiddenUnknownDecorators = fromValues.filter((u) => !listed.has(u.key)).length;
   r.missingValue = sorted(entries.filter((e) => !e.undeclared && e.required && e.masked.state === "unset").map((e) => e.key));
   r.invalidValue = sorted(entries.filter((e) => !e.sensitive && e.valid === false).map((e) => e.key));
   r.undeclaredInValues = sorted(entries.filter((e) => e.undeclared).map((e) => e.key));
@@ -182,6 +216,8 @@ export function formatCheck(r: CheckReport): string {
   for (const d of r.unknownDecorators) {
     lines.push(`unknown decorator: ${d} (a misspelled marker: the key is treated as sensitive)`);
   }
+  for (const h of r.headerDecoratorIssues) lines.push(`schema header: ${h}; the defaults stay sensitive`);
+  if (r.hiddenUnknownDecorators > 0) lines.push(`${r.hiddenUnknownDecorators} unknown decorators on entries not listed here (names withheld)`);
   for (const k of r.shortSecrets) lines.push(`short secret: ${k}`);
   if (r.parserSensitive.length > 0) lines.push(...r.parserSensitive.map((k) => `docker run may misread the value of: ${k}`));
   if (r.secretParserWarnings > 0) {

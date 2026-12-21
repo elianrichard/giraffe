@@ -63,6 +63,8 @@ interface Layer {
   marked: Set<string>;
   /** `@currentEnv=$VAR` in the file's header: the variable name, or null when declared in some other shape. */
   currentEnv?: string | null;
+  /** Unrecognised decorators on items of a value file (key, decorator name; never a value). Empty for the schema layer. */
+  unknown: Array<{ key: string; name: string }>;
 }
 
 function leaves(node: unknown, out: Set<string>): void {
@@ -128,7 +130,7 @@ function readLayer(project: Project, name: string): Layer {
   }
   try {
     const file = parseEnvSpecDotEnvFile(text);
-    const layer: Layer = { name, cells: new Map(), forms: new Map(), types: new Map(), marked: new Set() };
+    const layer: Layer = { name, cells: new Map(), forms: new Map(), types: new Map(), marked: new Set(), unknown: [] };
     const header = file.decoratorsArray.find((d) => d.name === "currentEnv");
     if (header) {
       const v = header.value;
@@ -149,6 +151,7 @@ function readLayer(project: Project, name: string): Layer {
       if (name !== SCHEMA_NAME && it.decoratorsArray.some((d) => d.name === "type" && !isBuiltinTypeValue(d.value))) layer.marked.add(it.key);
       // An unrecognised decorator (typo, wrong case, plugin) may have been meant as a marker: stay sensitive.
       if (name !== SCHEMA_NAME && it.decoratorsArray.some((d) => !ITEM_DECORATORS.has(d.name))) layer.marked.add(it.key);
+      if (name !== SCHEMA_NAME) for (const d of it.decoratorsArray) if (!ITEM_DECORATORS.has(d.name)) layer.unknown.push({ key: it.key, name: d.name });
       // Resolvers such as keychain() and varlock() imply sensitivity in varlock; so do other opaque calls here.
       if (hasOpaqueCall(it.value)) layer.marked.add(it.key);
       // A bare `KEY=` sets no value (varlock 1.26.0): it must not override a lower layer. `KEY=""` does.
@@ -190,7 +193,7 @@ const BASE_NAMES: ReadonlySet<string> = new Set([SCHEMA_NAME, ".env", ".env.loca
  * How a file may be named in a note or error. An environment-specific file's name is derived from a VALUE
  * (the current environment), so it is never printed: it would disclose that value.
  */
-const label = (name: string) => (BASE_NAMES.has(name) ? name : "an environment-specific value file");
+export const label = (name: string) => (BASE_NAMES.has(name) ? name : "an environment-specific value file");
 
 /** Layers in varlock's load order. Files outside it (.env.bak, .env.sample, ...) are never read here. */
 function effectiveLayers(project: Project): Effective {
@@ -371,6 +374,14 @@ export function listEnvWithNotes(project: Project): { entries: EnvEntry[]; notes
   }
   if (withheld > 0) notes.push(`${withheld} undeclared entries with unusual names were hidden.`);
   return { entries, notes };
+}
+
+/**
+ * Unrecognised decorators (key and decorator NAME only) on items of the APPLIED value files. Each one silently
+ * forces its key sensitive. The caller must name a key only if listEnvWithNotes lists it (withheld names stay hidden).
+ */
+export function valueLayerUnknownDecorators(project: Project): Array<{ key: string; name: string }> {
+  return effectiveLayers(project).layers.flatMap((l) => l.unknown);
 }
 
 export function listEnv(project: Project): EnvEntry[] {

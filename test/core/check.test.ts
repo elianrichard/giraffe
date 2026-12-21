@@ -46,6 +46,8 @@ const EMPTY: CheckReport = {
   exportLines: [],
   gitignoreWarnings: [],
   unknownDecorators: [],
+  headerDecoratorIssues: [],
+  hiddenUnknownDecorators: 0,
   shortSecrets: [],
   valueFileNotes: [],
   cannotVerify: [],
@@ -357,5 +359,108 @@ describe("giraffe check command", () => {
     expect((await run()).code).toBe(1);
     expect((await run()).err).toContain(".env.schema");
     expect((await run(["--bogus"])).code).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+describe("fix round 1", () => {
+  const cmd = async () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCheckCommand(dir, [], { out: (s) => out.push(s), err: (s) => err.push(s) });
+    return { code, text: [...out, ...err].join("\n") };
+  };
+
+  it("a value file giraffe refuses (link leaving the project) cannot be verified: cannot verify, exit 1, no OK, no link target", async () => {
+    const target = path.join(outside, "elsewhere-secret.env");
+    fs.writeFileSync(target, "A=\n");
+    project({ ".env.schema": "# @required\nA=\n", ".env": "A=1\n", "src/a.ts": "process.env.A\n", ".env.example": "A=\n" });
+    fs.symlinkSync(target, path.join(dir, ".env.local"));
+    const { code, text } = await cmd();
+    expect(code).toBe(1);
+    expect(text).toContain("cannot verify");
+    expect(text).toContain(".env.local");
+    expect(text).not.toContain("elsewhere-secret");
+    expect(text).not.toContain(outside);
+    expect(text).not.toMatch(/\bOK\b|no problems|all required/i);
+    expect(text).not.toContain("missing value");
+  });
+
+  it("a directory or a dangling link named like a value file cannot be verified either", async () => {
+    project({ ".env.schema": "A=\n", ".env": "A=1\n", "src/a.ts": "process.env.A\n", ".env.example": "A=\n" });
+    fs.mkdirSync(path.join(dir, ".env.local"));
+    fs.symlinkSync(path.join(outside, "missing-target"), path.join(dir, ".env.staging"));
+    const { code, text } = await cmd();
+    expect(code).toBe(1);
+    expect(text).toContain("cannot verify: .env.local is not an allowed project file");
+    expect(text).toContain("cannot verify: an environment-specific value file is not an allowed project file");
+    expect(text).not.toContain("missing-target");
+    expect(text).not.toContain("no problems");
+  });
+
+  it("surfaces an unknown decorator in an applied value file, naming the key", () => {
+    const r = runCheck(project({ ".env.schema": "# @sensitive=false\nA=\n", ".env": "# @sensitve=false\nA=abcdefghijklmnopqrstuvwxyz\n", "src/a.ts": "process.env.A\n", ".env.example": "A=\n" }));
+    expect(r.unknownDecorators).toEqual(["A @sensitve"]);
+    expect(formatCheck(r)).toBe(
+      [
+        "giraffe check: 1 problem found",
+        "- unknown decorator: A @sensitve (a misspelled marker: the key is treated as sensitive)",
+        "Run giraffe ui to fix values.",
+      ].join("\n"),
+    );
+  });
+
+  it("never names a withheld token-shaped undeclared key that carries an unknown decorator; counts it instead", () => {
+    const name = "Xq9TokenBody7zQ";
+    const r = runCheck(project({ ".env.schema": "A=\n", ".env": `A=1\n# @weird\n${name}==\n`, "src/a.ts": "process.env.A\n", ".env.example": "A=\n" }));
+    const text = JSON.stringify(r) + formatCheck(r);
+    expect(text).not.toContain(name);
+    expect(text).not.toContain("@weird");
+    expect(r.hiddenUnknownDecorators).toBe(1);
+    expect(formatCheck(r)).toContain("1 unknown decorators on entries not listed here (names withheld)");
+  });
+
+  it("reports a misspelled schema header decorator", () => {
+    const r = runCheck(project({ ".env.schema": "# @defaultSensitve=false\n\n# @sensitive=false\nA=\n", "src/a.ts": "process.env.A\n", ".env.example": "A=\n" }));
+    expect(formatCheck(r)).toBe(
+      [
+        "giraffe check: 1 problem found",
+        "- schema header: @defaultSensitve (not a recognised header decorator); the defaults stay sensitive",
+        "Run giraffe ui to fix values.",
+      ].join("\n"),
+    );
+  });
+
+  it("reports an item decorator in the header and a decorator in a detached comment block", () => {
+    const header = runCheck(project({ ".env.schema": "# @sensitive=false\n\nA=\n", "src/a.ts": "process.env.A\n", ".env.example": "A=\n" }));
+    expect(header.headerDecoratorIssues).toEqual(["@sensitive (an item decorator in the schema header)"]);
+    fs.writeFileSync(path.join(dir, ".env.schema"), "# @defaultSensitive=false\n\nA=\n\n# @sensitive=false\n\nB=\n");
+    fs.writeFileSync(path.join(dir, "src", "a.ts"), "process.env.A; process.env.B;\n");
+    fs.writeFileSync(path.join(dir, ".env.example"), "A=\nB=\n");
+    const orphan = runCheck(findProject(dir));
+    expect(formatCheck(orphan)).toBe(
+      [
+        "giraffe check: 1 problem found",
+        "- schema header: @sensitive (in a comment block detached from any item); the defaults stay sensitive",
+        "Run giraffe ui to fix values.",
+      ].join("\n"),
+    );
+  });
+
+  it("an `export` line inside a sensitive multi-line value is not an export line; a genuine one still is", () => {
+    const files = {
+      ".env.schema": "# @sensitive\nSECRET=\n\n# @sensitive=false\nA=\n",
+      ".env": 'SECRET="first line of the key\nexport foo\nlast line"\n',
+    };
+    expect(runCheck(project(files)).exportLines).toEqual([]);
+    fs.writeFileSync(path.join(dir, ".env.local"), "export A=1\n");
+    expect(runCheck(findProject(dir)).exportLines).toEqual([".env.local"]);
+  });
+
+  it("a project that is not a git repository exits 1 with the gitignore cannot-verify line", async () => {
+    project({ ".env.schema": "# @sensitive=false\nA=\n", ".env": "A=1\n", "src/a.ts": "process.env.A\n", ".env.example": "A=\n" }, { git: false });
+    const { code, text } = await cmd();
+    expect(code).toBe(1);
+    expect(text).toContain("Cannot verify .gitignore coverage");
   });
 });
