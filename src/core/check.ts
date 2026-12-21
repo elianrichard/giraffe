@@ -73,6 +73,14 @@ function exampleKeys(project: Project): Set<string> | undefined | null {
   }
 }
 
+/**
+ * True when an item's span (its own comment block, then the key line) starts with `export`. Linear: `\s*` and the
+ * comment lines cannot match the same characters, so a failed match never backtracks exponentially.
+ */
+export function startsWithExport(span: string): boolean {
+  return /^\s*(?:#[^\n]*\n\s*)*export\s/.test(span);
+}
+
 /** Value files with a genuine `export KEY=v` item. Uses the parser's item offsets, so a line inside a quoted value never counts. */
 function filesWithExportLines(project: Project, cannotVerify: string[]): string[] {
   const out: string[] = [];
@@ -85,7 +93,7 @@ function filesWithExportLines(project: Project, cannotVerify: string[]): string[
         const end = loc?.end?.offset;
         if (typeof start !== "number" || typeof end !== "number") throw new Error("no location");
         // An item's span starts at its own comment block (any length), then whitespace, then the key: anchored, so value text never matches.
-        if (/^(?:[ \t]*#[^\n]*\n|\s)*export\s/.test(text.slice(start, end))) {
+        if (startsWithExport(text.slice(start, end))) {
           out.push(label(name));
           break;
         }

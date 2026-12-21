@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runCheckCommand } from "../../src/cli/check.js";
-import { formatCheck, runCheck, type CheckReport } from "../../src/core/check.js";
+import { formatCheck, runCheck, startsWithExport, type CheckReport } from "../../src/core/check.js";
 import { findProject, type Project } from "../../src/core/project.js";
 import { scanCodeForKeys } from "../../src/core/scan.js";
 
@@ -483,6 +483,39 @@ describe("fix round 2: export lines below comment blocks", () => {
     expect(exports("export A=1\n")).toEqual([".env"]);
     expect(exports(`${LONG}A="line one\nexport foo\nline three"\n`)).toEqual([]);
     expect(exports('# note\nA="x\n# c\nexport foo"\n')).toEqual([]);
+  });
+});
+
+describe("fix round 3: export detection is linear", () => {
+  it("startsWithExport finishes fast on thousands of indented comment lines, with the right answers", () => {
+    for (const n of [30, 5000, 20000]) {
+      const block = "  # c\n".repeat(n);
+      const t0 = performance.now();
+      expect(startsWithExport(`${block}A=1\n`)).toBe(false);
+      expect(startsWithExport(`${block}export A=1\n`)).toBe(true);
+      expect(startsWithExport(`${"  #\n".repeat(n)}X`)).toBe(false);
+      expect(performance.now() - t0).toBeLessThan(500);
+    }
+    expect(startsWithExport("# a\n  # b\nexport A=1\n")).toBe(true);
+    expect(startsWithExport('# a\nA="x\nexport y"\n')).toBe(false);
+  });
+
+  it("runCheck stays fast with a long indented comment block above a key (the parser rejects it: cannot verify, not a hang)", () => {
+    const env = `${"  # c\n".repeat(5000)}A=1\n`;
+    const t0 = performance.now();
+    const r = runCheck(project({ ".env.schema": "# @sensitive=false\nA=\n", ".env": env }));
+    expect(performance.now() - t0).toBeLessThan(2000);
+    expect(r.exportLines).toEqual([]);
+    expect(r.cannotVerify.length).toBeGreaterThan(0);
+  });
+
+  it("an item's span never starts inside the previous item's quoted value", () => {
+    // Probed with the parser: a quoted value holding `\n#` and `export` lines belongs wholly to its own item.
+    const env = 'A="x\n#\nexport y"\n# c\nB=2\nC="v\n# d\nexport z\n#"\nD=1\n';
+    const r = runCheck(project({ ".env.schema": "# @sensitive=false\nA=\n\n# @sensitive=false\nB=\n\n# @sensitive=false\nC=\n\n# @sensitive=false\nD=\n", ".env": env }));
+    expect(r.exportLines).toEqual([]);
+    fs.writeFileSync(path.join(dir, ".env"), `${env}# e\nexport E=1\n`);
+    expect(runCheck(findProject(dir)).exportLines).toEqual([".env"]);
   });
 });
 
