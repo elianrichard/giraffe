@@ -38,14 +38,24 @@ export interface SchemaItem {
   customType?: true;
   /**
    * Present when giraffe CANNOT MODEL how varlock decides this item's sensitivity, so `sensitive` is only a display
-   * fallback: `header` = no own marker under a header default that is not a literal boolean (e.g. inferFromPrefix(...));
+   * fallback: `header` = EVERY item when the header is not modelled (a non-literal default such as inferFromPrefix(...), or a
+   * root decorator outside defaultSensitive/defaultRequired/generateTypes/currentEnv);
    * `item` = @public together with @sensitive (first wins in varlock), a non-literal @sensitive/@public value
    * (`$FLAG`), a plugin type, an unrecognised decorator, @proxy, `@sensitive=false` on an opaque function value, or a
    * reference to an unmodelled item. A widening check must treat any change touching such an item as widening.
    */
   unmodelled?: "header" | "item";
-  /** Present when the root header or any item's decorator references this key (`@currentEnv=$K`, `@sensitive=$K`). */
-  referencedByDecorators?: true;
+  /** Present when the root header, or any item's decorator or value, references this key (`@currentEnv=$K`, `@sensitive=$K`, `${K}`). */
+  referenced?: true;
+  /** Key names this item's value or decorators reference (names only). */
+  refs?: string[];
+  /**
+   * POSITIVE ALLOWLIST form of the item's sensitivity (schema-edit.ts):
+   * `plain` = exactly one `@sensitive` that is bare or literal `true`, and every other decorator is one of
+   * required/optional/type(built-in)/example/docs/docsUrl/deprecated/icon/tag; `fixable` = the same except the single
+   * @sensitive is absent or a literal boolean (so `set-sensitive true` makes it plain). Absent: anything else.
+   */
+  sensitivityForm?: "plain" | "fixable";
 }
 
 const BOM = [0xef, 0xbb, 0xbf] as const;
@@ -214,12 +224,24 @@ export function schemaHeaderIssues(bytes: Uint8Array): string[] {
   return [...new Set(out)];
 }
 
+/** Item decorators that never affect sensitivity (the rest of the positive allowlist; `@type` only with a built-in type). */
+const PLAIN_ITEM_DECORATORS: ReadonlySet<string> = new Set([
+  "sensitive", "required", "optional", "type", "example", "docs", "docsUrl", "deprecated", "icon", "tag",
+]);
+
 const isLiteralBool = (v: unknown) => v === undefined || (v instanceof ParsedEnvSpecStaticValue && typeof v.value === "boolean");
 
-/** True when the header's sensitivity default is something giraffe models exactly: absent, or one literal boolean, with no detached/item-only decorators. */
+/**
+ * Root decorators known NOT to change sensitivity (POSITIVE ALLOWLIST): `@defaultSensitive` itself (only as one literal
+ * boolean), `@defaultRequired`, `@generateTypes`, `@currentEnv` (its key is frozen by the editor). Anything else
+ * (`@import`, `@plugin`, `@redactLogs`, typos, plugin decorators) leaves the header unmodelled.
+ */
+const MODELLED_ROOT_DECORATORS: ReadonlySet<string> = new Set(["defaultSensitive", "defaultRequired", "generateTypes", "currentEnv"]);
+
+/** True when the header's sensitivity default is something giraffe models exactly (see MODELLED_ROOT_DECORATORS). */
 function headerIsModelled(file: ParsedEnvSpecFile): boolean {
   if (file.orphanCommentBlocks.some((b) => b.decoratorsArray.length > 0)) return false;
-  if (file.decoratorsArray.some((d) => ITEM_ONLY_LOWER.has(d.name.toLowerCase()))) return false;
+  if (file.decoratorsArray.some((d) => !MODELLED_ROOT_DECORATORS.has(d.name))) return false;
   const decs = file.decoratorsArray.filter((d) => d.name === "defaultSensitive");
   if (decs.length === 0) return true;
   return decs.length === 1 && decs[0]!.value instanceof ParsedEnvSpecStaticValue && typeof decs[0]!.value.value === "boolean";
@@ -292,8 +314,14 @@ function parseItem(it: ParsedEnvSpecConfigItem, defaultSensitive: boolean, heade
     !sens.every((d) => isLiteralBool(d.value)) ||
     !named("public").every((d) => isLiteralBool(d.value)) ||
     (explicitNonSensitive && sources.opaque);
-  if (ownGap) item.unmodelled = "item";
-  else if (noOwnMarker && !headerModelled) item.unmodelled = "header";
+  if (!headerModelled) item.unmodelled = "header"; // every item: nothing under such a header is proven
+  else if (ownGap) item.unmodelled = "item";
+  const allowedNames = decorators.every((d) => PLAIN_ITEM_DECORATORS.has(d.name)) && builtinTypes;
+  if (allowedNames && sens.length === 1 && (sens[0]!.value === undefined || (sens[0]!.value instanceof ParsedEnvSpecStaticValue && sens[0]!.value.value === true))) {
+    item.sensitivityForm = "plain";
+  } else if (allowedNames && sens.length <= 1 && sens.every((d) => isLiteralBool(d.value))) {
+    item.sensitivityForm = "fixable";
+  }
   const example = staticString(named("example").at(-1));
   if (example !== undefined) item.example = example;
   return { item, explicitNonSensitive, sources };
@@ -385,8 +413,13 @@ export function parseSchema(bytes: Uint8Array): SchemaItem[] {
   }
   const referenced = new Set<string>();
   for (const d of file.decoratorsArray) refsIn(d.value, referenced);
-  for (const it of file.configItems) for (const d of it.decoratorsArray) refsIn(d.value, referenced);
-  for (const p of parsed) if (referenced.has(p.item.key)) p.item.referencedByDecorators = true;
+  file.configItems.forEach((it, i) => {
+    const own = new Set<string>(parsed[i]!.sources.refs);
+    for (const d of it.decoratorsArray) refsIn(d.value, own);
+    if (own.size > 0) parsed[i]!.item.refs = [...own];
+    for (const r of own) referenced.add(r);
+  });
+  for (const p of parsed) if (referenced.has(p.item.key)) p.item.referenced = true;
   return parsed.map((p) => p.item);
 }
 

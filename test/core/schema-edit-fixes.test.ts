@@ -119,12 +119,17 @@ describe("C1: the project is re-discovered under the lock; rename targets inheri
 describe("I1: 'secret' includes the layered (value-file) sensitivity", () => {
   const SCHEMA = "# @sensitive=false\nPORT=\n\n# @sensitive=false\nOTHER=\n";
 
-  it("a value file marking the key @sensitive holds set-constraint and rename (unrelated safe edits still apply)", () => {
+  it("a value file marking the key @sensitive holds set-constraint and rename (round 3: and every other edit)", () => {
     write(".env.schema", SCHEMA);
     write(".env.local", "# @sensitive\nPORT=hunter2hunter2\n");
     refresh();
-    expect(outcome({ kind: "set-description", key: "OTHER", description: "other" })).toBe("applied");
-    expect(outcome({ kind: "set-description", key: "PORT", description: "port" })).toBe("applied");
+    // round 3: a value file carrying any decorator holds everything; approving applies the exact intended bytes
+    const r = submit({ kind: "set-description", key: "OTHER", description: "other" });
+    expect(r.status).toBe("pending");
+    expect(outcome({ kind: "set-description", key: "PORT", description: "port" })).toBe("pending");
+    expect(read(".env.schema")).toBe(SCHEMA);
+    approvePending(findProject(dir), r.id);
+    expect(read(".env.schema")).toBe("# @sensitive=false\nPORT=\n\n# other\n# @sensitive=false\nOTHER=\n");
     write(".env.schema", SCHEMA);
     expect(entry("PORT")!.sensitive).toBe(true);
     expect(outcome({ kind: "set-constraint", key: "PORT", decorator: "@type=port" })).toBe("pending");
@@ -165,9 +170,18 @@ describe("I2: decorators are replaced in place; @sensitive/@public order never c
   const order = (s: string) => parseEnvSpecDotEnvFile(s).configItems[0]!.decoratorsArray.map((d) => d.name);
 
   it("a decorator is replaced in place (order kept)", () => {
-    write(".env.schema", "# token\n# @type=string\n# @required\nK=\n");
+    write(".env.schema", "# token\n# @sensitive\n# @type=string\n# @required\nK=\n");
     refresh();
     expect(submit({ kind: "set-constraint", key: "K", decorator: "@type=url" }).status).toBe("applied");
+    expect(read(".env.schema")).toBe("# token\n# @sensitive\n# @type=url\n# @required\nK=\n");
+    expect(order(read(".env.schema"))).toEqual(["sensitive", "type", "required"]);
+    // round 3: without its own @sensitive the item is not plain: held, bytes kept, approval writes it in place
+    write(".env.schema", "# token\n# @type=string\n# @required\nK=\n");
+    refresh();
+    const r = submit({ kind: "set-constraint", key: "K", decorator: "@type=url" });
+    expect(r.status).toBe("pending");
+    expect(read(".env.schema")).toBe("# token\n# @type=string\n# @required\nK=\n");
+    approvePending(findProject(dir), r.id);
     expect(read(".env.schema")).toBe("# token\n# @type=url\n# @required\nK=\n");
     expect(order(read(".env.schema"))).toEqual(["type", "required"]);
   });

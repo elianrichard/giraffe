@@ -276,6 +276,7 @@ describe("loadSchema", () => {
       example: "3000",
       managed: false,
       unknownDecorators: [],
+      sensitivityForm: "fixable",
     });
     expect(expected.map((i) => i.key)).toContain("DB_URL");
 

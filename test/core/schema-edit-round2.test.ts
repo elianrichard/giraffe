@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { findProject, isValueFileName, type Project } from "../../src/core/project.js";
 import { listEnvWithNotes } from "../../src/core/status.js";
 import { isUnsafeText } from "../../src/core/text-safety.js";
-import { SchemaChangeError, classifyCandidate, exposureIsModelled, submitAiChange, type SchemaChange } from "../../src/core/schema-edit.js";
+import { SchemaChangeError, approvePending, classifyCandidate, exposureIsModelled, submitAiChange, type SchemaChange } from "../../src/core/schema-edit.js";
 
 let dir: string;
 let project: Project;
@@ -35,7 +35,8 @@ describe("general rule: a can't-model fallback on either side holds the change",
   it("exposureIsModelled flags non-literal header defaults, @public with @sensitive, dynamic markers, plugin types", () => {
     expect(exposureIsModelled(B("# @defaultSensitive=false\n\nA=\n"))).toBe(true);
     expect(exposureIsModelled(B("# @defaultSensitive=inferFromPrefix(PUBLIC_)\n\nA=\n"))).toBe(false);
-    expect(exposureIsModelled(B("# @defaultSensitive=inferFromPrefix(PUBLIC_)\n\n# @sensitive\nA=\n"), "A")).toBe(true);
+    // round 3: an unmodelled header leaves EVERY item unmodelled, even one with its own marker
+    expect(exposureIsModelled(B("# @defaultSensitive=inferFromPrefix(PUBLIC_)\n\n# @sensitive\nA=\n"), "A")).toBe(false);
     expect(exposureIsModelled(B("# @defaultSensitive=inferFromPrefix(PUBLIC_)\n\nA=\n"), "A")).toBe(false);
     expect(exposureIsModelled(B("# @public\n# @sensitive\nA=\n"), "A")).toBe(false);
     expect(exposureIsModelled(B("# @sensitive\n# @public\nA=\n"), "A")).toBe(false);
@@ -118,11 +119,15 @@ describe("I3b: names listEnv withholds for their VALUE or as bare keys never cha
     expect(outcome({ kind: "rename", from: "DB_PASS", to: "GUESSME" })).toBe("pending");
     expect(outcome({ kind: "rename", from: "DB_PASS", to: "GUESSMF" })).toBe("pending");
   });
-  it("with nothing hidden, an add with a type and a rename of an unvalued secret still apply", () => {
+  it("with nothing hidden, a rename of an unvalued secret still applies (round 3: an add with a type is held)", () => {
     write(".env.schema", "# @sensitive\nDB_PASS=\n");
     write(".env", "OK=1\n");
     refresh();
-    expect(outcome({ kind: "add", key: "NEWK", description: "", type: "string" })).toBe("applied");
+    const r = submitAiChange(project, { kind: "add", key: "NEWK", description: "", type: "string" });
+    expect(r.status).toBe("pending");
+    expect(read(".env.schema")).toBe("# @sensitive\nDB_PASS=\n");
+    approvePending(findProject(dir), r.id);
+    expect(read(".env.schema")).toBe("# @sensitive\nDB_PASS=\n\n# @sensitive\n# @type=string\nNEWK=\n");
     expect(outcome({ kind: "rename", from: "DB_PASS", to: "DATABASE_PASSWORD" })).toBe("applied");
   });
 });

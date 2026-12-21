@@ -291,64 +291,52 @@ const keysOf = (c: SchemaChange): string[] => (c.kind === "rename" ? [c.from, c.
 const decoratorName = (decorator: string) => /^@([A-Za-z]+)/.exec(decorator)?.[1] ?? "";
 
 /**
- * PURE PRE-CHECK from the intent alone. It can only see items, so submitAiChange ALWAYS also runs classifyCandidate on the
- * candidate bytes and holds when EITHER says widening. Why this pre-check cannot say 'safe' where the effect check says
- * 'widening', for any change the guard lets through (the guard intent forbids any other item, the root header or detached
- * comment blocks from changing, so only the target item, references to it and key presence can differ):
- * First, the can't-model rule: a change touching an item whose sensitivity giraffe cannot model (`unmodelled`), or a key
- * that decorators reference (`referencedByDecorators`), is widening; so is any add/remove/rename while the header default
- * is not a literal boolean (seen through items with `unmodelled: "header"`; a schema with no such item is the one case
- * only the effect check sees, and the verdicts are OR-ed).
- * `items` passed by submitAiChange carry the EFFECTIVE sensitivity (schema loader OR the layered listing: value-file
- * markers, value-file @defaultSensitive, custom value-file types), and when the layers cannot all be verified (unreadable,
- * refused by the allowlist, or present but not applied) every key counts as secret AND as having a value.
- *  - add: emits an explicit `@sensitive` unless sensitive:false (widening here); a type on a key with a value is widening here.
- *  - remove (ruling R2): a secret key with a value is widening here (varlock's handling of value-only keys under a false
- *    header default is unverified); otherwise the key becomes undeclared (sensitive) and references to it unknown: tightens.
- *  - rename (ruling R1): a source or target with a value ANYWHERE is widening here (the rename would touch value files, which
- *    the AI path never writes); so is renaming a non-sensitive key (the new name gains a non-sensitive classification; the
- *    target never inherits the source's state). Otherwise references to the old name only tighten and to the new name
- *    resolve to a sensitive item.
- *  - set-description: descriptions cannot change sensitivity (decorator text is rejected by parseChange).
- *  - set-sensitive: false is always widening here; true only tightens.
- *  - set-constraint: widening here on a secret key with a value, on a key missing from `items`, and for @type on a secret key
- *    whose current `@type` is not a built-in in any form (`customType`: replacing it could let the header default reach the
- *    item). New types are built-ins only (parseChange), so a set-constraint can never introduce a plugin type.
+ * PURE PRE-CHECK: the POSITIVE ALLOWLIST (round 3). An AI change is `safe` ONLY when every item it adds, removes, renames
+ * or edits is, before AND after the change, positively and plainly sensitive:
+ *  - its only sensitivity-related decorator is ONE bare `@sensitive` (or literal `@sensitive=true`), every other decorator
+ *    is required/optional/type(built-in)/example/docs/docsUrl/deprecated/icon/tag (SchemaItem.sensitivityForm "plain"):
+ *    no @public, no @sensitive=false or second @sensitive, no @proxy, no non-literal value, no unknown/plugin decorator;
+ *  - the effective header is modelled: `@defaultSensitive` absent or one literal boolean and every root decorator in
+ *    defaultSensitive/defaultRequired/generateTypes/currentEnv (seen here through `unmodelled: "header"`);
+ *  - the key appears once and nothing references it (no decorator or value anywhere names it: `referenced`/`refs`).
+ * prepare() ANDs the byte-level half of the allowlist (header modelled before and after, the after-state item plain, no
+ * value file carrying any decorator or root header) and the effect checks (classifyCandidate, layered sensitivity,
+ * fail-closed keys-with-value). Everything outside the allowlist is widening and held for the user.
+ * Allowed shapes:
+ *  - add: always written with an explicit bare `# @sensitive` (+ description). sensitive:false or a type is widening;
+ *    so is a key some decorator or value already references.
+ *  - remove: a plain item with no value in any layer.
+ *  - rename: a plain source with no value, onto a target with no value that nothing references.
+ *  - set-description: on a plain item (it stays plain).
+ *  - set-sensitive: true on an item whose only sensitivity decorator is absent or one literal boolean, with no @public
+ *    ("fixable": it becomes plain); false is always widening.
+ *  - set-constraint: @required / @type (built-in) on a plain item with no value. Any other decorator is widening.
+ * `items` passed by submitAiChange carry the EFFECTIVE sensitivity; when the layers cannot all be verified every key
+ * counts as having a value.
  */
 export function classifyChange(items: SchemaItem[], keysWithValue: Set<string>, c: SchemaChange): "safe" | "widening" {
-  const item = (k: string) => items.find((i) => i.key === k);
-  const sensitive = (k: string) => items.filter((i) => i.key === k).some((i) => i.sensitive) || item(k) === undefined;
-  // GENERAL RULE: where giraffe cannot model varlock, its "sensitive" is a display fallback, never proof of safety.
-  const touched = keysOf(c);
-  const hits = items.filter((i) => touched.includes(i.key));
-  if (hits.some((i) => i.referencedByDecorators)) return "widening"; // frozen: decides other items' exposure
-  if (c.kind !== "set-description" && hits.some((i) => i.unmodelled)) return "widening";
-  if ((c.kind === "add" || c.kind === "remove" || c.kind === "rename") && items.some((i) => i.unmodelled === "header")) return "widening";
+  if (items.some((i) => i.unmodelled === "header")) return "widening";
+  const referencedNames = new Set(items.flatMap((i) => i.refs ?? []));
+  const only = (k: string) => {
+    const hits = items.filter((i) => i.key === k);
+    return hits.length === 1 && !hits[0]!.referenced && !hits[0]!.unmodelled && !referencedNames.has(k) ? hits[0]! : undefined;
+  };
+  const plain = (k: string) => only(k)?.sensitivityForm === "plain" && only(k)!.sensitive;
+  const W = (safe: boolean) => (safe ? "safe" : "widening");
   switch (c.kind) {
     case "add":
-      if (c.sensitive === false) return "widening";
-      if (c.type !== undefined && keysWithValue.has(c.key)) return "widening";
-      return "safe";
+      return W(c.sensitive !== false && c.type === undefined && !referencedNames.has(c.key));
     case "remove":
-      return keysWithValue.has(c.key) && sensitive(c.key) ? "widening" : "safe";
+      return W(plain(c.key) && !keysWithValue.has(c.key));
     case "rename":
-      if (keysWithValue.has(c.from) || keysWithValue.has(c.to)) return "widening";
-      // The target never inherits the source's state: a non-sensitive item appearing under a new name is a key gaining a
-      // non-sensitive classification (and a reference to that name could now resolve to it).
-      if (!sensitive(c.from)) return "widening";
-      return "safe";
+      return W(plain(c.from) && !keysWithValue.has(c.from) && !keysWithValue.has(c.to) && !referencedNames.has(c.to));
     case "set-description":
-      return "safe";
+      return W(plain(c.key));
     case "set-sensitive":
-      return c.sensitive ? "safe" : "widening";
+      return W(c.sensitive && only(c.key)?.sensitivityForm !== undefined);
     case "set-constraint": {
-      const it = item(c.key);
-      if (!it) return "widening";
-      if (keysWithValue.has(c.key) && sensitive(c.key)) return "widening";
-      if (decoratorName(c.decorator) === "type" && sensitive(c.key) && items.some((i) => i.key === c.key && i.customType)) {
-        return "widening";
-      }
-      return "safe";
+      const name = decoratorName(c.decorator);
+      return W((name === "required" || name === "type") && plain(c.key) && !keysWithValue.has(c.key));
     }
   }
 }
@@ -1146,6 +1134,36 @@ function rediscover(project: Project): Project {
 }
 
 /**
+ * The byte-level half of the POSITIVE ALLOWLIST (see classifyChange), ANDed with it: true only when the schema header
+ * is modelled before and after, every item the change leaves behind under a touched name (add, set-*, rename target)
+ * is exactly one plain, unreferenced item, and every value file (applied or not) is readable, parses and carries no
+ * decorator at all (no root header such as `@defaultSensitive`, no item marker, no detached block). References made by
+ * value-file decorators would freeze the names they reach; any decorator there already fails the check.
+ */
+function allowlistHolds(project: Project, before: Uint8Array, after: Uint8Array, c: SchemaChange, unverifiable: boolean): boolean {
+  try {
+    if (unverifiable || !schemaHeaderIsModelled(before) || !schemaHeaderIsModelled(after)) return false;
+    const afterItems = parseSchema(after);
+    const kept = c.kind === "remove" ? [] : c.kind === "rename" ? [c.to] : [c.key];
+    for (const k of kept) {
+      const hits = afterItems.filter((i) => i.key === k);
+      if (hits.length !== 1 || hits[0]!.sensitivityForm !== "plain" || hits[0]!.referenced || hits[0]!.unmodelled) return false;
+    }
+    for (const name of project.valueFiles) {
+      const file = parseEnvSpecDotEnvFile(stripBom(fs.readFileSync(resolveAllowedPath(project, name))).text);
+      const decorated =
+        file.decoratorsArray.length > 0 ||
+        file.orphanCommentBlocks.some((b) => b.decoratorsArray.length > 0) ||
+        file.configItems.some((i) => i.decoratorsArray.length > 0);
+      if (decorated) return false;
+    }
+    return true;
+  } catch {
+    return false; // unreadable or unparseable: nothing is proven
+  }
+}
+
+/**
  * Plan + classify against the CURRENT schema and the CURRENT value files (`project` must be freshly re-discovered).
  * Secret = the schema loader's sensitivity OR the layered listing's (value-file markers, headers, custom types), before
  * and after: any key the layered listing shows sensitive before and not after is widening. When the layers are not all
@@ -1171,9 +1189,9 @@ function prepare(project: Project, c: SchemaChange, actor: "ai" | "user") {
   const allKeys = [...items.map((i) => i.key), ...keysOf(c)];
   const { kv, unverifiable, listed, hidden } = keysWithValueOf(project, allKeys);
   // I3b: when some value-file name is not listed by listEnv (withheld for its name or value, or a bare `KEY=`), an
-  // add that carries a constraint, or a rename onto a name listEnv does not list, is held whatever the name: the answer
+  // add of a key listEnv does not list, or a rename onto such a name, is held whatever the name: the answer
   // must not depend on whether the hidden name exists (listEnv's note already says hidden entries exist).
-  if (hidden && ((c.kind === "add" && c.type !== undefined) || (c.kind === "rename" && !listed.has(c.to)))) hold = true;
+  if (hidden && ((c.kind === "add" && !listed.has(c.key)) || (c.kind === "rename" && !listed.has(c.to)))) hold = true;
   const layeredBefore = layeredSensitivity(project, bytes);
   const layeredAfter = layeredSensitivity(project, plan.edit.bytes);
   const secretOf = (m: Map<string, boolean> | null) => new Set<string>(unverifiable || !m ? allKeys : [...m].filter(([, v]) => v).map(([k]) => k));
@@ -1188,6 +1206,7 @@ function prepare(project: Project, c: SchemaChange, actor: "ai" | "user") {
   const widening =
     hold ||
     layeredWidening ||
+    !allowlistHolds(project, bytes, plan.edit.bytes, c, unverifiable) ||
     classifyChange(effectiveItems, kv, c) === "widening" ||
     classifyCandidate(bytes, plan.edit.bytes, kv, c.kind === "rename" ? [c.from, c.to] : undefined, {
       before: secret,

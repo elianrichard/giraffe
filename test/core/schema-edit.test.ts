@@ -114,9 +114,11 @@ describe("brief: named behaviours", () => {
     expect(loadSchema(p(".env.schema")).find((i) => i.key === "STRIPE_KEY")!.sensitive).toBe(true);
   });
 
-  it("add with sensitive:true and an explicit builtin type", () => {
+  it("add with sensitive:true and an explicit builtin type is held (round 3); approval writes the exact block", () => {
     const r = submit({ kind: "add", key: "TOKEN", description: "", sensitive: true, type: "string(minLength=8)" });
-    expect(r.status).toBe("applied");
+    expect(r.status).toBe("pending");
+    expect(schema()).toBe(SCHEMA);
+    approvePending(project, r.id);
     expect(schema()).toBe(`${SCHEMA}\n# @sensitive\n# @type=string(minLength=8)\nTOKEN=\n`);
   });
 
@@ -240,8 +242,15 @@ describe("anti-bypass", () => {
   });
 
   it("set-constraint accepts only an allowlist of decorators (@type, @required, @example)", () => {
+    // round 3: PORT is not plainly sensitive, so every accepted decorator is held; approval writes exactly it
     for (const d of ["@required", "@required=false", "@example=3000", '@example="hello world"', "@type=port"]) {
-      expect(submit({ kind: "set-constraint", key: "PORT", decorator: d }).status).toBe("applied");
+      write(".env.schema", SCHEMA);
+      refresh();
+      const r = submit({ kind: "set-constraint", key: "PORT", decorator: d });
+      expect(r.status).toBe("pending");
+      expect(schema()).toBe(SCHEMA);
+      approvePending(project, r.id);
+      expect(schema()).toBe(SCHEMA.replace("# @sensitive=false\nPORT=3000", `# @sensitive=false\n# ${d}\nPORT=3000`));
     }
     const refused = [
       "@sensitive", "@sensitive=false", "@defaultSensitive=false", "@redactLogs=false", "@preventLeaks=false", "@public",
