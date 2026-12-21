@@ -14,12 +14,14 @@ import {
 } from "@env-spec/parser";
 
 /**
- * The text a static value reads as, or null when the node is not static. A missing value (`KEY=`)
- * reads as "". Compared through String() because the parser coerces `true`, `007`, `1.0`, ...
+ * The text a static value reads as, or null when the node is not static or has no text. A missing
+ * value (`KEY=`) reads as "". Compared through String() because the parser coerces `true`, `007`, `1.0`.
+ * A JS `undefined` value (the bare word `undefined`) has NO text: it is not the string "undefined".
  */
 export function staticText(node: unknown): string | null {
   if (node === undefined) return "";
-  return node instanceof ParsedEnvSpecStaticValue ? String(node.value) : null;
+  if (!(node instanceof ParsedEnvSpecStaticValue)) return null;
+  return node.value === undefined ? null : String(node.value);
 }
 
 /** Thrown for a node kind this module does not know how to compare; the guard treats it as a mismatch. */
@@ -38,8 +40,9 @@ export type Shape = string | Shape[];
  * stringified through the parser.
  */
 export function valueShape(node: unknown): Shape {
-  const text = staticText(node);
-  if (text !== null) return ["s", text];
+  // Type-aware: `@sensitive="false"` (string) and `@sensitive=false` (boolean) must differ.
+  if (node === undefined) return ["s", "string", ""];
+  if (node instanceof ParsedEnvSpecStaticValue) return ["s", typeof node.value, String(node.value)];
   if (node instanceof ParsedEnvSpecFunctionCall) return ["f", node.name, valueShape(node.data.args)];
   if (node instanceof ParsedEnvSpecFunctionArgs) return ["args", ...node.values.map(valueShape)];
   if (node instanceof ParsedEnvSpecArrayLiteral) return ["a", ...node.values.map(valueShape)];

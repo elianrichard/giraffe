@@ -17,12 +17,13 @@ import {
 } from "@env-spec/parser";
 import { atomicWriteFile } from "./atomic-write.js";
 import type { EditResult } from "./line-editor.js";
-import { valueShape, type Shape } from "./parse-compare.js";
+import { staticText, valueShape, type Shape } from "./parse-compare.js";
 
 export type WriteGuardCode =
   | "SPAN_DISHONEST"
   | "VALIDATION_FAILED"
   | "READ_FAILED"
+  | "CONCURRENT_MODIFICATION"
   | "WRITE_RESTORED"
   | "RESTORE_FAILED";
 
@@ -130,6 +131,21 @@ export function guardedWrite(
     }
   }
 
+  // Nothing to change: do not touch the file (and never report a write error as "not durable").
+  if (intended.equals(original)) return { durable: true };
+
+  // Refuse to overwrite someone else's change made after our read (e.g. during `edit`). A residual
+  // window remains between this re-read and the rename; closing it needs OS-level locking.
+  let current: Buffer | undefined;
+  try {
+    current = readFileSync(path);
+  } catch {
+    current = undefined;
+  }
+  if (!current?.equals(original)) {
+    throw new WriteGuardError(path, "the file changed while it was being edited", "CONCURRENT_MODIFICATION");
+  }
+
   try {
     atomicWriteFile(path, new Uint8Array(intended));
     return { durable: true };
@@ -145,7 +161,16 @@ export function guardedWrite(
     try {
       atomicWriteFile(path, new Uint8Array(original));
     } catch {
-      throw new WriteGuardError(path, "the write failed and the original could not be restored", "RESTORE_FAILED");
+      // The restore may itself have landed before throwing: read back before giving up.
+      let after: Buffer | undefined;
+      try {
+        after = readFileSync(path);
+      } catch {
+        after = undefined;
+      }
+      if (!after?.equals(original)) {
+        throw new WriteGuardError(path, "the write failed and the original could not be restored", "RESTORE_FAILED");
+      }
     }
     throw new WriteGuardError(path, "the write failed; the original was restored", "WRITE_RESTORED");
   }
@@ -155,11 +180,11 @@ export function guardedWrite(
 // parsedMapValidator
 
 export interface IntendedChange {
-  /** Key of a new entry; `value` (plaintext) is checked when given. */
+  /** Key of a new entry (must not exist yet); requires `value`. It must carry no decorators or description. */
   added?: string;
   /** Key of an existing entry whose value is replaced by `value` (required with `set`). */
   set?: string;
-  /** Plaintext the target (`added` / `set`) must parse as. */
+  /** Plaintext the target (`added` / `set`) must read as. */
   value?: string;
   removed?: string;
   renamed?: [from: string, to: string];
@@ -170,8 +195,10 @@ interface Entry {
   value: Shape;
   /** Decorators, description and trailing comment: schema edits must not disturb them. */
   meta: Shape;
-  /** Compare key and value only (a freshly appended entry inherits comments above it). */
-  loose?: boolean;
+  /** Text the entry must read as (set/added target); compared as text, since the parser coerces `007`, `true`. */
+  text?: string;
+  /** The parsed value's text, or null when not static/has none. */
+  readText: string | null;
 }
 
 const decoratorShape = (d: ParsedEnvSpecDecorator): Shape => [
@@ -183,7 +210,7 @@ const decoratorShape = (d: ParsedEnvSpecDecorator): Shape => [
 
 function postShape(it: ParsedEnvSpecConfigItem): Shape {
   const p = it.data.postComment;
-  if (p === undefined) return "";
+  if (p === undefined || p === null) return "";
   if (p instanceof ParsedEnvSpecComment) return ["c", p.contents];
   if (p instanceof ParsedEnvSpecDecoratorComment) return ["d", ...p.decorators.map(decoratorShape)];
   return "?";
@@ -197,6 +224,7 @@ function parseEntries(buf: Uint8Array): { entries: Entry[]; fileDecorators: Shap
     entries: file.configItems.map((it) => ({
       key: it.key,
       value: valueShape(it.value),
+      readText: staticText(it.value),
       meta: [it.description, ...it.decoratorsArray.map(decoratorShape), postShape(it)],
     })),
     fileDecorators: file.decoratorsArray.map(decoratorShape),
@@ -213,12 +241,12 @@ function applyIntent(original: Entry[], intended: IntendedChange): Entry[] | nul
   if (intended.set !== undefined) {
     const i = indexOfOnly(out, intended.set);
     if (i < 0 || intended.value === undefined) return null;
-    out[i]!.value = ["s", intended.value];
+    out[i]!.text = intended.value;
   }
   if (intended.renamed) {
     const [from, to] = intended.renamed;
     const i = indexOfOnly(out, from);
-    if (i < 0) return null;
+    if (i < 0 || out.some((e) => e.key === to)) return null;
     out[i]!.key = to;
   }
   if (intended.removed !== undefined) {
@@ -227,12 +255,10 @@ function applyIntent(original: Entry[], intended: IntendedChange): Entry[] | nul
     out.splice(i, 1);
   }
   if (intended.added !== undefined) {
-    out.push({
-      key: intended.added,
-      value: intended.value === undefined ? "*" : ["s", intended.value],
-      meta: "",
-      loose: true,
-    });
+    const key = intended.added;
+    if (intended.value === undefined || out.some((e) => e.key === key)) return null;
+    // A new entry must not inherit decorators or a description from comments above it.
+    out.push({ key, value: [], readText: null, text: intended.value, meta: ["", ""] });
   }
   return out;
 }
@@ -273,8 +299,10 @@ export function parsedMapValidator(
     expected.forEach((e, i) => {
       const a = after.entries[i]!;
       if (e.key !== a.key) return mismatch();
-      if (!(e.loose && e.value === "*") && !same(e.value, a.value)) return mismatch();
-      if (!e.loose && !same(e.meta, a.meta)) return mismatch();
+      if (e.text !== undefined) {
+        if (a.readText !== e.text) return mismatch();
+      } else if (!same(e.value, a.value)) return mismatch();
+      if (!same(e.meta, a.meta)) return mismatch();
     });
   };
 }

@@ -310,6 +310,37 @@ describe("renameKey", () => {
   });
 });
 
+describe("appendKey after a trailing comment", () => {
+  it("separates the new key from a trailing comment with a blank line, span honest", () => {
+    const before = L("A=1\n# @sensitive=false\n");
+    const res = appendKey(before, "N", "2");
+    expect(str(res.bytes)).toBe("A=1\n# @sensitive=false\n\nN=2\n");
+    expect(res.span).toEqual({ start: 2, oldLines: 0, newLines: 2 });
+  });
+  it("uses CRLF for the separator in a CRLF file", () => {
+    const res = appendKey(L("A=1\r\n# c\r\n"), "N", "2");
+    expect(str(res.bytes)).toBe("A=1\r\n# c\r\n\r\nN=2\r\n");
+    expect(res.span).toEqual({ start: 2, oldLines: 0, newLines: 2 });
+  });
+  it("handles a trailing comment with no final newline (the comment line is in the span)", () => {
+    const res = appendKey(L("A=1\n# c"), "N", "2");
+    expect(str(res.bytes)).toBe("A=1\n# c\n\nN=2\n");
+    expect(res.span).toEqual({ start: 1, oldLines: 1, newLines: 3 });
+  });
+  it("adds no blank line after a blank line, a key line, or a multiline value ending in '#'", () => {
+    expect(str(appendKey(L("A=1\n# c\n\n"), "N", "2").bytes)).toBe("A=1\n# c\n\nN=2\n");
+    expect(str(appendKey(L("# c\nA=1\n"), "N", "2").bytes)).toBe("# c\nA=1\nN=2\n");
+    expect(str(appendKey(L('A="x\n# y"\n'), "N", "2").bytes)).toBe('A="x\n# y"\nN=2\n');
+    const inner = appendKey(L('A="x\n# y\n"\n'), "N", "2");
+    expect(str(inner.bytes)).toBe('A="x\n# y\n"\nN=2\n');
+  });
+  it("a file that is only a comment gets the blank line too", () => {
+    const res = appendKey(L("# header\n"), "N", "2");
+    expect(str(res.bytes)).toBe("# header\n\nN=2\n");
+    expect(res.span).toEqual({ start: 1, oldLines: 0, newLines: 2 });
+  });
+});
+
 describe("appendKey span for multiline values", () => {
   it("reports every appended line", () => {
     const before = L("A=1\n");

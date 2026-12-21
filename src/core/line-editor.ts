@@ -305,11 +305,24 @@ export function appendKey(file: Uint8Array, key: string, encodedValue: string): 
   const eol = lastNl > 0 && s.text[lastNl - 1] === "\r" ? "\r\n" : "\n";
   const lacksFinalNewline = s.text.length > s.bom && !s.text.endsWith("\n");
   const line = `${key}=${encodedValue}${eol}`;
-  const addition = Buffer.concat([Buffer.from(lacksFinalNewline ? eol : ""), Buffer.from(line, "utf8")]);
+  // A new key straight under a comment would attach to it (decorators like `# @sensitive=false`
+  // would apply to the new key). Separate it with a blank line.
+  const lastStart = Math.max(s.text.lastIndexOf("\n", s.text.length - (lacksFinalNewline ? 1 : 2)) + 1, s.bom);
+  const lastLine = s.text.slice(lastStart);
+  const lastIsComment =
+    s.lineCount > 0 &&
+    /^[ \t]*#/.test(lastLine) &&
+    !s.defs.some((d) => d.startLine <= s.lineCount - 1 && s.lineCount - 1 <= d.endLine);
+  const blank = lastIsComment ? eol : "";
+  const addition = Buffer.concat([
+    Buffer.from(lacksFinalNewline ? eol : ""),
+    Buffer.from(blank),
+    Buffer.from(line, "utf8"),
+  ]);
   const bytes = new Uint8Array(Buffer.concat([file, addition]));
   // When the previous last line lacks its terminator, adding one changes that line too,
   // so it belongs to the span (oldLines 1, plus that line again in newLines).
-  const appended = countLines(line);
+  const appended = countLines(line) + (lastIsComment ? 1 : 0);
   const span = lacksFinalNewline
     ? { start: s.lineCount - 1, oldLines: 1, newLines: 1 + appended }
     : { start: s.lineCount, oldLines: 0, newLines: appended };
