@@ -25,6 +25,52 @@ export class AmbiguousKeyError extends Error {
   }
 }
 
+/** The new encoded value would not form exactly one well-formed value (message never contains it). */
+export class InvalidValueError extends Error {
+  constructor() {
+    super("encoded value is not a single well-formed value");
+    this.name = "InvalidValueError";
+  }
+}
+
+/** The existing value has a shape the editor refuses to rewrite (e.g. junk after a closing quote). */
+export class UnsupportedValueFormError extends Error {
+  constructor(
+    key: string,
+    public readonly line: number,
+  ) {
+    super(`unsupported value form for key: ${key} (line ${line})`);
+    this.name = "UnsupportedValueFormError";
+  }
+}
+
+export class KeyExistsError extends Error {
+  constructor(
+    key: string,
+    public readonly lines: number[],
+  ) {
+    super(`key already defined: ${key} (lines ${lines.join(", ")})`);
+    this.name = "KeyExistsError";
+  }
+}
+
+export class InvalidKeyError extends Error {
+  constructor() {
+    super("invalid key name");
+    this.name = "InvalidKeyError";
+  }
+}
+
+export class UnterminatedQuoteError extends Error {
+  constructor(
+    key: string,
+    public readonly line: number,
+  ) {
+    super(`unterminated quoted value for key: ${key} (line ${line})`);
+    this.name = "UnterminatedQuoteError";
+  }
+}
+
 /** Lines replaced by an edit. `start` is 0-based, counted after a leading BOM is set aside. */
 export interface EditSpan {
   start: number;
@@ -48,6 +94,8 @@ interface Definition {
   valueStart: number; // replaceable value region [valueStart, valueEnd)
   valueEnd: number;
   unterminated: boolean;
+  quoted: boolean;
+  junk: boolean; // non-comment text follows the closing quote
 }
 
 interface Scan {
@@ -58,7 +106,8 @@ interface Scan {
 }
 
 const DEF = /([ \t]*(?:export[ \t]+)?)([^\s=#]+)([ \t]*=)/y;
-const VALID_KEY = /^[^\s=#"'`]+$/;
+const VALID_NEW_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const QUOTED_TAIL = /^(?:[ \t]*|[ \t]+#[^\r\n]*)$/;
 const QUOTES = ['"""', "```", '"', "'", "`"];
 
 function isBlank(c: string | undefined): boolean {
@@ -111,6 +160,7 @@ function scan(file: Uint8Array): Scan {
     let valueEnd: number;
     let end = lineEnd;
     let unterminated = false;
+    let junk = false;
     if (delim) {
       const close = findClose(text, vs + delim.length, delim);
       if (close < 0) {
@@ -120,12 +170,17 @@ function scan(file: Uint8Array): Scan {
         valueEnd = close;
         const closeNl = text.indexOf("\n", close);
         end = closeNl < 0 ? text.length : closeNl + 1;
+        // Only blanks, end of line, or a blank-preceded "#" comment may follow the closing quote.
+        // (Single quotes do not honor \' : 'it\'s' closes at the second quote and trips this check.)
+        const tailEnd = closeNl < 0 ? text.length : closeNl > close && text[closeNl - 1] === "\r" ? closeNl - 1 : closeNl;
+        junk = !QUOTED_TAIL.test(text.slice(close, tailEnd));
       }
     } else {
       // Unquoted: the value stops before whitespace + "#" (an inline comment).
+      // The search is bounded to this line (an unbounded indexOf made the scan quadratic).
       let commentAt = -1;
-      for (let j = text.indexOf("#", afterEq); j >= 0 && j < contentEnd; j = text.indexOf("#", j + 1)) {
-        if (j > afterEq && isBlank(text[j - 1])) {
+      for (let j = afterEq + 1; j < contentEnd; j++) {
+        if (text[j] === "#" && isBlank(text[j - 1])) {
           commentAt = j;
           break;
         }
@@ -151,6 +206,8 @@ function scan(file: Uint8Array): Scan {
       valueStart,
       valueEnd,
       unterminated,
+      quoted: delim !== undefined,
+      junk,
     });
     line = endLine + 1;
     pos = end;
@@ -173,11 +230,27 @@ function single(s: Scan, key: string): Definition {
 }
 
 function assertTerminated(d: Definition, key: string): void {
-  if (d.unterminated) throw new Error(`unterminated quoted value for key: ${key}`);
+  if (d.unterminated) throw new UnterminatedQuoteError(key, d.startLine + 1);
 }
 
-function assertValidKey(key: string): void {
-  if (!VALID_KEY.test(key)) throw new Error("invalid key name");
+function assertValidNewKey(key: string): void {
+  if (!VALID_NEW_KEY.test(key)) throw new InvalidKeyError();
+}
+
+/**
+ * The encoded value must scan, after "K=", as exactly one definition: terminated, no junk after a
+ * closing quote, value ending at the end of the text (an unquoted value may not carry a comment,
+ * trailing blank, or line break); a quoted value may be followed only by blanks or a " # comment".
+ */
+function assertValidEncodedValue(encodedValue: string): void {
+  const probe = Buffer.from(`K=${encodedValue}`, "utf8");
+  const s = scan(probe);
+  const d = s.defs[0];
+  if (s.defs.length !== 1 || !d || d.unterminated || d.junk) throw new InvalidValueError();
+  const tail = s.text.slice(d.valueEnd);
+  if (d.quoted ? !QUOTED_TAIL.test(tail) : tail !== "" || /[\r\n]/.test(s.text.slice(d.valueStart))) {
+    throw new InvalidValueError();
+  }
 }
 
 function countLines(s: string): number {
@@ -214,36 +287,41 @@ export function setLiteralValue(file: Uint8Array, key: string, encodedValue: str
   const s = scan(file);
   const d = single(s, key);
   assertTerminated(d, key);
+  if (d.junk) throw new UnsupportedValueFormError(key, d.startLine + 1);
+  assertValidEncodedValue(encodedValue);
   return splice(file, s, d, d.valueStart, d.valueEnd, encodedValue, "utf8");
 }
 
 /** Add `KEY=encodedValue` as a new last line, using the file's own line terminator. */
 export function appendKey(file: Uint8Array, key: string, encodedValue: string): EditResult {
-  assertValidKey(key);
+  assertValidNewKey(key);
+  assertValidEncodedValue(encodedValue);
   const s = scan(file);
-  if (definitionsOf(s, key).length > 0) throw new Error(`key already defined: ${key}`);
-  if (s.defs.some((d) => d.unterminated)) throw new Error("cannot append after an unterminated quoted value");
+  const existing = definitionsOf(s, key);
+  if (existing.length > 0) throw new KeyExistsError(key, existing.map((d) => d.startLine + 1));
+  const open = s.defs.find((d) => d.unterminated);
+  if (open) throw new UnterminatedQuoteError(open.key, open.startLine + 1);
   const lastNl = s.text.lastIndexOf("\n");
   const eol = lastNl > 0 && s.text[lastNl - 1] === "\r" ? "\r\n" : "\n";
   const lacksFinalNewline = s.text.length > s.bom && !s.text.endsWith("\n");
-  const addition = Buffer.concat([
-    Buffer.from(lacksFinalNewline ? eol : ""),
-    Buffer.from(`${key}=${encodedValue}${eol}`, "utf8"),
-  ]);
+  const line = `${key}=${encodedValue}${eol}`;
+  const addition = Buffer.concat([Buffer.from(lacksFinalNewline ? eol : ""), Buffer.from(line, "utf8")]);
   const bytes = new Uint8Array(Buffer.concat([file, addition]));
   // When the previous last line lacks its terminator, adding one changes that line too,
-  // so it belongs to the span (oldLines 1, newLines 2).
+  // so it belongs to the span (oldLines 1, plus that line again in newLines).
+  const appended = countLines(line);
   const span = lacksFinalNewline
-    ? { start: s.lineCount - 1, oldLines: 1, newLines: 2 }
-    : { start: s.lineCount, oldLines: 0, newLines: 1 };
+    ? { start: s.lineCount - 1, oldLines: 1, newLines: 1 + appended }
+    : { start: s.lineCount, oldLines: 0, newLines: appended };
   return { bytes, span };
 }
 
 /** Change only the key token of a definition; the value bytes stay identical. */
 export function renameKey(file: Uint8Array, from: string, to: string): EditResult {
-  assertValidKey(to);
+  assertValidNewKey(to);
   const s = scan(file);
   const d = single(s, from);
-  if (from !== to && definitionsOf(s, to).length > 0) throw new Error(`key already defined: ${to}`);
+  const clash = from === to ? [] : definitionsOf(s, to);
+  if (clash.length > 0) throw new KeyExistsError(to, clash.map((c) => c.startLine + 1));
   return splice(file, s, d, d.keyStart, d.keyEnd, to, "utf8");
 }

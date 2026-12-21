@@ -4,7 +4,12 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AmbiguousKeyError,
+  InvalidKeyError,
+  InvalidValueError,
+  KeyExistsError,
   KeyNotFoundError,
+  UnsupportedValueFormError,
+  UnterminatedQuoteError,
   appendKey,
   findKeyLines,
   renameKey,
@@ -177,7 +182,7 @@ describe("errors", () => {
     expect(findKeyLines(input, "B")).toEqual([]);
     expect(findKeyLines(input, "C")).toEqual([]);
     expect(() => setLiteralValue(input, "B", "x")).toThrow(KeyNotFoundError);
-    expect(() => setLiteralValue(input, "A", "x")).toThrow(/unterminated/);
+    expect(() => setLiteralValue(input, "A", "x")).toThrow(UnterminatedQuoteError);
   });
 });
 
@@ -272,7 +277,7 @@ describe("appendKey", () => {
     expect(() => appendKey(L("A=1\n"), "A", "2")).toThrow(/already/);
     expect(() => appendKey(L("A=1\n"), "B\nC", "2")).toThrow(/invalid/);
     expect(() => appendKey(L("A=1\n"), "B C", "2")).toThrow(/invalid/);
-    expect(() => appendKey(L('A="open\n'), "B", "2")).toThrow(/unterminated/);
+    expect(() => appendKey(L('A="open\n'), "B", "2")).toThrow(UnterminatedQuoteError);
   });
 });
 
@@ -293,13 +298,121 @@ describe("renameKey", () => {
   });
   it("refuses ambiguous sources, existing targets and unsafe names", () => {
     expect(() => renameKey(L("A=1\nA=2\n"), "A", "B")).toThrow(AmbiguousKeyError);
-    expect(() => renameKey(L("A=1\nB=2\n"), "A", "B")).toThrow(/already/);
-    expect(() => renameKey(L("A=1\n"), "A", "B\nC=x")).toThrow(/invalid/);
+    expect(() => renameKey(L("A=1\nB=2\n"), "A", "B")).toThrow(KeyExistsError);
+    expect(() => renameKey(L("A=1\n"), "A", "B\nC=x")).toThrow(InvalidKeyError);
+    expect(() => renameKey(L("A.B-C=1\n"), "A.B-C", "OK")).not.toThrow();
   });
   it("preserves CRLF and BOM", () => {
     const before = fixture("bom.env");
     const res = renameKey(before, "API_KEY", "TOKEN");
     expectSpanHonest(before, res);
     expect(str(res.bytes)).toContain("\nTOKEN=old\n");
+  });
+});
+
+describe("appendKey span for multiline values", () => {
+  it("reports every appended line", () => {
+    const before = L("A=1\n");
+    const res = appendKey(before, "K", '"a\nb\nc"');
+    expect(str(res.bytes)).toBe('A=1\nK="a\nb\nc"\n');
+    expect(res.span).toEqual({ start: 1, oldLines: 0, newLines: 3 });
+    expectSpanHonest(before, res);
+  });
+  it("counts the re-terminated previous line too", () => {
+    const before = L("A=1");
+    const res = appendKey(before, "K", '"x\ny"');
+    expect(res.span).toEqual({ start: 0, oldLines: 1, newLines: 3 });
+    expectSpanHonest(before, res);
+  });
+  it("uses CRLF for the appended terminator in CRLF files", () => {
+    const before = L("A=1\r\nB=2");
+    const res = appendKey(before, "K", '"x\r\ny"');
+    expect(str(res.bytes)).toBe('A=1\r\nB=2\r\nK="x\r\ny"\r\n');
+    expect(res.span).toEqual({ start: 1, oldLines: 1, newLines: 3 });
+    expectSpanHonest(before, res);
+  });
+});
+
+describe("encoded value validation", () => {
+  const hostile: Array<[string, string]> = [
+    ["newline injecting a definition", "x\nEVIL=1"],
+    ["bare CR", "x\rEVIL=1"],
+    ["unbalanced quote", '"oops'],
+    ["comment truncating the value", "a #b"],
+    ["junk after a closing quote", '"a"junk'],
+    ["trailing newline", "x\n"],
+    ["trailing blank", "x "],
+    ["quoted value followed by newline definition", '"a"\nEVIL=1'],
+  ];
+  for (const [name, value] of hostile) {
+    it(`setLiteralValue rejects ${name} and leaves input unchanged`, () => {
+      const input = L("A=old\nZ=1\nY=2\n");
+      const copy = Buffer.from(input);
+      expect(() => setLiteralValue(input, "A", value)).toThrow(InvalidValueError);
+      expect(input.equals(copy)).toBe(true);
+    });
+    it(`appendKey rejects ${name}`, () => {
+      const input = L("A=1\n");
+      expect(() => appendKey(input, "K", value)).toThrow(InvalidValueError);
+    });
+  }
+  it("accepts properly closed multiline quoted values", () => {
+    expect(str(setLiteralValue(L("A=old\nZ=1\n"), "A", '"a\nb\nc"').bytes)).toBe('A="a\nb\nc"\nZ=1\n');
+    expect(str(setLiteralValue(L("A=old\n"), "A", '"""a\nb"""').bytes)).toBe('A="""a\nb"""\n');
+    expect(str(setLiteralValue(L("A=old\n"), "A", "`a\nb`").bytes)).toBe("A=`a\nb`\n");
+    expect(str(setLiteralValue(L("A=old\n"), "A", '"a" # note').bytes)).toBe('A="a" # note\n');
+    expect(str(setLiteralValue(L("A=old\n"), "A", "").bytes)).toBe("A=\n");
+  });
+  it("error messages never contain the value", () => {
+    const secret = "s3cr3t-xyz";
+    for (const v of [`"${secret}`, `${secret} #c`, `"${secret}"junk`, `${secret}\nEVIL=1`]) {
+      try {
+        setLiteralValue(L("A=old\n"), "A", v);
+        throw new Error("expected throw");
+      } catch (e) {
+        expect((e as Error).message).not.toContain(secret);
+      }
+    }
+  });
+});
+
+describe("trailing junk after a closing quote", () => {
+  const cases = ["A='it''s'\nB=1\n", 'A="a""b"\nB=1\n', "A='it\\'s'\nB=1\n", 'A="x"junk\nB=1\n', 'A="x"#c\nB=1\n'];
+  for (const input of cases) {
+    it(`setLiteralValue refuses ${JSON.stringify(input)}`, () => {
+      const buf = L(input);
+      expect(() => setLiteralValue(buf, "A", "'new'")).toThrow(UnsupportedValueFormError);
+      expect(str(buf)).toBe(input);
+    });
+  }
+  it("still allows blanks and a blank-preceded comment after the closing quote", () => {
+    expect(str(setLiteralValue(L("A='x'  \n"), "A", "'n'").bytes)).toBe("A='n'  \n");
+    expect(str(setLiteralValue(L('A="x"\t# c\n'), "A", '"n"').bytes)).toBe('A="n"\t# c\n');
+  });
+  it("renameKey is unaffected by value junk", () => {
+    expect(str(renameKey(L('A="x"junk\n'), "A", "B").bytes)).toBe('B="x"junk\n');
+  });
+});
+
+describe("unquoted #", () => {
+  it("a # not preceded by a blank is part of the value", () => {
+    expect(str(setLiteralValue(L("A=a#b\nZ=1\n"), "A", "new").bytes)).toBe("A=new\nZ=1\n");
+    expect(str(setLiteralValue(L("A=#foo\nZ=1\n"), "A", "new").bytes)).toBe("A=new\nZ=1\n");
+    expect(findKeyLines(L("A=#foo\n"), "A")).toEqual([1]);
+  });
+});
+
+describe("scan performance", () => {
+  it("is linear on a large # -free file", () => {
+    const n = 100_000;
+    const parts: string[] = [];
+    for (let i = 0; i < n; i++) parts.push(`KEY_${i}=value_value_value_val\n`);
+    const input = L(parts.join(""));
+    const t0 = Date.now();
+    const res = setLiteralValue(input, "KEY_50000", "new");
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(res.span).toEqual({ start: 50000, oldLines: 1, newLines: 1 });
+    expectSpanHonest(input, res);
+    expect(lineList(res.bytes)[50000]).toBe("KEY_50000=new\n");
   });
 });
