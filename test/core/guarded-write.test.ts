@@ -895,3 +895,65 @@ describe("guardedWrite: symlink targets and createIfMissing", () => {
     expect(fs.statSync(file).isDirectory()).toBe(true);
   });
 });
+
+describe("parsedMapValidator: schema metadata intents", () => {
+  const B = (s: string) => new Uint8Array(Buffer.from(s, "utf8"));
+  const SCHEMA = "# @defaultSensitive=false\n\n# port\n# @sensitive=false\nPORT=3000\n\n# key\n# @sensitive\nAPI_KEY=\n";
+  const check = (after: string, intent: Parameters<typeof parsedMapValidator>[1]) => () =>
+    parsedMapValidator(B(SCHEMA), intent)(B(after));
+
+  it("added with meta: the new item must carry exactly the declared description and decorators", () => {
+    const good = `${SCHEMA}\n# new one\n# @sensitive\nNEW=\n`;
+    expect(check(good, { added: "NEW", value: "", meta: { description: "new one", decorators: ["@sensitive"] } })).not.toThrow();
+    // missing or extra decorators / other description: refused
+    expect(codeOf(check(good, { added: "NEW", value: "", meta: { description: "new one", decorators: [] } }))).toBe("VALIDATION_FAILED");
+    expect(codeOf(check(good, { added: "NEW", value: "", meta: { description: "other", decorators: ["@sensitive"] } }))).toBe("VALIDATION_FAILED");
+    const leaked = `${SCHEMA}# new one\n# @sensitive=false\nNEW=\n`;
+    expect(codeOf(check(leaked, { added: "NEW", value: "", meta: { description: "new one", decorators: ["@sensitive"] } }))).toBe("VALIDATION_FAILED");
+  });
+
+  it("added without meta still requires empty metadata (Task 6 behaviour)", () => {
+    expect(codeOf(check(`${SCHEMA}\n# d\nNEW=\n`, { added: "NEW", value: "" }))).toBe("VALIDATION_FAILED");
+    expect(check(`${SCHEMA}\nNEW=\n`, { added: "NEW", value: "" })).not.toThrow();
+  });
+
+  it("metaOf: only the declared description may change", () => {
+    const after = SCHEMA.replace("# key\n", "# the api key\n");
+    expect(check(after, { metaOf: "API_KEY", meta: { description: "the api key" } })).not.toThrow();
+    expect(codeOf(check(after, { metaOf: "API_KEY", meta: { description: "other" } }))).toBe("VALIDATION_FAILED");
+    // the description of ANOTHER item changing as well is refused
+    const extra = after.replace("# port\n", "# PORT!\n");
+    expect(codeOf(check(extra, { metaOf: "API_KEY", meta: { description: "the api key" } }))).toBe("VALIDATION_FAILED");
+  });
+
+  it("metaOf: a declared decorator replaces every decorator of that name; nothing else may change", () => {
+    const after = SCHEMA.replace("# @sensitive\nAPI_KEY", "# @type=string\nAPI_KEY").replace("API_KEY=", "# @sensitive\nAPI_KEY=");
+    // `after` puts the new @type ABOVE @sensitive: order matters (varlock takes the first sensitive/public), so refused
+    const ok = SCHEMA.replace("# @sensitive\nAPI_KEY=", "# @sensitive\n# @type=string\nAPI_KEY=");
+    expect(check(ok, { metaOf: "API_KEY", meta: { decorators: ["@type=string"] } })).not.toThrow();
+    expect(codeOf(check(after, { metaOf: "API_KEY", meta: { decorators: ["@type=string"] } }))).toBe("VALIDATION_FAILED");
+    const flipped = SCHEMA.replace("# @sensitive\nAPI_KEY=", "# @sensitive=false\nAPI_KEY=");
+    expect(check(flipped, { metaOf: "API_KEY", meta: { decorators: ["@sensitive=false"] } })).not.toThrow();
+    expect(codeOf(check(flipped, { metaOf: "API_KEY", meta: { decorators: ["@type=string"] } }))).toBe("VALIDATION_FAILED");
+    // another item's decorator changing too: refused
+    const both = flipped.replace("# @sensitive=false\nPORT", "# @sensitive\nPORT");
+    expect(codeOf(check(both, { metaOf: "API_KEY", meta: { decorators: ["@sensitive=false"] } }))).toBe("VALIDATION_FAILED");
+    // a header change: refused
+    const hdr = flipped.replace("@defaultSensitive=false", "@defaultSensitive=true");
+    expect(codeOf(check(hdr, { metaOf: "API_KEY", meta: { decorators: ["@sensitive=false"] } }))).toBe("VALIDATION_FAILED");
+  });
+
+  it("metaOf refuses a declared decorator text that is not exactly one decorator", () => {
+    const after = SCHEMA.replace("# @sensitive\nAPI_KEY=", "# @sensitive\n# @type=string @sensitive=false\nAPI_KEY=");
+    expect(codeOf(check(after, { metaOf: "API_KEY", meta: { decorators: ["@type=string @sensitive=false"] } }))).toBe("VALIDATION_FAILED");
+  });
+
+  it("removed and renamed keep every other item's metadata equal", () => {
+    const removed = "# @defaultSensitive=false\n\n# port\n# @sensitive=false\nPORT=3000\n";
+    expect(check(removed, { removed: "API_KEY" })).not.toThrow();
+    expect(codeOf(check(removed.replace("# port", "# p"), { removed: "API_KEY" }))).toBe("VALIDATION_FAILED");
+    const renamed = SCHEMA.replace("API_KEY=", "TOKEN=");
+    expect(check(renamed, { renamed: ["API_KEY", "TOKEN"] })).not.toThrow();
+    expect(codeOf(check(renamed.replace("# key", "# k"), { renamed: ["API_KEY", "TOKEN"] }))).toBe("VALIDATION_FAILED");
+  });
+});

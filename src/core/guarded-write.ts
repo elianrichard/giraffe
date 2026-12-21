@@ -226,8 +226,19 @@ function createExclusively(path: string, intended: Buffer): GuardedWriteResult {
 // ---------------------------------------------------------------------------------------------
 // parsedMapValidator
 
+/** Schema metadata an intent declares (src/core/schema-edit.ts). Decorators are source texts such as `@sensitive=false`, one decorator each. */
+export interface IntendedMeta {
+  /** The item's description, exactly. Omitted: unchanged (`metaOf`) or none (`added`). */
+  description?: string;
+  /**
+   * With `added`: the new item's exact decorators, in order (omitted: none). With `metaOf`: every existing decorator
+   * of the same NAME is gone and these follow the item's remaining decorators, in order.
+   */
+  decorators?: string[];
+}
+
 export interface IntendedChange {
-  /** Key of a new entry (must not exist yet); requires `value`. It must carry no decorators or description. */
+  /** Key of a new entry (must not exist yet); requires `value`. It carries exactly `meta` (default: no decorators, no description). */
   added?: string;
   /** Key of an existing entry whose value is replaced by `value` (required with `set`). */
   set?: string;
@@ -235,20 +246,27 @@ export interface IntendedChange {
   value?: string;
   removed?: string;
   renamed?: [from: string, to: string];
+  /** Key of an existing entry whose metadata changes exactly as `meta` declares; its value and everything else stays. */
+  metaOf?: string;
+  meta?: IntendedMeta;
 }
 
 interface Entry {
   key: string;
   value: Shape;
-  /** Decorators, description and trailing comment: schema edits must not disturb them. */
-  meta: Shape;
+  description: string;
+  /** Every decorator (comment lines above, then an inline decorator comment). */
+  decorators: Shape[];
+  /** The trailing comment. */
+  post: Shape;
   /** Text the entry must read as (set/added target); compared as text, since the parser coerces `007`, `true`. */
   text?: string;
   /** The parsed value's text, or null when not static/has none. */
   readText: string | null;
 }
 
-const decoratorShape = (d: ParsedEnvSpecDecorator): Shape => [
+/** Shape of one decorator: name, bare-call marker, stray text, value. Shared with the schema classifier. */
+export const decoratorShape = (d: ParsedEnvSpecDecorator): Shape => [
   d.name,
   d.isBareFnCall ? "bare" : "",
   d.strayText ?? "",
@@ -272,10 +290,30 @@ function parseEntries(buf: Uint8Array): { entries: Entry[]; fileDecorators: Shap
       key: it.key,
       value: valueShape(it.value),
       readText: staticText(it.value),
-      meta: [it.description, ...it.decoratorsArray.map(decoratorShape), postShape(it)],
+      description: it.description,
+      decorators: it.decoratorsArray.map(decoratorShape),
+      post: postShape(it),
     })),
-    fileDecorators: file.decoratorsArray.map(decoratorShape),
+    // The root header and detached comment blocks: decorators there change defaults for every item.
+    fileDecorators: [file.decoratorsArray.map(decoratorShape), file.orphanCommentBlocks.map((b) => b.decoratorsArray.map(decoratorShape))],
   };
+}
+
+/** Parse declared decorator texts, one per line; null unless each is exactly one well-formed decorator. */
+function declaredDecorators(texts: string[]): Array<{ name: string; shape: Shape }> | null {
+  if (texts.some((t) => /[\r\n]/.test(t))) return null;
+  try {
+    const out: Array<{ name: string; shape: Shape }> = [];
+    for (const t of texts) {
+      const item = parseEnvSpecDotEnvFile(`# ${t}\nX=\n`).configItems;
+      const decs = item.length === 1 ? item[0]!.decoratorsArray : [];
+      if (decs.length !== 1 || item[0]!.description !== "" || decs[0]!.strayText) return null;
+      out.push({ name: decs[0]!.name, shape: decoratorShape(decs[0]!) });
+    }
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 function indexOfOnly(entries: Entry[], key: string): number {
@@ -289,6 +327,15 @@ function applyIntent(original: Entry[], intended: IntendedChange): Entry[] | nul
     const i = indexOfOnly(out, intended.set);
     if (i < 0 || intended.value === undefined) return null;
     out[i]!.text = intended.value;
+  }
+  if (intended.metaOf !== undefined) {
+    const i = indexOfOnly(out, intended.metaOf);
+    const decs = declaredDecorators(intended.meta?.decorators ?? []);
+    if (i < 0 || !intended.meta || decs === null) return null;
+    const e = out[i]!;
+    const names = new Set(decs.map((d) => d.name));
+    if (intended.meta.description !== undefined) e.description = intended.meta.description;
+    e.decorators = [...e.decorators.filter((d) => !names.has((d as Shape[])[0] as string)), ...decs.map((d) => d.shape)];
   }
   if (intended.renamed) {
     const [from, to] = intended.renamed;
@@ -304,12 +351,21 @@ function applyIntent(original: Entry[], intended: IntendedChange): Entry[] | nul
   if (intended.added !== undefined) {
     const key = intended.added;
     if (intended.value === undefined || out.some((e) => e.key === key)) return null;
-    // A new entry must not inherit decorators or a description from comments above it.
-    out.push({ key, value: [], readText: null, text: intended.value, meta: ["", ""] });
+    const decs = declaredDecorators(intended.meta?.decorators ?? []);
+    if (decs === null) return null;
+    // A new entry carries exactly what it declares: nothing inherited from comments above it.
+    out.push({
+      key,
+      value: [],
+      readText: null,
+      text: intended.value,
+      description: intended.meta?.description ?? "",
+      decorators: decs.map((d) => d.shape),
+      post: "",
+    });
   }
   return out;
 }
-
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /**
@@ -349,7 +405,7 @@ export function parsedMapValidator(
       if (e.text !== undefined) {
         if (a.readText !== e.text) return mismatch();
       } else if (!same(e.value, a.value)) return mismatch();
-      if (!same(e.meta, a.meta)) return mismatch();
+      if (e.description !== a.description || !same(e.decorators, a.decorators) || !same(e.post, a.post)) return mismatch();
     });
   };
 }

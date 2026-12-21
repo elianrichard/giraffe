@@ -338,3 +338,99 @@ export function renameKey(file: Uint8Array, from: string, to: string): EditResul
   if (clash.length > 0) throw new KeyExistsError(to, clash.map((c) => c.startLine + 1));
   return splice(file, s, d, d.keyStart, d.keyEnd, to, "utf8");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Whole-line primitives for schema edits (src/core/schema-edit.ts). Lines are 0-based, counted after a BOM.
+
+/** Every key defined in the file (decoded as UTF-8), in order; lines inside a multiline value are never definitions. */
+export function definedKeys(file: Uint8Array): string[] {
+  return scan(file).defs.map((d) => Buffer.from(d.key, "latin1").toString("utf8"));
+}
+
+/** An item's lines: `[start, defStart)` are the contiguous comment lines directly above it, `[defStart, end]` its definition. */
+export interface ItemBlock {
+  start: number;
+  defStart: number;
+  end: number;
+}
+
+/** Byte offsets of each line start (after the BOM), plus the end of the text. */
+function lineStarts(s: Scan): number[] {
+  const starts: number[] = [];
+  let pos = s.bom;
+  while (pos < s.text.length) {
+    starts.push(pos);
+    const nl = s.text.indexOf("\n", pos);
+    pos = nl < 0 ? s.text.length : nl + 1;
+  }
+  starts.push(s.text.length);
+  return starts;
+}
+
+const COMMENT_LINE = /^[ \t]*#/;
+
+/** The block of `key` (throws KeyNotFoundError / AmbiguousKeyError). */
+export function itemBlock(file: Uint8Array, key: string): ItemBlock {
+  const s = scan(file);
+  const d = single(s, key);
+  const starts = lineStarts(s);
+  const prevEnd = Math.max(-1, ...s.defs.filter((x) => x.endLine < d.startLine).map((x) => x.endLine));
+  let start = d.startLine;
+  while (start - 1 > prevEnd && COMMENT_LINE.test(s.text.slice(starts[start - 1]!, starts[start]!))) start--;
+  return { start, defStart: d.startLine, end: d.endLine };
+}
+
+function eolOf(s: Scan): string {
+  const nl = s.text.indexOf("\n", s.bom);
+  return nl > 0 && s.text[nl - 1] === "\r" ? "\r\n" : "\n";
+}
+
+/**
+ * Replace `oldLines` whole lines from `start` with `lines` (UTF-8 text without terminators), each ended with the
+ * file's own terminator. A replaced last line that lacked a terminator gains one (it is inside the span).
+ */
+export function replaceLines(file: Uint8Array, start: number, oldLines: number, lines: string[]): EditResult {
+  const s = scan(file);
+  const starts = lineStarts(s);
+  const count = starts.length - 1;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(oldLines) || start < 0 || oldLines < 0 || start + oldLines > count) {
+    throw new RangeError("line span out of range");
+  }
+  const eol = eolOf(s);
+  for (const l of lines) if (/[\r\n]/.test(l)) throw new InvalidValueError();
+  const bytes = Buffer.from(file.buffer, file.byteOffset, file.byteLength);
+  let from = starts[start]!;
+  let to = starts[start + oldLines]!;
+  let prefix = "";
+  let spanStart = start;
+  let spanOld = oldLines;
+  // Inserting after a last line that lacks its terminator: that line gets one, so it joins the span.
+  if (oldLines === 0 && start === count && count > 0 && !s.text.endsWith("\n") && lines.length > 0) {
+    from = starts[count - 1]!;
+    to = s.text.length;
+    prefix = s.text.slice(from, to) + eol;
+    spanStart = count - 1;
+    spanOld = 1;
+  }
+  const replacement = Buffer.concat([Buffer.from(prefix, "latin1"), Buffer.from(lines.map((l) => l + eol).join(""), "utf8")]);
+  const out = Buffer.concat([bytes.subarray(0, from), replacement, bytes.subarray(to)]);
+  return {
+    bytes: new Uint8Array(out),
+    span: { start: spanStart, oldLines: spanOld, newLines: lines.length + (prefix ? 1 : 0) },
+  };
+}
+
+/**
+ * Append `lines` as a new block at the end. A non-empty file whose last line is not blank gets a blank line first,
+ * so the block never joins a trailing comment, an orphan block or the header (their decorators would apply to it).
+ */
+export function appendBlock(file: Uint8Array, lines: string[]): EditResult {
+  const s = scan(file);
+  const open = s.defs.find((d) => d.unterminated);
+  if (open) throw new UnterminatedQuoteError(open.key, open.startLine + 1);
+  const starts = lineStarts(s);
+  const count = starts.length - 1;
+  const last = count > 0 ? s.text.slice(starts[count - 1]!, starts[count]!) : "";
+  const needsBlank = count > 0 && !/^[ \t]*\r?\n?$/.test(last);
+  return replaceLines(file, count, 0, needsBlank ? ["", ...lines] : lines);
+}
