@@ -21,7 +21,8 @@ import {
 export function staticText(node: unknown): string | null {
   if (node === undefined) return "";
   if (!(node instanceof ParsedEnvSpecStaticValue)) return null;
-  return node.value === undefined ? null : String(node.value);
+  // The resolved value (what varlock hands to the app), not the raw text: `"a\\nb"` resolves to a newline.
+  return node.value === undefined ? null : String(node.unescapedValue);
 }
 
 /** Thrown for a node kind this module does not know how to compare; the guard treats it as a mismatch. */
@@ -42,7 +43,10 @@ export type Shape = string | Shape[];
 export function valueShape(node: unknown): Shape {
   // Type-aware: `@sensitive="false"` (string) and `@sensitive=false` (boolean) must differ.
   if (node === undefined) return ["s", "string", ""];
-  if (node instanceof ParsedEnvSpecStaticValue) return ["s", typeof node.value, String(node.value)];
+  if (node instanceof ParsedEnvSpecStaticValue) {
+    // Raw value, quote kind AND resolved value: a quote rewrite changes what the app receives.
+    return ["s", typeof node.value, node.data.quote ?? "", String(node.value), String(node.unescapedValue)];
+  }
   if (node instanceof ParsedEnvSpecFunctionCall) return ["f", node.name, valueShape(node.data.args)];
   if (node instanceof ParsedEnvSpecFunctionArgs) return ["args", ...node.values.map(valueShape)];
   if (node instanceof ParsedEnvSpecArrayLiteral) return ["a", ...node.values.map(valueShape)];

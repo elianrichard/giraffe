@@ -478,6 +478,92 @@ describe("parsedMapValidator", () => {
     expect(read().equals(original)).toBe(true);
   });
 
+  it.each([
+    ["single to double quotes with a backslash-n", "B='a\\nb'", 'B="a\\nb"'],
+    ["single to double quotes with an escaped dollar", "B='p\\$HOME'", 'B="p\\$HOME"'],
+    ["plain to double quotes", "B=a\\nb", 'B="a\\nb"'],
+    ["decorator quote kind", "# @type='a\\nb'", '# @type="a\\nb"'],
+    ["quote kind alone (same resolved value) is still a change to an unrelated line", "B='x'", 'B="x"'],
+  ])("a quote-kind rewrite of an unrelated line is rejected: %s", (_name, before, after) => {
+    const original = put(`A=old\n${before}\nC=1\n`);
+    const o = new Uint8Array(original);
+    const rewrite = () => ({
+      bytes: bytes(`A=new\n${after}\nC=1\n`),
+      span: { start: 0, oldLines: 2, newLines: 2 },
+    });
+    expect(codeOf(() => guardedWrite(file, rewrite, { validate: parsedMapValidator(o, { set: "A", value: "new" }) }))).toBe(
+      "VALIDATION_FAILED",
+    );
+    expect(read().equals(original)).toBe(true);
+    // The same edit leaving the unrelated line byte-identical passes.
+    guardedWrite(file, (b) => setLiteralValue(b, "A", "new"), { validate: parsedMapValidator(o, { set: "A", value: "new" }) });
+    expect(read().toString()).toBe(`A=new\n${before}\nC=1\n`);
+  });
+
+  it("a set whose written text resolves to something other than the intended plaintext is rejected", () => {
+    const original = put("A=old\nB=1\n");
+    // `"a\nb"` resolves to a real newline, not the intended backslash-n text.
+    expect(codeOf(() => run("A", '"a\\nb"', "a\\nb"))).toBe("VALIDATION_FAILED");
+    expect(read().equals(original)).toBe(true);
+  });
+
+  it("changing a file-level header decorator is rejected", () => {
+    const original = put("# @defaultSensitive=true\n\nA=1\n");
+    const o = new Uint8Array(original);
+    const flip = () => ({ bytes: bytes("# @defaultSensitive=false\n\nA=2\n"), span: { start: 0, oldLines: 3, newLines: 3 } });
+    expect(codeOf(() => guardedWrite(file, flip, { validate: parsedMapValidator(o, { set: "A", value: "2" }) }))).toBe(
+      "VALIDATION_FAILED",
+    );
+    expect(read().equals(original)).toBe(true);
+  });
+
+  it("fuzz: thousands of honest set/append/rename edits are never falsely rejected", () => {
+    let seed = 0x1234abcd;
+    const rnd = (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % n;
+    };
+    const values = ["007", "true", "1.0", "a b", "it's", "$x", "undefined", "\\", "é", "null", "x#y", "a\\nb", "p\\$HOME", "", "'q'", '"dq"', "0x1F"];
+    const pick = <T,>(xs: T[]) => xs[rnd(xs.length)]!;
+    let ran = 0;
+    for (let i = 0; i < 2500; i++) {
+      // Build a file whose existing values are themselves encoded by the encoder.
+      const keys = ["A", "B", "C", "D"].slice(0, 2 + rnd(3));
+      const trailer = pick(["", "# note\n", "\n"]);
+      const base =
+        keys
+          .map((k) => {
+            const e = encodeValue(pick(values));
+            return `${k}=${e.representable ? e.text : "plain"}\n`;
+          })
+          .join("") + trailer;
+      const o = bytes(base);
+      const v = pick(values);
+      const enc = encodeValue(v);
+      if (!enc.representable) continue;
+      const op = rnd(3);
+      let res: EditResult;
+      let validate: (b: Uint8Array) => void;
+      if (op === 0) {
+        const k = pick(keys);
+        res = setLiteralValue(o, k, enc.text);
+        validate = parsedMapValidator(o, { set: k, value: v });
+      } else if (op === 1) {
+        res = appendKey(o, "NEWKEY", enc.text);
+        validate = parsedMapValidator(o, { added: "NEWKEY", value: v });
+      } else {
+        const k = pick(keys);
+        res = renameKey(o, k, "RENAMED");
+        validate = parsedMapValidator(o, { renamed: [k, "RENAMED"] });
+      }
+      expect(() => validate(res.bytes), `${JSON.stringify(base)} op${op} ${JSON.stringify(enc.text)}`).not.toThrow();
+      ran++;
+    }
+    expect(ran).toBeGreaterThan(1500);
+  });
+
   it("never calls the parser's toString", async () => {
     const parser = await import("@env-spec/parser");
     type Ctor = { prototype: { toString(): string } };
