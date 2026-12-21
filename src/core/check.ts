@@ -80,9 +80,12 @@ function filesWithExportLines(project: Project, cannotVerify: string[]): string[
     try {
       const text = stripBom(readFileSync(resolveAllowedPath(project, name))).text;
       for (const it of parseEnvSpecDotEnvFile(text).configItems) {
-        const start = (it.data as { _location?: { start?: { offset?: number } } })._location?.start?.offset;
-        if (typeof start !== "number") throw new Error("no location");
-        if (/^\s*export\s/.test(text.slice(start, start + 64))) {
+        const loc = (it.data as { _location?: { start?: { offset?: number }; end?: { offset?: number } } })._location;
+        const start = loc?.start?.offset;
+        const end = loc?.end?.offset;
+        if (typeof start !== "number" || typeof end !== "number") throw new Error("no location");
+        // An item's span starts at its own comment block (any length), then whitespace, then the key: anchored, so value text never matches.
+        if (/^(?:[ \t]*#[^\n]*\n|\s)*export\s/.test(text.slice(start, end))) {
           out.push(label(name));
           break;
         }

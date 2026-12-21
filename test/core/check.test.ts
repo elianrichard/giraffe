@@ -464,3 +464,25 @@ describe("fix round 1", () => {
     expect(text).toContain("Cannot verify .gitignore coverage");
   });
 });
+
+describe("fix round 2: export lines below comment blocks", () => {
+  const exports = (env: string) =>
+    runCheck(project({ ".env.schema": "# @sensitive=false\nA=\n\n# @sensitive=false\nB=\n", ".env": env })).exportLines;
+  const LONG = `# ${"a very long description line ".repeat(6)}\n# @sensitive=false\n`;
+
+  it("reports export below a plain comment, a decorator block, and a comment block longer than 64 characters", () => {
+    expect(exports("# the A value\nexport A=1\n")).toEqual([".env"]);
+    expect(exports("# @sensitive\nexport A=1\n")).toEqual([".env"]);
+    expect(exports(`${LONG}export A=1\n`)).toEqual([".env"]);
+    expect(exports("# the A value\nexport A=1\n# @sensitive=false\nexport B=2\n")).toEqual([".env"]);
+    const r = runCheck(findProject(dir));
+    expect(formatCheck(r)).toContain("export line in .env");
+  });
+
+  it("a bare export is reported; a quoted multi-line value with an export line, even under a comment, is not", () => {
+    expect(exports("export A=1\n")).toEqual([".env"]);
+    expect(exports(`${LONG}A="line one\nexport foo\nline three"\n`)).toEqual([]);
+    expect(exports('# note\nA="x\n# c\nexport foo"\n')).toEqual([]);
+  });
+});
+
