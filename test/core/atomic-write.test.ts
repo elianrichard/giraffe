@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { atomicWriteFile } from "../../src/core/atomicWrite.js";
+import { atomicWriteFile } from "../../src/core/atomic-write.js";
 
 const rng = vi.hoisted(() => ({ first: undefined as number | undefined }));
 

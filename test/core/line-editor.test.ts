@@ -10,7 +10,7 @@ import {
   renameKey,
   setLiteralValue,
   type EditResult,
-} from "../../src/core/lineEditor.js";
+} from "../../src/core/line-editor.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = (name: string): Buffer => fs.readFileSync(path.join(here, "..", "fixtures", name));
