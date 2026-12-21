@@ -17,7 +17,7 @@ import {
 import { maskValue, type MaskedValue } from "./mask.js";
 import { staticText } from "./parse-compare.js";
 import { PathNotAllowedError, resolveAllowedPath, type Project } from "./project.js";
-import { ITEM_DECORATORS, isBuiltinTypeValue, loadSchema, stripBom } from "./schema.js";
+import { ITEM_DECORATORS, isBuiltinTypeValue, loadSchema, parseSchema, stripBom } from "./schema.js";
 
 const SCHEMA_NAME = ".env.schema";
 const ENV_NAME = /^[A-Za-z0-9_-]+$/;
@@ -120,13 +120,17 @@ function typeInfo(node: unknown): TypeInfo | undefined {
 }
 
 /** Read and parse one allowlisted file. Throws ValueFileError (name only) on any failure. */
-function readLayer(project: Project, name: string): Layer {
-  const real = resolveAllowedPath(project, name); // PathNotAllowedError (fixed text) for anything off the allowlist
+function readLayer(project: Project, name: string, schemaBytes?: Uint8Array): Layer {
   let text: string;
-  try {
-    text = stripBom(readFileSync(real)).text;
-  } catch {
-    throw new ValueFileError(name, "read");
+  if (name === SCHEMA_NAME && schemaBytes !== undefined) {
+    text = stripBom(schemaBytes).text; // a candidate schema (schema-edit.ts compares before/after exposure)
+  } else {
+    const real = resolveAllowedPath(project, name); // PathNotAllowedError (fixed text) for anything off the allowlist
+    try {
+      text = stripBom(readFileSync(real)).text;
+    } catch {
+      throw new ValueFileError(name, "read");
+    }
   }
   try {
     const file = parseEnvSpecDotEnvFile(text);
@@ -196,13 +200,13 @@ const BASE_NAMES: ReadonlySet<string> = new Set([SCHEMA_NAME, ".env", ".env.loca
 export const label = (name: string) => (BASE_NAMES.has(name) ? name : "an environment-specific value file");
 
 /** Layers in varlock's load order. Files outside it (.env.bak, .env.sample, ...) are never read here. */
-function effectiveLayers(project: Project): Effective {
+function effectiveLayers(project: Project, schemaBytes?: Uint8Array): Effective {
   const notes: string[] = [];
   const failed: Failed[] = [];
   const present = new Set(project.valueFiles);
   const tryRead = (name: string): Layer | undefined => {
     try {
-      return readLayer(project, name);
+      return readLayer(project, name, schemaBytes);
     } catch (e) {
       if (e instanceof ValueFileError || e instanceof PathNotAllowedError) {
         const scan = rawScan(project, name);
@@ -322,9 +326,10 @@ function validate(t: TypeInfo | undefined, value: string): boolean | null {
 // Listing
 
 /** `listEnv` plus the notes (environment-specific files not applied, unreadable files). Notes never contain values. */
-export function listEnvWithNotes(project: Project): { entries: EnvEntry[]; notes: string[] } {
-  const items = loadSchema(project.schemaPath); // throws a path-only error if the schema is unusable
-  const { layers, failed, notes, schema } = effectiveLayers(project);
+export function listEnvWithNotes(project: Project, schemaBytes?: Uint8Array): { entries: EnvEntry[]; notes: string[] } {
+  // throws a path-only (or content-free) error if the schema is unusable
+  const items = schemaBytes !== undefined ? parseSchema(schemaBytes) : loadSchema(project.schemaPath);
+  const { layers, failed, notes, schema } = effectiveLayers(project, schemaBytes);
   const effective = merge(layers);
   // A layer we could not use may override anything: its keys (recovered by a raw scan) are reported as set with
   // no detail, even when a lower layer has them (only keys ALREADY listed are affected). An unreadable file with unknown keys hides every present value.
@@ -374,6 +379,18 @@ export function listEnvWithNotes(project: Project): { entries: EnvEntry[]; notes
   }
   if (withheld > 0) notes.push(`${withheld} undeclared entries with unusual names were hidden.`);
   return { entries, notes };
+}
+
+/**
+ * Which value files the effective listing applies, and which applied ones could not be used. A value file present in
+ * the project but in neither list (another environment's file, `.env.bak`, ...) is not applied.
+ */
+export function valueLayerReport(project: Project): { applied: string[]; failed: string[] } {
+  const eff = effectiveLayers(project);
+  return {
+    applied: eff.layers.map((l) => l.name).filter((n) => n !== SCHEMA_NAME),
+    failed: eff.failed.map((f) => f.name),
+  };
 }
 
 /**
@@ -479,6 +496,11 @@ function rawScan(project: Project, name: string): RawScan | null {
  * Ordinary names (STRIPE_SECRET_KEY, apiBaseUrl, node_env, A1) stay listed.
  */
 const ORDINARY_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+/** True for a name listEnv would WITHHOLD (it may be a pasted secret). Callers must treat such names uniformly, never look them up. */
+export function isWithheldName(name: string): boolean {
+  return unusualName(name);
+}
+
 function unusualName(name: string, cell?: Cell): boolean {
   if (!ORDINARY_NAME.test(name)) return true;
   if (cell?.kind === "static" && cell.text === "=") return true;

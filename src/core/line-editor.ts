@@ -368,6 +368,7 @@ function lineStarts(s: Scan): number[] {
 }
 
 const COMMENT_LINE = /^[ \t]*#/;
+const DIVIDER = /^[ \t]*#[ \t]*---/;
 
 /** The block of `key` (throws KeyNotFoundError / AmbiguousKeyError). */
 export function itemBlock(file: Uint8Array, key: string): ItemBlock {
@@ -376,7 +377,12 @@ export function itemBlock(file: Uint8Array, key: string): ItemBlock {
   const starts = lineStarts(s);
   const prevEnd = Math.max(-1, ...s.defs.filter((x) => x.endLine < d.startLine).map((x) => x.endLine));
   let start = d.startLine;
-  while (start - 1 > prevEnd && COMMENT_LINE.test(s.text.slice(starts[start - 1]!, starts[start]!))) start--;
+  // A `# ---` divider ends a comment block for the parser too: lines above it are not this item's.
+  while (start - 1 > prevEnd) {
+    const line = s.text.slice(starts[start - 1]!, starts[start]!);
+    if (!COMMENT_LINE.test(line) || DIVIDER.test(line)) break;
+    start--;
+  }
   return { start, defStart: d.startLine, end: d.endLine };
 }
 

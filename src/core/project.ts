@@ -116,6 +116,38 @@ export function findProject(startDir: string): Project {
 }
 
 /**
+ * The project rooted at `root` itself (no walk upward), re-read from disk now: `.env.schema` must be an acceptable
+ * marker there (NoSchemaError otherwise) and the value files are listed afresh. Long-running servers use this instead of
+ * a Project snapshot taken at startup.
+ */
+export function projectAtRoot(root: string): Project {
+  let dir: string;
+  try {
+    dir = realpathSync.native(root);
+  } catch {
+    throw new NoSchemaError();
+  }
+  const schemaPath = allowedRealPath(dir, SCHEMA_NAME);
+  if (schemaPath === undefined) throw new NoSchemaError(true);
+  return { root: dir, schemaPath, valueFiles: listValueFiles(dir) };
+}
+
+/**
+ * `.env*` entries in the root that look like value files but are NOT on the project's allowlist (a link leaving the
+ * project, a directory, a broken link): their values cannot be verified. Null when the root cannot be listed.
+ */
+export function refusedValueFileNames(project: Project): string[] | null {
+  try {
+    const allowed = new Set(project.valueFiles);
+    return readdirSync(project.root, { withFileTypes: true })
+      .filter((d) => (d.name === ".env" || d.name.startsWith(".env.")) && !NOT_VALUE_FILES.has(d.name.toLowerCase()) && !allowed.has(d.name))
+      .map((d) => d.name);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Resolve `requested` (a file name from the project's list, or its absolute path) to the REAL path of
  * that file. Anything else, and any file whose realpath leaves the root, throws PathNotAllowedError.
  */

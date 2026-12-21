@@ -8,10 +8,10 @@
 // FAIL CLOSED: anything that makes a value-derived fact untrustworthy goes to `cannotVerify`, the value
 // lists are left empty, and the formatted report never says that all is well.
 
-import { lstatSync, readFileSync, readdirSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnvSpecDotEnvFile } from "@env-spec/parser";
-import { PathNotAllowedError, gitignoreWarnings, resolveAllowedPath, type Project } from "./project.js";
+import { PathNotAllowedError, gitignoreWarnings, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
 import { encodeValue } from "./quoting.js";
 import { scanCodeForKeys } from "./scan.js";
 import { ITEM_DECORATORS, isPrintableValueFileDecorator, loadSchema, schemaHeaderIssues, stripBom } from "./schema.js";
@@ -50,7 +50,6 @@ export interface CheckReport {
 
 const SHORT_BUCKETS: ReadonlySet<string> = new Set(["<8", "8-15"]);
 const HIDDEN_NOTE = /^\d+ undeclared entries with unusual names were hidden\.$/;
-const NOT_VALUE_FILES: ReadonlySet<string> = new Set([".env.schema", ".env.example"]);
 const sorted = (xs: Iterable<string>) => [...new Set(xs)].sort();
 const printable = (s: string) => s.replace(/[^\x20-\x7e]/g, "?").slice(0, 64);
 
@@ -107,14 +106,9 @@ function filesWithExportLines(project: Project, cannotVerify: string[]): string[
 
 /** `.env*` entries present in the root that listValueFiles refused (outside link, directory, dangling link): fixed text only. */
 function refusedValueFiles(project: Project): string[] {
-  try {
-    const allowed = new Set(project.valueFiles);
-    return readdirSync(project.root, { withFileTypes: true })
-      .filter((d) => (d.name === ".env" || d.name.startsWith(".env.")) && !NOT_VALUE_FILES.has(d.name.toLowerCase()) && !allowed.has(d.name))
-      .map((d) => `${label(d.name)} is not an allowed project file (a link leaving the project, a directory or a broken link), so its values cannot be verified`);
-  } catch {
-    return ["the project directory could not be listed, so value files cannot be verified"];
-  }
+  const names = refusedValueFileNames(project); // shared with schema-edit.ts (fail closed on the same entries)
+  if (names === null) return ["the project directory could not be listed, so value files cannot be verified"];
+  return names.map((n) => `${label(n)} is not an allowed project file (a link leaving the project, a directory or a broken link), so its values cannot be verified`);
 }
 
 export function runCheck(project: Project): CheckReport {

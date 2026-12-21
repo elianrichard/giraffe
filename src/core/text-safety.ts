@@ -16,16 +16,20 @@ const SEPARATOR = new RegExp(`[${cls(SEPARATORS)}]`, "g");
 
 /** Bidirectional embedding/override/isolate controls (U+202A-U+202E, U+2066-U+2069): text that displays as something else. */
 export const BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/;
-/** C0 controls except tab, DEL, C1 controls (includes NEL). */
-const CONTROLS = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/;
+/**
+ * Every control (Cc: C0 except tab, DEL, C1), format character (Cf: bidi marks and overrides, zero-width characters,
+ * a BOM mid-string, soft hyphen, tag characters), line/paragraph separator (Zl, Zp), private-use character (Co) and
+ * unpaired surrogate (Cs, only reachable as a lone UTF-16 unit): text that displays as something other than it is.
+ */
+const INVISIBLE = /(?!\t)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cs}]/u;
 
 export function hasLineBreak(s: string): boolean {
   return LINE_BREAKS.test(s);
 }
 
-/** True when `s` holds a line break, a control character other than tab, or a bidi control. Such AI text is rejected, never cleaned. */
+/** True when `s` holds a line break, a control character other than tab, or any invisible/format/private-use character. AI text like that is rejected, never cleaned. */
 export function isUnsafeText(s: string): boolean {
-  return LINE_BREAKS.test(s) || CONTROLS.test(s) || BIDI_CONTROLS.test(s);
+  return LINE_BREAKS.test(s) || INVISIBLE.test(s) || BIDI_CONTROLS.test(s);
 }
 
 /** Split on every terminator any reader may honour (`\r\n` counts once). */

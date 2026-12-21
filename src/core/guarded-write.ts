@@ -231,8 +231,8 @@ export interface IntendedMeta {
   /** The item's description, exactly. Omitted: unchanged (`metaOf`) or none (`added`). */
   description?: string;
   /**
-   * With `added`: the new item's exact decorators, in order (omitted: none). With `metaOf`: every existing decorator
-   * of the same NAME is gone and these follow the item's remaining decorators, in order.
+   * With `added`: the new item's exact decorators, in order (omitted: none). With `metaOf`: each replaces the single
+   * existing decorator of the same NAME in place, or is appended after the item's decorators when there is none.
    */
   decorators?: string[];
 }
@@ -333,9 +333,17 @@ function applyIntent(original: Entry[], intended: IntendedChange): Entry[] | nul
     const decs = declaredDecorators(intended.meta?.decorators ?? []);
     if (i < 0 || !intended.meta || decs === null) return null;
     const e = out[i]!;
-    const names = new Set(decs.map((d) => d.name));
     if (intended.meta.description !== undefined) e.description = intended.meta.description;
-    e.decorators = [...e.decorators.filter((d) => !names.has((d as Shape[])[0] as string)), ...decs.map((d) => d.shape)];
+    // ORDER-EXACT: a declared decorator replaces the single existing one of its name IN PLACE (varlock takes the first of
+    // @sensitive/@public), or is appended when there is none. Several of the same name: refused.
+    const next = [...e.decorators];
+    for (const d of decs) {
+      const at = next.flatMap((x, j) => ((x as Shape[])[0] === d.name ? [j] : []));
+      if (at.length > 1) return null;
+      if (at.length === 1) next[at[0]!] = d.shape;
+      else next.push(d.shape);
+    }
+    e.decorators = next;
   }
   if (intended.renamed) {
     const [from, to] = intended.renamed;

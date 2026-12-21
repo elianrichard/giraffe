@@ -40,9 +40,9 @@ import {
   type EditResult,
 } from "./line-editor.js";
 import { valueShape } from "./parse-compare.js";
-import { resolveAllowedPath, type Project } from "./project.js";
+import { projectAtRoot, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
 import { BUILTIN_TYPES, parseSchema, readSchemaDefaults, stripBom, type SchemaItem } from "./schema.js";
-import { listEnvWithNotes, readValues } from "./status.js";
+import { isWithheldName, listEnvWithNotes, readValues, valueLayerReport } from "./status.js";
 import { isUnsafeText } from "./text-safety.js";
 
 export type SchemaChange =
@@ -86,7 +86,9 @@ export type SchemaChangeCode =
   | "NOT_UNDOABLE"
   | "STALE"
   | "STATE_UNSAFE"
-  | "LOCKED";
+  | "LOCKED"
+  | "RESTORE_FAILED"
+  | "LOG_FAILED";
 
 const MESSAGES: Record<SchemaChangeCode, string> = {
   INVALID_INPUT: "The schema change is malformed.",
@@ -106,10 +108,14 @@ const MESSAGES: Record<SchemaChangeCode, string> = {
   STALE: "The change no longer applies to the current schema; it was rejected.",
   STATE_UNSAFE: "giraffe's state directory (.giraffe) is not a plain directory of plain files; nothing was changed.",
   LOCKED: "Another giraffe process is changing the schema; try again.",
+  RESTORE_FAILED: "A write failed and the original could not be restored; the schema or value files may be inconsistent. Check them.",
+  LOG_FAILED: "The change log could not be written; the change itself may have been made. Check the schema and .giraffe.",
 };
 
 /** A refused or failed schema change. Message: fixed text for the code, never input or file content. */
 export class SchemaChangeError extends Error {
+  /** INCONSISTENT only: how many value files could not be renamed back. */
+  failedRollbacks?: number;
   constructor(readonly code: SchemaChangeCode) {
     super(MESSAGES[code]);
     this.name = "SchemaChangeError";
@@ -215,6 +221,25 @@ function checkDecorator(v: unknown): string {
 
 /** Validate hostile input and return a fresh, clean SchemaChange. Throws SchemaChangeError. */
 export function parseChange(input: unknown): SchemaChange {
+  try {
+    return parseChangeUnsafe(input);
+  } catch (e) {
+    if (e instanceof SchemaChangeError) throw e;
+    return fail("INVALID_INPUT"); // a throwing getter / proxy trap: never surface its error
+  }
+}
+
+/**
+ * A NEW name (add key, rename target) that listEnv would withhold (it may be a pasted secret) is refused as INVALID_KEY
+ * BEFORE any lookup, whether or not it exists anywhere: the answer must not reveal a hidden name.
+ */
+function checkNewKey(v: unknown): string {
+  const k = checkKey(v);
+  if (isWithheldName(k)) fail("INVALID_KEY");
+  return k;
+}
+
+function parseChangeUnsafe(input: unknown): SchemaChange {
   if (typeof input !== "object" || input === null || Array.isArray(input)) return fail("INVALID_INPUT");
   const proto = Object.getPrototypeOf(input);
   if (proto !== Object.prototype && proto !== null) return fail("INVALID_INPUT");
@@ -235,7 +260,7 @@ export function parseChange(input: unknown): SchemaChange {
   if (spec.required.some((n) => !own(n))) return fail("INVALID_INPUT");
   switch (kind as SchemaChange["kind"]) {
     case "add": {
-      const key = checkKey(o.key);
+      const key = checkNewKey(o.key);
       const description = checkDescription(o.description);
       const out: SchemaChange = { kind: "add", key, description };
       if (own("sensitive")) {
@@ -248,7 +273,7 @@ export function parseChange(input: unknown): SchemaChange {
     case "remove":
       return { kind: "remove", key: checkKey(o.key) };
     case "rename":
-      return { kind: "rename", from: checkKey(o.from), to: checkKey(o.to) };
+      return { kind: "rename", from: checkKey(o.from), to: checkNewKey(o.to) };
     case "set-description":
       return { kind: "set-description", key: checkKey(o.key), description: checkDescription(o.description) };
     case "set-sensitive":
@@ -270,11 +295,16 @@ const decoratorName = (decorator: string) => /^@([A-Za-z]+)/.exec(decorator)?.[1
  * candidate bytes and holds when EITHER says widening. Why this pre-check cannot say 'safe' where the effect check says
  * 'widening', for any change the guard lets through (the guard intent forbids any other item, the root header or detached
  * comment blocks from changing, so only the target item, references to it and key presence can differ):
+ * `items` passed by submitAiChange carry the EFFECTIVE sensitivity (schema loader OR the layered listing: value-file
+ * markers, value-file @defaultSensitive, custom value-file types), and when the layers cannot all be verified (unreadable,
+ * refused by the allowlist, or present but not applied) every key counts as secret AND as having a value.
  *  - add: emits an explicit `@sensitive` unless sensitive:false (widening here); a type on a key with a value is widening here.
- *  - remove: the key becomes undeclared (sensitive) and references to it unknown (sensitive): only tightens.
- *  - rename: a secret key with a value, a target with a value, or a non-sensitive key while any item is managed (a reference
- *    to the target name could now resolve to it) is widening here; otherwise references to the old name only tighten and to
- *    the new name resolve to a sensitive item.
+ *  - remove (ruling R2): a secret key with a value is widening here (varlock's handling of value-only keys under a false
+ *    header default is unverified); otherwise the key becomes undeclared (sensitive) and references to it unknown: tightens.
+ *  - rename (ruling R1): a source or target with a value ANYWHERE is widening here (the rename would touch value files, which
+ *    the AI path never writes); so is renaming a non-sensitive key (the new name gains a non-sensitive classification; the
+ *    target never inherits the source's state). Otherwise references to the old name only tighten and to the new name
+ *    resolve to a sensitive item.
  *  - set-description: descriptions cannot change sensitivity (decorator text is rejected by parseChange).
  *  - set-sensitive: false is always widening here; true only tightens.
  *  - set-constraint: widening here on a secret key with a value, on a key missing from `items`, and for @type on a secret key
@@ -290,11 +320,12 @@ export function classifyChange(items: SchemaItem[], keysWithValue: Set<string>, 
       if (c.type !== undefined && keysWithValue.has(c.key)) return "widening";
       return "safe";
     case "remove":
-      return "safe";
+      return keysWithValue.has(c.key) && sensitive(c.key) ? "widening" : "safe";
     case "rename":
-      if (keysWithValue.has(c.from) && sensitive(c.from)) return "widening";
-      if (keysWithValue.has(c.to)) return "widening";
-      if (!sensitive(c.from) && items.some((i) => i.managed)) return "widening";
+      if (keysWithValue.has(c.from) || keysWithValue.has(c.to)) return "widening";
+      // The target never inherits the source's state: a non-sensitive item appearing under a new name is a key gaining a
+      // non-sensitive classification (and a reference to that name could now resolve to it).
+      if (!sensitive(c.from)) return "widening";
       return "safe";
     case "set-description":
       return "safe";
@@ -317,7 +348,21 @@ const UNCONSTRAINED = JSON.stringify([[[], valueShape(undefined)]]);
 
 interface Exposure {
   header: string;
-  keys: Map<string, { sensitive: boolean; shape: string }>;
+  keys: Map<string, { sensitive: boolean; shape: string; description: string }>;
+  /** Keys the root header's decorators reference (`@currentEnv=$APP_ENV`, `ref(X)`): they decide which layers apply. */
+  headerRefs: Set<string>;
+}
+
+function collectRefs(node: unknown, out: Set<string>): void {
+  if (node instanceof ParsedEnvSpecFunctionCall) {
+    const first = node.data.args.values[0];
+    if (node.name === "ref" && first instanceof ParsedEnvSpecStaticValue && typeof first.value === "string") out.add(first.value);
+    for (const v of node.data.args.values as unknown[]) collectRefs(v, out);
+  } else if (node instanceof ParsedEnvSpecKeyValuePair) {
+    collectRefs(node.value, out);
+  } else if (node && typeof node === "object" && Array.isArray((node as { values?: unknown }).values)) {
+    for (const v of (node as { values: unknown[] }).values) collectRefs(v, out);
+  }
 }
 
 /** The loader's view of schema bytes: header shape, and per resolved key its sensitivity and constraint shape. Null when unparseable. */
@@ -337,12 +382,18 @@ function exposure(bytes: Uint8Array): Exposure | null {
       const s = [it.decoratorsArray.filter((d) => d.name !== "sensitive").map(decoratorShape), valueShape(it.value)];
       shapes.set(it.key, [...(shapes.get(it.key) ?? []), s]);
     });
-    const keys = new Map<string, { sensitive: boolean; shape: string }>();
+    const keys = new Map<string, { sensitive: boolean; shape: string; description: string }>();
     for (const it of items) {
       const prev = keys.get(it.key);
-      keys.set(it.key, { sensitive: (prev?.sensitive ?? false) || it.sensitive, shape: JSON.stringify(shapes.get(it.key) ?? []) });
+      keys.set(it.key, {
+        sensitive: (prev?.sensitive ?? false) || it.sensitive,
+        shape: JSON.stringify(shapes.get(it.key) ?? []),
+        description: `${prev?.description ?? ""}\u0000${it.description}`,
+      });
     }
-    return { header, keys };
+    const headerRefs = new Set<string>();
+    for (const d of file.decoratorsArray) collectRefs(d.value, headerRefs);
+    return { header, keys, headerRefs };
   } catch {
     return null;
   }
@@ -352,30 +403,31 @@ function exposure(bytes: Uint8Array): Exposure | null {
  * EFFECT CHECK: run the schema loader on the bytes before and after and compare per resolved key (never array order).
  * Widening when: either side does not parse; the root header or a detached comment block's decorators differ; any key is
  * sensitive before (an absent key counts as sensitive: undeclared keys are) and not after; a key that has a value and was
- * sensitive changes any constraint (decorators other than @sensitive, or its schema value). `renamed`: the target key
- * inherits the source's before-state and value; renaming a secret key that has a value is widening.
+ * sensitive changes any constraint (decorators other than @sensitive, or its schema value); a key the root header references
+ * (`@currentEnv=$APP_ENV`) changes in any way (it decides which value files apply). `renamed`: a rename whose source or
+ * target has a value is widening; the target NEVER inherits the source's state (an absent key is sensitive and has no
+ * constraints). `layered`: keys that count as sensitive before / after whatever the schema says (the layered listing on
+ * the current and the candidate schema); both sides are OR-ed with the schema loader's view.
  */
 export function classifyCandidate(
   before: Uint8Array,
   after: Uint8Array,
   keysWithValue: Set<string>,
   renamed?: [from: string, to: string],
+  layered: { before: ReadonlySet<string>; after: ReadonlySet<string> } = { before: new Set(), after: new Set() },
 ): "safe" | "widening" {
   const b = exposure(before);
   const a = exposure(after);
   if (!b || !a) return "widening";
   if (b.header !== a.header) return "widening";
-  if (renamed && keysWithValue.has(renamed[0]) && (b.keys.get(renamed[0])?.sensitive ?? true)) return "widening";
+  if (renamed && (keysWithValue.has(renamed[0]) || keysWithValue.has(renamed[1]))) return "widening";
+  for (const key of b.headerRefs) if (JSON.stringify(b.keys.get(key)) !== JSON.stringify(a.keys.get(key))) return "widening";
   for (const key of new Set([...b.keys.keys(), ...a.keys.keys()])) {
-    let was = b.keys.get(key);
-    let valued = keysWithValue.has(key);
-    if (renamed && key === renamed[1]) {
-      was = was ?? b.keys.get(renamed[0]);
-      valued = valued || keysWithValue.has(renamed[0]);
-    }
+    const was = b.keys.get(key);
+    const valued = keysWithValue.has(key);
     const now = a.keys.get(key);
-    const sensitiveBefore = was?.sensitive ?? true;
-    if (sensitiveBefore && !(now?.sensitive ?? true)) return "widening";
+    const sensitiveBefore = (was?.sensitive ?? true) || layered.before.has(key);
+    if (sensitiveBefore && !((now?.sensitive ?? true) || layered.after.has(key))) return "widening";
     // An absent key constrains nothing: like a bare `KEY=` with no decorators.
     if (valued && sensitiveBefore && now && now.shape !== (was?.shape ?? UNCONSTRAINED)) return "widening";
   }
@@ -384,21 +436,38 @@ export function classifyCandidate(
 
 /**
  * Keys that have a value anywhere: the effective listing (managed values and schema defaults count) plus every key defined
- * in ANY value file, applied or not (a raw scan: a bare `KEY=` counts too). FAILS CLOSED: if any layer cannot be read or
- * parsed, every key in `all` counts as having a value.
+ * in ANY value file (a raw scan: a bare `KEY=` counts too). FAILS CLOSED (`unverifiable`: every key in `all` counts as
+ * having a value, and as secret) when: an applied layer cannot be read or parsed; a `.env*` entry is refused by the
+ * allowlist (a link leaving the project, a directory: check.ts refuses the same entries); or a value file is present but
+ * NOT applied (another environment's file, `.env.bak`): its contents must not change any answer the AI sees (uniform
+ * outcome, ruling I3), and they apply as soon as the environment changes.
  */
-function keysWithValueOf(project: Project, all: Iterable<string>): Set<string> {
+function keysWithValueOf(project: Project, all: Iterable<string>): { kv: Set<string>; unverifiable: boolean } {
+  const closed = () => ({ kv: new Set(all), unverifiable: true });
   try {
     readValues(project); // throws ValueFileError when an applied layer is unusable
+    const refused = refusedValueFileNames(project);
+    if (refused === null || refused.length > 0) return closed();
+    const report = valueLayerReport(project);
+    if (report.failed.length > 0 || project.valueFiles.some((n) => !report.applied.includes(n))) return closed();
     const out = new Set(
       listEnvWithNotes(project)
         .entries.filter((e) => e.masked.state !== "unset")
         .map((e) => e.key),
     );
     for (const name of project.valueFiles) for (const k of definedKeys(fs.readFileSync(resolveAllowedPath(project, name)))) out.add(k);
-    return out;
+    return { kv: out, unverifiable: false };
   } catch {
-    return new Set(all);
+    return closed();
+  }
+}
+
+/** Effective (layered) sensitivity per listed key with `schemaBytes` as the schema: the same logic listEnv uses. Null on failure. */
+function layeredSensitivity(project: Project, schemaBytes: Uint8Array): Map<string, boolean> | null {
+  try {
+    return new Map(listEnvWithNotes(project, schemaBytes).entries.map((e) => [e.key, e.sensitive]));
+  } catch {
+    return null;
   }
 }
 
@@ -471,16 +540,27 @@ function setDecorator(bytes: Uint8Array, key: string, decorator: string): EditRe
   if (hasInlineDecorators(bytes, key)) fail("UNSUPPORTED");
   const name = decoratorName(decorator);
   const { lines } = rawLines(bytes);
-  const kept: Buffer[] = [];
-  for (const l of lines.slice(blk.start, blk.defStart)) {
+  const block = lines.slice(blk.start, blk.defStart);
+  const hits: number[] = [];
+  let hasPublic = false;
+  block.forEach((l, i) => {
     const names = lineDecorators(lineText(l));
+    if (names?.includes("public")) hasPublic = true;
     if (names?.includes(name)) {
       if (names.length !== 1) fail("UNSUPPORTED"); // shares a line with another decorator: no in-line surgery
-      continue;
+      hits.push(i);
     }
-    kept.push(l);
+  });
+  if (hits.length > 1) fail("UNSUPPORTED"); // which copy wins is order-dependent: never reorder
+  if (hits.length === 1) {
+    // REPLACE IN PLACE: varlock takes the first of @sensitive/@public, so a decorator never moves.
+    const out: Array<Buffer | string> = [...block];
+    out[hits[0]!] = `# ${decorator}`;
+    return rewrite(bytes, blk.start, block.length, out);
   }
-  return rewrite(bytes, blk.start, blk.defStart - blk.start, [...kept, `# ${decorator}`]);
+  // A new @sensitive below an existing @public would lose to it (first wins): refuse rather than reorder.
+  if (name === "sensitive" && hasPublic) fail("UNSUPPORTED");
+  return rewrite(bytes, blk.start, block.length, [...block, `# ${decorator}`]);
 }
 
 function setDescription(bytes: Uint8Array, key: string, description: string): EditResult {
@@ -555,7 +635,8 @@ function planChange(bytes: Uint8Array, c: SchemaChange): Plan {
     parseSchema(plan.edit.bytes);
   } catch (e) {
     if (e instanceof UnverifiableFileError) fail("UNVERIFIABLE");
-    fail(c.kind === "add" || c.kind === "set-description" ? "INVALID_TEXT" : "UNSUPPORTED");
+    // The text itself was validated by parseChange; a mismatch here is the file's layout (dividers, odd blocks).
+    fail("UNSUPPORTED");
   }
   return plan;
 }
@@ -580,6 +661,7 @@ function kindOf(path: string): "missing" | "dir" | "file" | "other" {
   try {
     const st = fs.lstatSync(path);
     if (st.isSymbolicLink()) return "other";
+    if (st.isFile() && st.nlink !== 1) return "other"; // a hard link: writing it would also write the other name
     return st.isDirectory() ? "dir" : st.isFile() ? "file" : "other";
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return "missing";
@@ -638,8 +720,12 @@ function readState(path: string): Buffer | undefined {
     return fail("STATE_UNSAFE");
   }
   try {
-    if (!fs.fstatSync(fd).isFile()) fail("STATE_UNSAFE");
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1) fail("STATE_UNSAFE");
     return fs.readFileSync(fd);
+  } catch (e) {
+    if (e instanceof SchemaChangeError) throw e;
+    return fail("STATE_UNSAFE");
   } finally {
     fs.closeSync(fd);
   }
@@ -655,12 +741,20 @@ function appendLog(project: Project, entry: ChangeLogEntry): void {
     return fail("STATE_UNSAFE");
   }
   try {
-    if (!fs.fstatSync(fd).isFile()) fail("STATE_UNSAFE");
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1) fail("STATE_UNSAFE");
     fs.fchmodSync(fd, 0o600);
     fs.writeSync(fd, `${JSON.stringify(entry)}\n`);
     fs.fsyncSync(fd);
+  } catch (e) {
+    if (e instanceof SchemaChangeError) throw e;
+    fail("LOG_FAILED");
   } finally {
-    fs.closeSync(fd);
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // nothing more to do
+    }
   }
 }
 
@@ -797,6 +891,7 @@ function guardError(e: unknown): SchemaChangeError {
   if (e instanceof SchemaChangeError) return e;
   if (e instanceof UnverifiableFileError) return new SchemaChangeError("UNVERIFIABLE");
   if (e instanceof WriteGuardError && e.code === "CONCURRENT_MODIFICATION") return new SchemaChangeError("CONCURRENT");
+  if (e instanceof WriteGuardError && e.code === "RESTORE_FAILED") return new SchemaChangeError("RESTORE_FAILED");
   return new SchemaChangeError("GUARD");
 }
 
@@ -843,8 +938,9 @@ function planValueRenames(project: Project, from: string, to: string): string[] 
 
 /**
  * Rename across value files, then run `last` (the schema write). ORDER: value files first, the schema LAST, so the schema
- * never names a key the value files do not have yet. Any failure rolls back the value files already renamed, in reverse;
- * if a rollback fails too, INCONSISTENT is thrown (the caller logs it). Returns false when any write was not durable.
+ * never names a key the value files do not have yet. Any failure rolls back the value files already renamed, in reverse,
+ * EVERY one even after a rollback fails; if any rollback failed, INCONSISTENT is thrown with `failedRollbacks` (the
+ * caller logs it). Returns false when any write was not durable.
  */
 function renameTransaction(paths: string[], from: string, to: string, last: () => boolean): boolean {
   const done: string[] = [];
@@ -857,12 +953,18 @@ function renameTransaction(paths: string[], from: string, to: string, last: () =
     durable = last() && durable;
     return durable;
   } catch (e) {
+    let failed = 0;
     for (const path of done.reverse()) {
       try {
         renameInFile(path, to, from);
       } catch {
-        throw new SchemaChangeError("INCONSISTENT");
+        failed++; // keep going: every other file still gets its rollback
       }
+    }
+    if (failed > 0) {
+      const err = new SchemaChangeError("INCONSISTENT");
+      err.failedRollbacks = failed;
+      throw err;
     }
     throw guardError(e);
   }
@@ -886,6 +988,16 @@ function writeSchema(path: string, expected: Uint8Array, plan: Plan): boolean {
   ).durable;
 }
 
+function removeQuietly(...paths: string[]): void {
+  for (const p of paths) {
+    try {
+      fs.rmSync(p, { force: true });
+    } catch {
+      // best effort: a leftover snapshot is harmless
+    }
+  }
+}
+
 /**
  * Apply a planned change (already classified or approved). Snapshots of the schema before/after are written first so the
  * change can be undone; the log entry is appended only after every write returned, with the real outcome.
@@ -896,8 +1008,7 @@ function apply(project: Project, dir: string, id: string, actor: "ai" | "user", 
     atomicCreateFile(snaps.before, before, 0o600);
     atomicCreateFile(snaps.after, plan.edit.bytes, 0o600);
   } catch {
-    fs.rmSync(snaps.before, { force: true });
-    fs.rmSync(snaps.after, { force: true });
+    removeQuietly(snaps.before, snaps.after);
     fail("STATE_UNSAFE");
   }
   let durable: boolean;
@@ -909,19 +1020,41 @@ function apply(project: Project, dir: string, id: string, actor: "ai" | "user", 
       durable = writeSchema(schemaPath, before, plan);
     }
   } catch (e) {
-    fs.rmSync(snaps.before, { force: true });
-    fs.rmSync(snaps.after, { force: true });
+    removeQuietly(snaps.before, snaps.after);
     const err = guardError(e);
-    if (err.code === "INCONSISTENT") appendLog(project, { id, at: new Date().toISOString(), actor, change: c, status: "rejected", reason: "INCONSISTENT" });
+    if (err.code === "INCONSISTENT" || err.code === "RESTORE_FAILED") {
+      try {
+        appendLog(project, { id, at: new Date().toISOString(), actor, change: c, status: "rejected", reason: err.code });
+      } catch {
+        // the typed error below is what matters
+      }
+    }
     throw err;
   }
   appendLog(project, { id, at: new Date().toISOString(), actor, change: c, status: "applied", ...(durable ? {} : { durable: false }) });
 }
 
+/** At most this many rejected AI proposals are logged; then one REJECTED_LOG_CAP entry, then nothing (a flood cannot grow the log). */
+const MAX_REJECTED_LOGGED = 100;
+
+/** Primitive fields of the raw input, read ONCE (getters may throw or change). Only strings/booleans; nothing else. */
+type InputSnapshot = Partial<Record<"kind" | "key" | "from" | "to" | "sensitive", string | boolean>>;
+function snapshotInput(input: unknown): InputSnapshot {
+  const out: InputSnapshot = {};
+  try {
+    if (typeof input !== "object" || input === null) return out;
+    for (const k of ["kind", "key", "from", "to", "sensitive"] as const) {
+      const d = Object.getOwnPropertyDescriptor(input, k);
+      if (d && "value" in d && (typeof d.value === "string" || typeof d.value === "boolean")) out[k] = d.value;
+    }
+  } catch {
+    // a hostile object: nothing describable
+  }
+  return out;
+}
+
 /** A rejected AI proposal, logged with a fixed reason code. Text fields are blanked and invalid keys dropped: unsafe text never enters the log. */
-function logRejectedInput(project: Project, input: unknown, code: SchemaChangeCode): void {
-  if (typeof input !== "object" || input === null) return;
-  const o = input as Record<string, unknown>;
+function logRejectedInput(project: Project, o: InputSnapshot, code: SchemaChangeCode | "REJECTED_LOG_CAP"): void {
   const kind = o.kind;
   if (typeof kind !== "string" || !Object.prototype.hasOwnProperty.call(FIELDS, kind)) return; // nothing describable
   const key = (v: unknown) => (typeof v === "string" && v.length <= MAX_KEY && KEY.test(v) ? v : "");
@@ -942,22 +1075,69 @@ function logRejectedInput(project: Project, input: unknown, code: SchemaChangeCo
     }
   })();
   try {
-    appendLog(project, { id: crypto.randomUUID(), at: new Date().toISOString(), actor: "ai", change, status: "rejected", reason: code });
+    const rejected = readChangeLog(project).filter((e) => e.actor === "ai" && e.status === "rejected");
+    if (rejected.length > MAX_REJECTED_LOGGED) return;
+    const reason = rejected.length === MAX_REJECTED_LOGGED ? "REJECTED_LOG_CAP" : code;
+    appendLog(project, { id: crypto.randomUUID(), at: new Date().toISOString(), actor: "ai", change, status: "rejected", reason });
   } catch {
     // logging a refusal must not mask the refusal itself
   }
 }
 
-/** Plan + classify against the CURRENT schema. */
-function prepare(project: Project, c: SchemaChange) {
+/** Snapshot of a clean change (all fields are already primitives). */
+const snapshotChange = (c: SchemaChange): InputSnapshot => snapshotInput(c);
+
+/** The project as it is on disk NOW (re-listed value files), never the caller's snapshot. */
+function rediscover(project: Project): Project {
+  try {
+    return projectAtRoot(project.root);
+  } catch {
+    return fail("UNVERIFIABLE");
+  }
+}
+
+/**
+ * Plan + classify against the CURRENT schema and the CURRENT value files (`project` must be freshly re-discovered).
+ * Secret = the schema loader's sensitivity OR the layered listing's (value-file markers, headers, custom types), before
+ * and after: any key the layered listing shows sensitive before and not after is widening. When the layers are not all
+ * verifiable, every key counts as secret and as having a value.
+ * For the AI, a rename whose target collides with a key in a value file is HELD (never KEY_EXISTS: the answer must not
+ * reveal names the AI cannot see); for the user it is refused (KEY_EXISTS → STALE).
+ */
+function prepare(project: Project, c: SchemaChange, actor: "ai" | "user") {
   const { path, bytes } = readSchemaBytes(project);
   const items = parseSchema(bytes);
   const plan = planChange(bytes, c);
-  if (c.kind === "rename") planValueRenames(project, c.from, c.to); // refuse early (KEY_EXISTS in a value file, ambiguity)
-  const kv = keysWithValueOf(project, [...items.map((i) => i.key), ...keysOf(c)]);
+  let hold = false;
+  if (c.kind === "rename") {
+    try {
+      planValueRenames(project, c.from, c.to); // refuse early (ambiguity, unparseable value file)
+    } catch (e) {
+      if (!(actor === "ai" && e instanceof SchemaChangeError && e.code === "KEY_EXISTS")) throw e;
+      hold = true;
+    }
+  }
+  const allKeys = [...items.map((i) => i.key), ...keysOf(c)];
+  const { kv, unverifiable } = keysWithValueOf(project, allKeys);
+  const layeredBefore = layeredSensitivity(project, bytes);
+  const layeredAfter = layeredSensitivity(project, plan.edit.bytes);
+  const secretOf = (m: Map<string, boolean> | null) => new Set<string>(unverifiable || !m ? allKeys : [...m].filter(([, v]) => v).map(([k]) => k));
+  const secret = secretOf(layeredBefore);
+  const effectiveItems = items.map((i) => (secret.has(i.key) ? { ...i, sensitive: true } : i));
+  let layeredWidening = !layeredBefore || !layeredAfter;
+  if (layeredBefore && layeredAfter) {
+    for (const key of new Set([...layeredBefore.keys(), ...layeredAfter.keys()])) {
+      if ((layeredBefore.get(key) ?? true) && !(layeredAfter.get(key) ?? true)) layeredWidening = true;
+    }
+  }
   const widening =
-    classifyChange(items, kv, c) === "widening" ||
-    classifyCandidate(bytes, plan.edit.bytes, kv, c.kind === "rename" ? [c.from, c.to] : undefined) === "widening";
+    hold ||
+    layeredWidening ||
+    classifyChange(effectiveItems, kv, c) === "widening" ||
+    classifyCandidate(bytes, plan.edit.bytes, kv, c.kind === "rename" ? [c.from, c.to] : undefined, {
+      before: secret,
+      after: secretOf(layeredAfter),
+    }) === "widening";
   return { path, bytes, plan, widening };
 }
 
@@ -966,26 +1146,32 @@ function prepare(project: Project, c: SchemaChange) {
  * (`applied`) or holds it for the user (`pending`). Throws SchemaChangeError (fixed text) for anything refused.
  */
 export function submitAiChange(project: Project, c: SchemaChange): { status: "applied" | "pending"; id: string } {
+  try {
+    return submitUnsafe(project, c);
+  } catch (e) {
+    throw guardError(e); // nothing raw ever escapes: fixed text only
+  }
+}
+
+function submitUnsafe(project: Project, c: SchemaChange): { status: "applied" | "pending"; id: string } {
+  const snap = snapshotInput(c); // read once, primitives only, before anything else touches the input
   let change: SchemaChange;
   try {
     change = parseChange(c);
   } catch (e) {
     const err = guardError(e);
-    logRejectedInput(project, c, err.code);
+    logRejectedInput(project, snap, err.code);
     throw err;
   }
   return withLock(project, (dir) => {
     const id = crypto.randomUUID();
+    const live = rediscover(project);
     let prepared: ReturnType<typeof prepare>;
     try {
-      prepared = prepare(project, change);
+      prepared = prepare(live, change, "ai");
     } catch (e) {
       const err = guardError(e);
-      if (err.code === "INVALID_TEXT" || err.code === "INVALID_DECORATOR" || err.code === "INVALID_KEY") {
-        logRejectedInput(project, change, err.code);
-      } else {
-        appendLog(project, { id, at: new Date().toISOString(), actor: "ai", change, status: "rejected", reason: err.code });
-      }
+      logRejectedInput(live, snapshotChange(change), err.code);
       throw err;
     }
     if (prepared.widening) {
@@ -995,7 +1181,7 @@ export function submitAiChange(project: Project, c: SchemaChange): { status: "ap
       appendLog(project, { id, at: new Date().toISOString(), actor: "ai", change, status: "pending" });
       return { status: "pending" as const, id };
     }
-    apply(project, dir, id, "ai", change, prepared.path, prepared.bytes, prepared.plan);
+    apply(live, dir, id, "ai", change, prepared.path, prepared.bytes, prepared.plan);
     return { status: "applied" as const, id };
   });
 }
@@ -1018,9 +1204,10 @@ export function approvePending(project: Project, id: string): void {
     const drop = () => writePending(dir, pending.filter((e) => e.id !== id));
     let change: SchemaChange;
     let prepared: ReturnType<typeof prepare>;
+    const live = rediscover(project);
     try {
       change = parseChange(entry.change);
-      prepared = prepare(project, change);
+      prepared = prepare(live, change, "user");
     } catch (e) {
       const err = guardError(e);
       if (!STALE_CODES.has(err.code)) throw err;
@@ -1034,7 +1221,7 @@ export function approvePending(project: Project, id: string): void {
       appendLog(project, { id, at: new Date().toISOString(), actor: "user", change: logged, status: "rejected", reason: "STALE" });
       return fail("STALE");
     }
-    apply(project, dir, id, "user", change, prepared.path, prepared.bytes, prepared.plan);
+    apply(live, dir, id, "user", change, prepared.path, prepared.bytes, prepared.plan);
     drop();
   });
 }
@@ -1074,7 +1261,8 @@ export function undoChange(project: Project, id: string): void {
     const before = readState(snaps.before);
     const after = readState(snaps.after);
     if (!before || !after) return fail("NOT_UNDOABLE");
-    const { path, bytes } = readSchemaBytes(project);
+    const live = rediscover(project);
+    const { path, bytes } = readSchemaBytes(live);
     if (!Buffer.from(bytes).equals(after)) return fail("CONCURRENT");
     const lines = rawLines(bytes).lines.length;
     const restoreLines = rawLines(before).lines.length;
@@ -1098,7 +1286,7 @@ export function undoChange(project: Project, id: string): void {
     const c = last.change;
     try {
       if (c.kind === "rename" && KEY.test(c.from) && KEY.test(c.to)) {
-        const paths = planValueRenames(project, c.to, c.from);
+        const paths = planValueRenames(live, c.to, c.from);
         durable = renameTransaction(paths, c.to, c.from, restore);
       } else {
         durable = restore();

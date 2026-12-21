@@ -161,10 +161,13 @@ describe("brief: named behaviours", () => {
     expect(readChangeLog(project).at(-1)).toMatchObject({ id: r.id, status: "applied", actor: "user" });
   });
 
-  it("rename of a non-secret key with a value is safe and also renames value files", () => {
+  it("rename of a non-secret key with a value is held (ruling R1); approve renames value-file lines without touching value bytes", () => {
     const r = submit({ kind: "rename", from: "BASE_URL", to: "PUBLIC_URL" });
-    expect(r.status).toBe("applied");
+    expect(r.status).toBe("pending");
+    expect(read(".env")).toBe(ENV);
+    approvePending(project, r.id);
     expect(read(".env")).toBe(ENV.replace("BASE_URL=", "PUBLIC_URL="));
+    expect(schema()).toBe(SCHEMA.replace("BASE_URL=", "PUBLIC_URL="));
   });
 
   it("remove and set-description are safe", () => {
@@ -318,7 +321,9 @@ describe("anti-bypass", () => {
   });
 
   it("remove then add of a key that has a value, with sensitive:false, is widening", () => {
-    expect(submit({ kind: "remove", key: "API_KEY" }).status).toBe("applied");
+    const removal = submit({ kind: "remove", key: "API_KEY" });
+    expect(removal.status).toBe("pending"); // ruling R2: a secret key with a value
+    approvePending(project, removal.id);
     const r = submit({ kind: "add", key: "API_KEY", description: "back", sensitive: false });
     expect(r.status).toBe("pending");
     // also: re-adding with a constraint on a key that has a value is held
@@ -352,9 +357,12 @@ describe("anti-bypass", () => {
     expect(codeOf(() => submit({ kind: "rename", from: "PORT", to: "API_KEY" }))).toBe("KEY_EXISTS");
     // case-insensitive collision (process environments are case-insensitive on Windows)
     expect(codeOf(() => submit({ kind: "rename", from: "PORT", to: "api_key" }))).toBe("KEY_EXISTS");
-    // the target exists only in a value file (an undeclared value): refused
+    // the target exists only in a value file (an undeclared value): held, never KEY_EXISTS (ruling I3); the user's
+    // approval then refuses it as stale
     write(".env", `${ENV}OTHER_UNDECLARED=x\n`);
-    expect(codeOf(() => submit({ kind: "rename", from: "DB_PASS", to: "OTHER_UNDECLARED" }))).toBe("KEY_EXISTS");
+    const held = submit({ kind: "rename", from: "DB_PASS", to: "OTHER_UNDECLARED" });
+    expect(held.status).toBe("pending");
+    expect(codeOf(() => approvePending(project, held.id))).toBe("STALE");
   });
 });
 
