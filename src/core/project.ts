@@ -155,6 +155,24 @@ export function resolveCreatablePath(project: Project, name: string): string {
   }
 }
 
+/**
+ * Path for writing `.env.example` (a committed, secret-free file, not a value file). Same safety as
+ * resolveCreatablePath with the fixed name `.env.example`: absent or an existing regular non-symlink file.
+ */
+export function resolveExamplePath(project: Project): string {
+  try {
+    const target = join(realpathSync.native(project.root), ".env.example");
+    try {
+      if (!lstatSync(target).isFile()) throw new PathNotAllowedError();
+    } catch (e) {
+      if (e instanceof PathNotAllowedError || (e as NodeJS.ErrnoException).code !== "ENOENT") throw new PathNotAllowedError();
+    }
+    return target;
+  } catch {
+    throw new PathNotAllowedError();
+  }
+}
+
 /** The environment for git: ours, minus variables that would point git at some other repository. */
 function gitEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
