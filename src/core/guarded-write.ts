@@ -7,7 +7,7 @@
 // Error hygiene: every error thrown from here carries the path and fixed text only. Never file
 // contents, never values, never the message or cause of a lower-level error.
 
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import {
   ParsedEnvSpecComment,
   ParsedEnvSpecDecoratorComment,
@@ -15,7 +15,7 @@ import {
   type ParsedEnvSpecConfigItem,
   type ParsedEnvSpecDecorator,
 } from "@env-spec/parser";
-import { atomicWriteFile } from "./atomic-write.js";
+import { atomicCreateFile, atomicWriteFile } from "./atomic-write.js";
 import type { EditResult } from "./line-editor.js";
 import { staticText, valueShape, type Shape } from "./parse-compare.js";
 
@@ -25,7 +25,8 @@ export type WriteGuardCode =
   | "READ_FAILED"
   | "CONCURRENT_MODIFICATION"
   | "WRITE_RESTORED"
-  | "RESTORE_FAILED";
+  | "RESTORE_FAILED"
+  | "SYMLINK_TARGET";
 
 /** The edit or its result was refused, or a failed write could not be cleanly undone. Message: path + fixed text. */
 export class WriteGuardError extends Error {
@@ -105,13 +106,31 @@ function spanIsHonest(original: Buffer, result: Buffer, span: EditResult["span"]
 export function guardedWrite(
   path: string,
   edit: (original: Uint8Array) => EditResult,
-  opts: { validate?: (bytes: Uint8Array) => void } = {},
+  opts: { validate?: (bytes: Uint8Array) => void; createIfMissing?: boolean } = {},
 ): GuardedWriteResult {
-  let original: Buffer;
+  // A symlink target would be REPLACED by the atomic rename, leaving the real file stale: refuse.
+  let kind: "file" | "missing" | "symlink";
   try {
-    original = readFileSync(path);
-  } catch {
+    kind = lstatSync(path).isSymbolicLink() ? "symlink" : "file";
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new WriteGuardError(path, "the file cannot be read", "READ_FAILED");
+    kind = "missing";
+  }
+  if (kind === "symlink") throw new WriteGuardError(path, "the target is a symbolic link", "SYMLINK_TARGET");
+  if (kind === "missing" && !opts.createIfMissing) {
     throw new WriteGuardError(path, "the file cannot be read", "READ_FAILED");
+  }
+  const existed = kind === "file";
+
+  let original: Buffer;
+  if (existed) {
+    try {
+      original = readFileSync(path);
+    } catch {
+      throw new WriteGuardError(path, "the file cannot be read", "READ_FAILED");
+    }
+  } else {
+    original = Buffer.alloc(0); // a missing file reads as empty
   }
 
   const edited = edit(new Uint8Array(original)); // a copy: the edit cannot alter what we compare against
@@ -138,13 +157,20 @@ export function guardedWrite(
   // window remains between this re-read and the rename; closing it needs OS-level locking.
   let current: Buffer | undefined;
   try {
+    if (lstatSync(path).isSymbolicLink()) {
+      throw new WriteGuardError(path, "the target is a symbolic link", "SYMLINK_TARGET");
+    }
     current = readFileSync(path);
-  } catch {
+  } catch (e) {
+    if (e instanceof WriteGuardError) throw e;
     current = undefined;
   }
-  if (!current?.equals(original)) {
+  // A file that was absent must still be absent; one that existed must be unchanged.
+  if (existed ? !current?.equals(original) : current !== undefined) {
     throw new WriteGuardError(path, "the file changed while it was being edited", "CONCURRENT_MODIFICATION");
   }
+
+  if (!existed) return createExclusively(path, intended);
 
   try {
     atomicWriteFile(path, new Uint8Array(intended));
@@ -173,6 +199,24 @@ export function guardedWrite(
       }
     }
     throw new WriteGuardError(path, "the write failed; the original was restored", "WRITE_RESTORED");
+  }
+}
+
+/** Create a file that did not exist. Never overwrites, never "restores": whatever is there now is not ours. */
+function createExclusively(path: string, intended: Buffer): GuardedWriteResult {
+  try {
+    atomicCreateFile(path, new Uint8Array(intended));
+    return { durable: true };
+  } catch (writeError) {
+    let now: Buffer | undefined;
+    try {
+      now = readFileSync(path);
+    } catch {
+      now = undefined;
+    }
+    if (now === undefined) throw writeError; // nothing landed
+    if (now.equals(intended)) return { durable: false }; // landed; only the final sync failed
+    throw new WriteGuardError(path, "the file changed while it was being edited", "CONCURRENT_MODIFICATION");
   }
 }
 

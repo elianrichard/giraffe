@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { atomicWriteFile } from "../../src/core/atomic-write.js";
+import { atomicCreateFile, atomicWriteFile } from "../../src/core/atomic-write.js";
 
 const rng = vi.hoisted(() => ({ first: undefined as number | undefined }));
 
@@ -96,5 +96,31 @@ describe("atomicWriteFile", () => {
     const target = path.join(dir, ".env");
     atomicWriteFile(target, new TextEncoder().encode("A=1\n"));
     expect(fs.readFileSync(target, "utf8")).toBe("A=1\n");
+  });
+});
+
+describe("atomicCreateFile", () => {
+  let d: string;
+  beforeEach(() => {
+    d = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-create-"));
+  });
+  afterEach(() => {
+    fs.rmSync(d, { recursive: true, force: true });
+  });
+
+  it("creates a new file with mode 0600 and leaves no temp file", () => {
+    const f = path.join(d, ".env");
+    atomicCreateFile(f, new Uint8Array(Buffer.from("A=1\n")));
+    expect(fs.readFileSync(f, "utf8")).toBe("A=1\n");
+    expect(fs.statSync(f).mode & 0o777).toBe(0o600);
+    expect(fs.readdirSync(d)).toEqual([".env"]);
+  });
+
+  it("refuses (EEXIST) an existing file and leaves it and the directory untouched", () => {
+    const f = path.join(d, ".env");
+    fs.writeFileSync(f, "KEEP=1\n");
+    expect(() => atomicCreateFile(f, new Uint8Array(Buffer.from("A=1\n")))).toThrow(/EEXIST/);
+    expect(fs.readFileSync(f, "utf8")).toBe("KEEP=1\n");
+    expect(fs.readdirSync(d)).toEqual([".env"]);
   });
 });

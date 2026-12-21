@@ -782,3 +782,81 @@ describe("error hygiene", () => {
     expect(messages.filter((_, i) => i % 2 === 0).every((m) => m.includes(file))).toBe(true);
   });
 });
+
+describe("guardedWrite: symlink targets and createIfMissing", () => {
+  const newFile = (content: string) => (): EditResult => ({
+    bytes: bytes(content),
+    span: { start: 0, oldLines: 0, newLines: content.split("\n").length - 1 },
+  });
+
+  it("guardedWrite refuses (path-only WriteGuardError, code SYMLINK_TARGET) a target that lstat reports as a symlink, leaving the link and its target untouched", () => {
+    const real = path.join(dir, "real.env");
+    fs.writeFileSync(real, `A=${SECRET}\n`);
+    fs.symlinkSync("real.env", file);
+    let err: unknown;
+    try {
+      guardedWrite(file, (o) => setLiteralValue(o, "A", "new"));
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(WriteGuardError);
+    expect((err as WriteGuardError).code).toBe("SYMLINK_TARGET");
+    expect((err as Error).message).toContain(file);
+    expect((err as Error).message).not.toContain(SECRET);
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(fs.readlinkSync(file)).toBe("real.env");
+    expect(fs.readFileSync(real, "utf8")).toBe(`A=${SECRET}\n`);
+  });
+
+  it("refuses a dangling symlink even with createIfMissing, and creates nothing behind it", () => {
+    fs.symlinkSync("nowhere.env", file);
+    expect(codeOf(() => guardedWrite(file, newFile("A=1\n"), { createIfMissing: true }))).toBe("SYMLINK_TARGET");
+    expect(fs.existsSync(path.join(dir, "nowhere.env"))).toBe(false);
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+  });
+
+  it("guardedWrite with opts.createIfMissing:true treats a missing file as empty, creates it exclusively with mode 0600; without the option a missing file still throws READ_FAILED", () => {
+    expect(codeOf(() => guardedWrite(file, newFile("A=1\n")))).toBe("READ_FAILED");
+    expect(fs.existsSync(file)).toBe(false);
+
+    let seen: Uint8Array | undefined;
+    const res = guardedWrite(
+      file,
+      (o) => {
+        seen = o;
+        return newFile("A=1\n")();
+      },
+      { createIfMissing: true },
+    );
+    expect(res).toEqual({ durable: true });
+    expect(seen?.length).toBe(0);
+    expect(read().toString()).toBe("A=1\n");
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(fs.readdirSync(dir)).toEqual([".env"]); // no temp file left behind
+  });
+
+  it("createIfMissing never clobbers a file that appears while the edit runs (the still-absent re-read)", () => {
+    const err = codeOf(() =>
+      guardedWrite(
+        file,
+        () => {
+          fs.writeFileSync(file, `X=${SECRET}\n`); // a concurrent creator
+          return newFile("A=1\n")();
+        },
+        { createIfMissing: true },
+      ),
+    );
+    expect(err).toBe("CONCURRENT_MODIFICATION");
+    expect(read().toString()).toBe(`X=${SECRET}\n`);
+  });
+
+  it("createIfMissing: an unchanged (empty) result creates nothing; an existing file is edited as usual", () => {
+    const empty = () => ({ bytes: bytes(""), span: { start: 0, oldLines: 0, newLines: 0 } });
+    expect(guardedWrite(file, empty, { createIfMissing: true })).toEqual({ durable: true });
+    expect(fs.existsSync(file)).toBe(false);
+
+    put("A=old\n");
+    guardedWrite(file, (o) => setLiteralValue(o, "A", "new"), { createIfMissing: true });
+    expect(read().toString()).toBe("A=new\n");
+  });
+});

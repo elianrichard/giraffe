@@ -67,3 +67,25 @@ export function atomicWriteFile(path: string, data: Uint8Array, mode = 0o600): v
   }
   fsyncDir(dirname(path));
 }
+
+/**
+ * Create `path` with `data`, failing with EEXIST if anything (even a dangling symlink) is already there.
+ * Exclusive AND atomic: the data goes to an exclusive temp file, which is hard-linked to `path`
+ * (link(2) refuses to replace an existing name), then the temp name is removed.
+ */
+export function atomicCreateFile(path: string, data: Uint8Array, mode = 0o600): void {
+  const { fd, tmp } = openExclusiveTemp(path, mode);
+  try {
+    try {
+      fs.writeFileSync(fd, data);
+      fs.fchmodSync(fd, mode);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.linkSync(tmp, path);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  fsyncDir(dirname(path));
+}
