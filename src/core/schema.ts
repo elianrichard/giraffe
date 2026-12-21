@@ -8,6 +8,7 @@ import {
   ParsedEnvSpecStaticValue,
   parseEnvSpecDotEnvFile,
   type ParsedEnvSpecConfigItem,
+  type ParsedEnvSpecFile,
   type ParsedEnvSpecDecorator,
 } from "@env-spec/parser";
 
@@ -19,7 +20,8 @@ export interface SchemaItem {
   /** Comment lines directly above the item (decorator lines excluded), joined with "\n". "" if none. */
   description: string;
   /**
-   * FAIL-SAFE: true unless the item says `@sensitive=false` explicitly.
+   * FAIL-SAFE: true unless the item says `@sensitive=false` explicitly, or says nothing about
+   * sensitivity and the schema header has a literal `@defaultSensitive=false`.
    * Managed items are additionally sensitive when any source is sensitive or unknown.
    */
   sensitive: boolean;
@@ -103,16 +105,32 @@ interface Parsed {
   sources: Sources;
 }
 
-function parseItem(it: ParsedEnvSpecConfigItem): Parsed {
+/**
+ * The schema file's ROOT HEADER default (comment blocks before the first item, separated from it by a
+ * blank line; a comment directly above an item belongs to that item). Only a single static boolean
+ * `@defaultSensitive=false` loosens the default. Everything else (true, bare, strings, function calls,
+ * `inferFromPrefix(...)`, duplicates) keeps the fail-safe default of sensitive.
+ */
+function headerDefaults(file: ParsedEnvSpecFile): { defaultSensitive: boolean } {
+  const decs = file.decoratorsArray.filter((d) => d.name === "defaultSensitive");
+  const only = decs.length === 1 ? decs[0] : undefined;
+  const literalFalse = only?.value instanceof ParsedEnvSpecStaticValue && only.value.value === false;
+  return { defaultSensitive: !literalFalse };
+}
+
+function parseItem(it: ParsedEnvSpecConfigItem, defaultSensitive: boolean): Parsed {
   const decorators = it.decoratorsArray;
   const named = (name: string) => decorators.filter((d) => d.name === name);
 
   // Only a literal boolean false counts. "false" (quoted), a function call, a second
   // bare @sensitive, or no decorator at all all leave the item sensitive.
   const sens = named("sensitive");
-  const explicitNonSensitive =
+  const literalFalse =
     sens.length > 0 &&
     sens.every((d) => d.value instanceof ParsedEnvSpecStaticValue && d.value.value === false);
+  // The header default only reaches an item that says nothing about sensitivity itself.
+  const noOwnMarker = sens.length === 0 && named("public").length === 0;
+  const explicitNonSensitive = literalFalse || (noOwnMarker && !defaultSensitive);
 
   const req = named("required").at(-1);
   const required = req?.value instanceof ParsedEnvSpecStaticValue && req.value.value === true;
@@ -184,6 +202,31 @@ function resolveSensitivity(parsed: Parsed[]): void {
   }
 }
 
+function parseFile(text: string): ParsedEnvSpecFile | undefined {
+  try {
+    return parseEnvSpecDotEnvFile(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The defaults the schema header sets. Throws a content-free error when the bytes do not parse. */
+export function readSchemaDefaults(bytes: Uint8Array): { defaultSensitive: boolean } {
+  const file = parseFile(stripBom(bytes).text);
+  if (!file) throw new Error("Failed to parse schema file");
+  return headerDefaults(file);
+}
+
+/** Parse schema bytes. Never serialises them; errors never carry content. */
+export function parseSchema(bytes: Uint8Array): SchemaItem[] {
+  const file = parseFile(stripBom(bytes).text);
+  if (!file) throw new Error("Failed to parse schema file");
+  const { defaultSensitive } = headerDefaults(file);
+  const parsed = file.configItems.map((it) => parseItem(it, defaultSensitive));
+  resolveSensitivity(parsed);
+  return parsed.map((p) => p.item);
+}
+
 /**
  * Read a varlock `.env.schema` without ever serialising it. Uses only parse + read accessors of
  * `@env-spec/parser`; never its `toString`. Errors carry the path only, never file content.
@@ -197,15 +240,10 @@ export function loadSchema(schemaPath: string): SchemaItem[] {
     const code = (e as NodeJS.ErrnoException).code;
     throw new Error(`Failed to read schema file: ${schemaPath}${code ? ` (${code})` : ""}`);
   }
-  const { text } = stripBom(bytes);
-  let items: ParsedEnvSpecConfigItem[];
   try {
-    items = parseEnvSpecDotEnvFile(text).configItems;
+    return parseSchema(bytes);
   } catch {
     // Deliberately no `cause` and no parser message: they can quote file content.
     throw new Error(`Failed to parse schema file: ${schemaPath}`);
   }
-  const parsed = items.map(parseItem);
-  resolveSensitivity(parsed);
-  return parsed.map((p) => p.item);
 }

@@ -630,3 +630,72 @@ describe("token-like undeclared names (best effort)", () => {
     expect(entry(listEnv(p), "E").masked).toEqual({ state: "set" });
   });
 });
+
+describe("header @defaultSensitive=false", () => {
+  const HDR = "# @defaultSensitive=false\n\n";
+
+  it("with header false, listEnv shows full value and valid for PORT/NODE_ENV; collectSecrets does not register them", () => {
+    const p = project({
+      ".env.schema": HDR + "# @type=port\nPORT=\n\n# @type=enum(development, production)\nNODE_ENV=\n\n# @type=string(startsWith=sk_)\nPREFIXED=\n\n# @type=number\nBAD_NUM=\n\n# @type=boolean\nFLAG=\n\n# @type=url\nURL=\n",
+      ".env": "PORT=3000\nNODE_ENV=development\nPREFIXED=sk_hello\nBAD_NUM=abc\nFLAG=true\nURL=https://example.com\n",
+    });
+    const e = listEnv(p);
+    expect(entry(e, "PORT")).toMatchObject({ sensitive: false, valid: true });
+    expect(JSON.stringify(entry(e, "PORT").masked)).toContain("3000");
+    expect(entry(e, "NODE_ENV")).toMatchObject({ sensitive: false, valid: true });
+    expect(JSON.stringify(entry(e, "NODE_ENV").masked)).toContain("development");
+    expect(entry(e, "PREFIXED").valid).toBe(true);
+    expect(entry(e, "BAD_NUM").valid).toBe(false);
+    expect(entry(e, "FLAG").valid).toBe(true);
+    expect(entry(e, "URL").valid).toBe(true);
+    const secrets = [...collectSecrets(p)];
+    for (const v of ["3000", "development", "sk_hello", "abc", "true", "https://example.com"]) expect(secrets).not.toContain(v);
+    expect(redact("PORT is 3000 in development", collectSecrets(p))).toBe("PORT is 3000 in development");
+  });
+
+  it("with header false, @sensitive items, value-file @sensitive, @proxy and undeclared keys are still masked and registered", () => {
+    const p = project({
+      ".env.schema": HDR + "# @sensitive\nSCHEMA_SECRET=\n\nVF_SECRET=\n\nPROXIED=\n\nOPEN=\n",
+      ".env": "SCHEMA_SECRET=schema-secret-value-1\nVF_SECRET=vf-secret-value-22\nPROXIED=proxied-value-333\nOPEN=open-value-4444\nUNDECLARED=undeclared-value-55\n",
+      ".env.local": "# @sensitive\nVF_SECRET=vf-secret-value-22\n# @proxy\nPROXIED=proxied-value-333\n",
+    });
+    const e = listEnv(p);
+    for (const k of ["SCHEMA_SECRET", "VF_SECRET", "PROXIED", "UNDECLARED"]) {
+      expect(entry(e, k).sensitive, k).toBe(true);
+      expect(entry(e, k).valid, k).toBeNull();
+    }
+    expect(entry(e, "OPEN").sensitive).toBe(false);
+    const json = JSON.stringify(e);
+    for (const v of ["schema-secret-value-1", "vf-secret-value-22", "proxied-value-333", "undeclared-value-55"]) expect(json).not.toContain(v);
+    const secrets = [...collectSecrets(p)];
+    for (const v of ["schema-secret-value-1", "vf-secret-value-22", "proxied-value-333", "undeclared-value-55"]) expect(secrets).toContain(v);
+    expect(secrets).not.toContain("open-value-4444");
+  });
+
+  it("a @defaultSensitive=false in a value file never loosens", () => {
+    const p = project({
+      ".env.schema": "K=\n",
+      ".env": "# @defaultSensitive=false\n\nK=value-in-env-12345\nU=undeclared-val-9999\n",
+      ".env.local": "# @defaultSensitive=false\n\n# @sensitive=false\nU=x\n",
+    });
+    expect(entry(listEnv(p), "K").sensitive).toBe(true);
+    expect(JSON.stringify(listEnv(p))).not.toContain("value-in-env-12345");
+    expect(entry(listEnv(p), "U").sensitive).toBe(true);
+    expect([...collectSecrets(p)]).toContain("value-in-env-12345");
+  });
+
+  it("mixed schema: no 5-char window of any sensitive value leaks, non-sensitive values are shown", () => {
+    const secrets = ["SENTINEL-abc123XYZ-secret-9876", "another-Sentinel-Zq81-secret", "third-hidden-Value-77aa"];
+    const p = project({
+      ".env.schema": HDR + "PORT=\n\n# @sensitive\nA=\n\n# @sensitive\nB=\n\nC=\n",
+      ".env": `PORT=3000\nA=${secrets[0]}\nB=${secrets[1]}\nC=${secrets[2]}\nD=${secrets[0]}x\n`,
+      ".env.local": "# @proxy\nC=" + secrets[2] + "\n",
+    });
+    const json = JSON.stringify(listEnvWithNotes(p));
+    for (const secret of secrets) {
+      const chars = Array.from(secret);
+      for (let i = 0; i + 5 <= chars.length; i++) expect(json.includes(chars.slice(i, i + 5).join("")), secret).toBe(false);
+    }
+    expect(json).toContain("3000");
+  });
+});

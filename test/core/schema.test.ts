@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as parser from "@env-spec/parser";
-import { SUPPORTED_VARLOCK, loadSchema, stripBom, type SchemaItem } from "../../src/core/schema.js";
+import { SUPPORTED_VARLOCK, loadSchema, parseSchema, readSchemaDefaults, stripBom, type SchemaItem } from "../../src/core/schema.js";
 
 const FIXTURE = join(import.meta.dirname, "..", "fixtures", "sample.env.schema");
 
@@ -190,6 +190,12 @@ describe("loadSchema", () => {
 
   describe("item computed by a function or reference is managed and sensitive when its sources are sensitive or unknown", () => {
     const items = loadSchema(FIXTURE);
+    // The fixture header says @defaultSensitive=false; these checks are about the sensitive-by-default
+    // rule, so they run on the same fixture with that header line removed.
+    const noHeader = readFileSync(FIXTURE, "utf8").replace("# @defaultSensitive=false\n", "");
+    expect(noHeader).not.toContain("defaultSensitive");
+    let cached: SchemaItem[] | undefined;
+    const lazyNoHeader = () => (cached ??= load(noHeader, "no-header.env.schema"));
 
     it("is non-sensitive only when explicitly non-sensitive with only explicitly non-sensitive sources", () => {
       const api = byKey(items, "API_URL");
@@ -204,8 +210,10 @@ describe("loadSchema", () => {
     });
 
     it("is sensitive when a source is unmarked", () => {
-      expect(byKey(items, "FROM_UNMARKED").managed).toBe(true);
-      expect(byKey(items, "FROM_UNMARKED").sensitive).toBe(true);
+      expect(byKey(lazyNoHeader(), "FROM_UNMARKED").managed).toBe(true);
+      expect(byKey(lazyNoHeader(), "FROM_UNMARKED").sensitive).toBe(true);
+      // with the fixture's header false, an undecorated source is non-sensitive, so the item is too
+      expect(byKey(items, "FROM_UNMARKED").sensitive).toBe(false);
     });
 
     it("is sensitive when a source is not in the schema", () => {
@@ -219,8 +227,9 @@ describe("loadSchema", () => {
     });
 
     it("is sensitive when it has no explicit @sensitive=false of its own", () => {
-      expect(byKey(items, "DERIVED_UNMARKED").managed).toBe(true);
-      expect(byKey(items, "DERIVED_UNMARKED").sensitive).toBe(true);
+      expect(byKey(lazyNoHeader(), "DERIVED_UNMARKED").managed).toBe(true);
+      expect(byKey(lazyNoHeader(), "DERIVED_UNMARKED").sensitive).toBe(true);
+      expect(byKey(items, "DERIVED_UNMARKED").sensitive).toBe(false); // header false, source BASE_URL non-sensitive
     });
 
     it("follows chains of references", () => {
@@ -355,5 +364,106 @@ describe("loadSchema", () => {
       expect(err.message).toMatch(/^Failed to parse schema file: /);
       expect(err.cause).toBeUndefined();
     });
+  });
+});
+
+describe("header @defaultSensitive", () => {
+  const H = (dec: string) => `# header\n# ${dec}\n\n`;
+  const sens = (text: string, key = "K") => byKey(load(text), key).sensitive;
+
+  it("header @defaultSensitive=false makes undecorated items non-sensitive", () => {
+    const items = load(H("@defaultSensitive=false") + "A=1\n\n# plain comment\nB=2\n\n# @required\nC=\n\n# @type=port\nD=3\n");
+    for (const k of ["A", "B", "C", "D"]) expect(byKey(items, k).sensitive, k).toBe(false);
+    expect(readSchemaDefaults(new TextEncoder().encode(H("@defaultSensitive=false") + "A=1\n"))).toEqual({ defaultSensitive: false });
+    expect(parseSchema(new TextEncoder().encode(H("@defaultSensitive=false") + "A=1\n"))[0]?.sensitive).toBe(false);
+  });
+
+  it("header @defaultSensitive=true, bare, missing: items stay sensitive", () => {
+    expect(sens(H("@defaultSensitive=true") + "K=1\n")).toBe(true);
+    expect(sens(H("@defaultSensitive") + "K=1\n")).toBe(true);
+    expect(sens("# header\n\nK=1\n")).toBe(true);
+    expect(sens("K=1\n")).toBe(true);
+    expect(readSchemaDefaults(new TextEncoder().encode("K=1\n"))).toEqual({ defaultSensitive: true });
+  });
+
+  it("non-literal forms stay sensitive: =0, =no, =False, =\"false\", =forEnv(dev), =inferFromPrefix(PUBLIC_), =exec(x)", () => {
+    for (const form of ["0", "no", "False", "FALSE", '"false"', "'false'", "forEnv(dev)", "inferFromPrefix(PUBLIC_)", "exec(x)", "false-ish"]) {
+      expect(sens(H(`@defaultSensitive=${form}`) + "K=1\n"), form).toBe(true);
+    }
+  });
+
+  it("duplicate or conflicting root @defaultSensitive decorators stay sensitive", () => {
+    expect(sens("# @defaultSensitive=false\n# @defaultSensitive=false\n\nK=1\n")).toBe(true);
+    expect(sens("# @defaultSensitive=false @defaultSensitive=true\n\nK=1\n")).toBe(true);
+    expect(sens("# @defaultSensitive=true\n# @defaultSensitive=false\n\nK=1\n")).toBe(true);
+    expect(sens("# @defaultSensitive=false\n\n# more header\n# @defaultSensitive=true\n\nK=1\n")).toBe(true);
+  });
+
+  it("a @defaultSensitive above an item (no blank line) is that item's decorator and is not honored", () => {
+    expect(sens("# @defaultSensitive=false\nK=1\n\nL=2\n")).toBe(true);
+    expect(sens("# @defaultSensitive=false\nK=1\n\nL=2\n", "L")).toBe(true);
+    // after the first item, a detached block is not the header
+    expect(sens("A=1\n\n# @defaultSensitive=false\n\nK=1\n")).toBe(true);
+    expect(sens("A=1\n\n# @defaultSensitive=false\nK=1\n")).toBe(true);
+    // inline comment after a value
+    expect(sens("A=1 # @defaultSensitive=false\n\nK=1\n")).toBe(true);
+  });
+
+  it("explicit @sensitive wins over header false", () => {
+    const items = load(H("@defaultSensitive=false") + "# @sensitive\nA=\n\n# @sensitive=true\nB=\n\n# @sensitive=false\nC=\n\n# @sensitive=forEnv(prod)\nD=\n\n# @sensitive=\"false\"\nE=\n\nF=\n");
+    expect(["A", "B", "C", "D", "E", "F"].map((k) => byKey(items, k).sensitive)).toEqual([true, true, false, true, true, false]);
+  });
+
+  it("@public handling unchanged", () => {
+    const withHeader = load(H("@defaultSensitive=false") + "# @public\nP=1\n\n# @public=false\nQ=1\n");
+    const without = load("# @public\nP=1\n\n# @public=false\nQ=1\n");
+    expect(withHeader.map((i) => i.sensitive)).toEqual(without.map((i) => i.sensitive));
+    expect(without.map((i) => i.sensitive)).toEqual([true, true]);
+  });
+
+  it("managed item referencing only default-non-sensitive sources is non-sensitive; referencing any sensitive or unknown source stays sensitive", () => {
+    const items = load(
+      H("@defaultSensitive=false") +
+        [
+          "BASE=https://x",
+          "",
+          "# @sensitive",
+          "PASS=",
+          "",
+          "OK=${BASE}/v1",
+          "",
+          "MIXED=${BASE}${PASS}",
+          "",
+          "UNKNOWN=${NOPE}",
+          "",
+          'EXEC=exec("echo hi")',
+          "",
+          "CHAIN=${OK}",
+          "",
+          "CYCLE_A=${CYCLE_B}",
+          "",
+          "CYCLE_B=${CYCLE_A}",
+          "",
+        ].join("\n"),
+    );
+    const s = (k: string) => byKey(items, k).sensitive;
+    expect(s("BASE")).toBe(false);
+    expect(s("OK")).toBe(false);
+    expect(s("CHAIN")).toBe(false);
+    expect(s("PASS")).toBe(true);
+    expect(s("MIXED")).toBe(true);
+    expect(s("UNKNOWN")).toBe(true);
+    expect(s("EXEC")).toBe(true);
+    expect(s("CYCLE_A")).toBe(true);
+    expect(s("CYCLE_B")).toBe(true);
+  });
+
+  it("duplicate keys still share sensitivity under header false", () => {
+    const items = load(H("@defaultSensitive=false") + "K=1\n\n# @sensitive\nK=2\n");
+    expect(items.map((i) => i.sensitive)).toEqual([true, true]);
+  });
+
+  it("parseSchema errors carry no content", () => {
+    expect(() => parseSchema(new TextEncoder().encode('A="unterminated sup3r\n'))).toThrow();
   });
 });
