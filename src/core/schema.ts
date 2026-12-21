@@ -1,0 +1,197 @@
+import { readFileSync } from "node:fs";
+import {
+  ParsedEnvSpecArrayLiteral,
+  ParsedEnvSpecFunctionArgs,
+  ParsedEnvSpecFunctionCall,
+  ParsedEnvSpecKeyValuePair,
+  ParsedEnvSpecObjectLiteral,
+  ParsedEnvSpecStaticValue,
+  parseEnvSpecDotEnvFile,
+  type ParsedEnvSpecConfigItem,
+  type ParsedEnvSpecDecorator,
+} from "@env-spec/parser";
+
+/** The varlock versions this tool is written against. */
+export const SUPPORTED_VARLOCK = ">=1.26.0 <2";
+
+export interface SchemaItem {
+  key: string;
+  /** Comment lines directly above the item (decorator lines excluded), joined with "\n". "" if none. */
+  description: string;
+  /**
+   * FAIL-SAFE: true unless the item says `@sensitive=false` explicitly.
+   * Managed items are additionally sensitive when any source is sensitive or unknown.
+   */
+  sensitive: boolean;
+  required: boolean;
+  /** Name of the `@type` (e.g. `string` for `@type=string(minLength=3)`). */
+  type?: string;
+  /** The `@example` value, unquoted. */
+  example?: string;
+  /** True when the value is computed by a function call or reference rather than written literally. */
+  managed: boolean;
+  /** Decorator names this loader does not recognise (names only, never values). */
+  unknownDecorators: string[];
+}
+
+const BOM = [0xef, 0xbb, 0xbf] as const;
+
+/** Decode UTF-8 bytes, dropping one leading BOM. */
+export function stripBom(buf: Uint8Array): { text: string; hadBom: boolean } {
+  const hadBom = buf.length >= 3 && BOM.every((b, i) => buf[i] === b);
+  // ignoreBOM: true so the decoder keeps what we hand it; we strip the BOM ourselves.
+  const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(hadBom ? buf.subarray(3) : buf);
+  return { text, hadBom };
+}
+
+const KNOWN_DECORATORS = new Set(["sensitive", "required", "type", "example", "docs"]);
+/** Function calls that only combine their inputs. Everything else (exec, plugins...) is opaque. */
+const PURE_FUNCTIONS = new Set(["ref", "concat"]);
+
+type Node = unknown;
+
+interface Sources {
+  refs: string[];
+  /** An opaque function call (exec(), plugin functions): its inputs cannot be determined. */
+  opaque: boolean;
+}
+
+function collectSources(node: Node, out: Sources): void {
+  if (node instanceof ParsedEnvSpecFunctionCall) {
+    if (!PURE_FUNCTIONS.has(node.name)) out.opaque = true;
+    if (node.name === "ref") {
+      const first = node.data.args.values[0];
+      if (first instanceof ParsedEnvSpecStaticValue && typeof first.value === "string") {
+        out.refs.push(first.value);
+      } else {
+        out.opaque = true; // ref() of something we cannot name
+      }
+      return;
+    }
+    collectSources(node.data.args, out);
+  } else if (
+    node instanceof ParsedEnvSpecFunctionArgs ||
+    node instanceof ParsedEnvSpecArrayLiteral ||
+    node instanceof ParsedEnvSpecObjectLiteral
+  ) {
+    for (const v of node.values) collectSources(v, out);
+  } else if (node instanceof ParsedEnvSpecKeyValuePair) {
+    collectSources(node.value, out);
+  }
+}
+
+/** A value is managed when anything in it is a function call (the parser turns `${X}` and `$(cmd)` into calls). */
+function isManaged(node: Node): boolean {
+  if (node instanceof ParsedEnvSpecFunctionCall) return true;
+  if (node instanceof ParsedEnvSpecArrayLiteral || node instanceof ParsedEnvSpecObjectLiteral) {
+    return node.values.some(isManaged);
+  }
+  if (node instanceof ParsedEnvSpecKeyValuePair) return isManaged(node.value);
+  return false;
+}
+
+function staticString(d: ParsedEnvSpecDecorator | undefined): string | undefined {
+  const v = d?.value;
+  if (v instanceof ParsedEnvSpecStaticValue && v.value !== undefined && v.value !== null) return String(v.value);
+  return undefined;
+}
+
+interface Parsed {
+  item: SchemaItem;
+  /** The item itself carries an explicit literal `@sensitive=false` (and no contradicting marker). */
+  explicitNonSensitive: boolean;
+  sources: Sources;
+}
+
+function parseItem(it: ParsedEnvSpecConfigItem): Parsed {
+  const decorators = it.decoratorsArray;
+  const named = (name: string) => decorators.filter((d) => d.name === name);
+
+  // Only a literal boolean false counts. "false" (quoted), a function call, a second
+  // bare @sensitive, or no decorator at all all leave the item sensitive.
+  const sens = named("sensitive");
+  const explicitNonSensitive =
+    sens.length > 0 &&
+    sens.every((d) => d.value instanceof ParsedEnvSpecStaticValue && d.value.value === false);
+
+  const req = named("required").at(-1);
+  const required = req?.value instanceof ParsedEnvSpecStaticValue && req.value.value === true;
+
+  const typeValue = named("type").at(-1)?.value;
+  const type =
+    typeValue instanceof ParsedEnvSpecFunctionCall ? typeValue.name : staticString(named("type").at(-1));
+
+  const unknownDecorators = [...new Set(decorators.map((d) => d.name).filter((n) => !KNOWN_DECORATORS.has(n)))];
+
+  const sources: Sources = { refs: [], opaque: false };
+  collectSources(it.value, sources);
+
+  const item: SchemaItem = {
+    key: it.key,
+    // The parser's own getter: joins plain comment lines with "\n", skips decorator lines and
+    // commented-out items (`# KEY=value`, which often hold real values). Header blocks separated
+    // by a blank line are separate nodes and never reach an item's preComments.
+    description: it.description,
+    sensitive: !explicitNonSensitive,
+    required,
+    managed: isManaged(it.value),
+    unknownDecorators,
+  };
+  if (type !== undefined) item.type = type;
+  const example = staticString(named("example").at(-1));
+  if (example !== undefined) item.example = example;
+  return { item, explicitNonSensitive, sources };
+}
+
+/**
+ * Resolve sensitivity. FAIL-SAFE throughout: an item is non-sensitive only when it explicitly says
+ * `@sensitive=false` AND, if managed, every source it draws from is itself resolved non-sensitive.
+ * A reference to a key missing from the schema, a reference cycle, or an opaque function call
+ * (exec() etc.) counts as sensitive. When a key appears more than once, any sensitive copy wins.
+ */
+function resolveSensitivity(parsed: Parsed[]): void {
+  const byKey = new Map<string, Parsed[]>();
+  for (const p of parsed) byKey.set(p.item.key, [...(byKey.get(p.item.key) ?? []), p]);
+
+  const memo = new Map<Parsed, boolean>();
+  const visiting = new Set<Parsed>();
+
+  const resolve = (p: Parsed): boolean => {
+    const known = memo.get(p);
+    if (known !== undefined) return known;
+    if (visiting.has(p)) return true; // cycle
+    visiting.add(p);
+    let sensitive = !p.explicitNonSensitive;
+    if (!sensitive && p.item.managed) {
+      sensitive =
+        p.sources.opaque ||
+        p.sources.refs.some((ref) => {
+          const targets = byKey.get(ref);
+          return !targets || targets.some(resolve); // unknown key → sensitive
+        });
+    }
+    visiting.delete(p);
+    memo.set(p, sensitive);
+    return sensitive;
+  };
+
+  for (const p of parsed) p.item.sensitive = resolve(p);
+}
+
+/**
+ * Read a varlock `.env.schema` without ever serialising it. Uses only parse + read accessors of
+ * `@env-spec/parser`; never its `toString`. Errors carry the path only, never file content.
+ */
+export function loadSchema(schemaPath: string): SchemaItem[] {
+  const { text } = stripBom(readFileSync(schemaPath));
+  let items: ParsedEnvSpecConfigItem[];
+  try {
+    items = parseEnvSpecDotEnvFile(text).configItems;
+  } catch {
+    // Deliberately no `cause` and no parser message: they can quote file content.
+    throw new Error(`Failed to parse schema file: ${schemaPath}`);
+  }
+  const parsed = items.map(parseItem);
+  resolveSensitivity(parsed);
+  return parsed.map((p) => p.item);
+}
