@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -125,6 +125,62 @@ describe("loadSchema", () => {
     expect(byKey(items, "CONFLICT").sensitive).toBe(true);
   });
 
+  it("duplicate keys all share sensitivity (any sensitive copy wins), in either order", () => {
+    for (const text of [
+      "# @sensitive=false\nA=x\n\n# @sensitive\nA=y\n",
+      "# @sensitive\nA=y\n\n# @sensitive=false\nA=x\n",
+    ]) {
+      const items = load(text);
+      expect(items.map((i) => i.key)).toEqual(["A", "A"]);
+      expect(items.map((i) => i.sensitive)).toEqual([true, true]);
+    }
+    const nn = load("# @sensitive=false\nA=x\n\n# @sensitive=false\nA=y\n");
+    expect(nn.map((i) => i.sensitive)).toEqual([false, false]);
+  });
+
+  it("duplicate-key managed copies share sensitivity too", () => {
+    const items = load(
+      "# @sensitive=false\nB=${GONE}\n\n# @sensitive=false\nB=lit\n",
+    );
+    expect(items.map((i) => i.sensitive)).toEqual([true, true]);
+  });
+
+  it("treats near-miss false spellings as sensitive", () => {
+    const items = load(
+      ["# @sensitive=False", "A=", "", "# @sensitive=0", "B=", "", "# @sensitive=no", "C=", "", "# @sensitive(false)", "D=", ""].join("\n"),
+    );
+    for (const k of ["A", "B", "C", "D"]) expect(byKey(items, k).sensitive).toBe(true);
+  });
+
+  it("template interpolation, mixed concat and nested opaque calls are sensitive", () => {
+    const items = load(
+      [
+        "# @sensitive",
+        "S=",
+        "",
+        "# @sensitive=false",
+        "N=n",
+        "",
+        "# @sensitive=false",
+        'T="pre-${S}"',
+        "",
+        "# @sensitive=false",
+        "M=concat(ref(N), ref(S))",
+        "",
+        "# @sensitive=false",
+        'O=concat(ref(N), exec("echo hi"))',
+        "",
+        "# @sensitive=false",
+        "OK=concat(ref(N), \"x\")",
+        "",
+      ].join("\n"),
+    );
+    expect(byKey(items, "T").sensitive).toBe(true);
+    expect(byKey(items, "M").sensitive).toBe(true);
+    expect(byKey(items, "O").sensitive).toBe(true);
+    expect(byKey(items, "OK").sensitive).toBe(false);
+  });
+
   it("static items are not managed", () => {
     const items = loadSchema(FIXTURE);
     expect(byKey(items, "PORT").managed).toBe(false);
@@ -202,6 +258,17 @@ describe("loadSchema", () => {
   it("BOM and CRLF files load", () => {
     const base = readFileSync(FIXTURE);
     const expected = loadSchema(FIXTURE);
+    expect(expected[0]).toEqual({
+      key: "PORT",
+      description: "TCP port the server listens on",
+      sensitive: false,
+      required: true,
+      type: "number",
+      example: "3000",
+      managed: false,
+      unknownDecorators: [],
+    });
+    expect(expected.map((i) => i.key)).toContain("DB_URL");
 
     const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), base]);
     expect(load(withBom, "bom.env.schema")).toEqual(expected);
@@ -214,6 +281,8 @@ describe("loadSchema", () => {
     expect(items).toEqual(expected);
     expect(items[0]?.key).toBe("PORT");
     expect(items[0]?.description).toBe("TCP port the server listens on");
+    expect(byKey(items, "DB_URL")).toMatchObject({ sensitive: true, managed: true });
+    expect(byKey(items, "API_URL")).toMatchObject({ sensitive: false, managed: true });
   });
 
   it("unknown decorators are reported, not dropped", () => {
@@ -244,6 +313,20 @@ describe("loadSchema", () => {
 
     const called = spies.filter((s) => s.spy.mock.calls.length > 0).map((s) => s.name);
     expect(called).toEqual([]);
+  });
+
+  describe("unreadable paths", () => {
+    it("missing path throws an error naming the path", () => {
+      const p = join(dir, "does-not-exist.env.schema");
+      expect(() => loadSchema(p)).toThrowError(p);
+    });
+    it("directory path throws an error naming the path", () => {
+      const p = join(dir, "a-directory");
+      mkdirSync(p);
+      writeFileSync(join(dir, "a-directory", "secret.txt"), "sup3r-s3cret");
+      expect(() => loadSchema(p)).toThrowError(p);
+      expect(() => loadSchema(p)).not.toThrowError(/sup3r-s3cret/);
+    });
   });
 
   describe("parse failures", () => {

@@ -147,7 +147,9 @@ function parseItem(it: ParsedEnvSpecConfigItem): Parsed {
  * Resolve sensitivity. FAIL-SAFE throughout: an item is non-sensitive only when it explicitly says
  * `@sensitive=false` AND, if managed, every source it draws from is itself resolved non-sensitive.
  * A reference to a key missing from the schema, a reference cycle, or an opaque function call
- * (exec() etc.) counts as sensitive. When a key appears more than once, any sensitive copy wins.
+ * (exec() etc.) counts as sensitive. When a key appears more than once, one item is still returned
+ * per copy (so callers can report duplicates), but all copies of a key share one flag: sensitive
+ * if ANY copy is sensitive. References through the key use the same rule.
  */
 function resolveSensitivity(parsed: Parsed[]): void {
   const byKey = new Map<string, Parsed[]>();
@@ -176,6 +178,10 @@ function resolveSensitivity(parsed: Parsed[]): void {
   };
 
   for (const p of parsed) p.item.sensitive = resolve(p);
+  for (const group of byKey.values()) {
+    const any = group.some((p) => p.item.sensitive);
+    for (const p of group) p.item.sensitive = any;
+  }
 }
 
 /**
@@ -183,7 +189,15 @@ function resolveSensitivity(parsed: Parsed[]): void {
  * `@env-spec/parser`; never its `toString`. Errors carry the path only, never file content.
  */
 export function loadSchema(schemaPath: string): SchemaItem[] {
-  const { text } = stripBom(readFileSync(schemaPath));
+  let bytes: Uint8Array;
+  try {
+    bytes = readFileSync(schemaPath);
+  } catch (e) {
+    // Node's message omits the path for some errors (EISDIR); state it, with the error code only.
+    const code = (e as NodeJS.ErrnoException).code;
+    throw new Error(`Failed to read schema file: ${schemaPath}${code ? ` (${code})` : ""}`);
+  }
+  const { text } = stripBom(bytes);
   let items: ParsedEnvSpecConfigItem[];
   try {
     items = parseEnvSpecDotEnvFile(text).configItems;
