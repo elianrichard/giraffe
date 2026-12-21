@@ -17,7 +17,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 export const VALUE_FILE_LOAD_ORDER = [".env", ".env.local", ".env.[env]", ".env.[env].local"] as const;
 
 const SCHEMA_NAME = ".env.schema";
-const NOT_VALUE_FILES: ReadonlySet<string> = new Set([SCHEMA_NAME, ".env.example"]);
+const NOT_VALUE_FILES: ReadonlySet<string> = new Set([SCHEMA_NAME, ".env.example"]); // compared lowercased (case-insensitive filesystems)
 const GIT_TIMEOUT_MS = 5000;
 
 export interface Project {
@@ -29,8 +29,13 @@ export interface Project {
 }
 
 export class NoSchemaError extends Error {
-  constructor() {
-    super('No .env.schema found here or in any parent directory. Run "varlock init" to create one.');
+  /** @param refused a .env.schema IS present but unacceptable (fixed text, never the link target) */
+  constructor(readonly refused = false) {
+    super(
+      refused
+        ? "The .env.schema here resolves outside the project or is not a regular file, so giraffe will not use it."
+        : 'No .env.schema found here or in any parent directory. Run "varlock init" to create one.',
+    );
     this.name = "NoSchemaError";
     this.stack = `${this.name}: ${this.message}`; // a user-facing condition, not a crash: no stack frames
   }
@@ -51,6 +56,10 @@ const rank = (name: string) => {
 
 const isInside = (root: string, p: string) => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
 
+/** Any `.git` path segment below the root, compared case-insensitively (`.GIT` is `.git` on macOS/Windows), so nested repos count too. */
+const hasGitSegment = (realRoot: string, real: string) =>
+  relative(realRoot, real).split(sep).some((seg) => seg.toLowerCase() === ".git");
+
 /**
  * The real path of `<root>/<name>` if giraffe may touch it: a regular file whose realpath is inside the
  * real root and not under `<root>/.git` (a link into .git/config plus a value write could plant
@@ -59,8 +68,8 @@ const isInside = (root: string, p: string) => p === root || p.startsWith(root.en
  */
 function allowedRealPath(realRoot: string, name: string): string | undefined {
   try {
-    const real = realpathSync(join(realRoot, name));
-    if (!isInside(realRoot, real) || isInside(join(realRoot, ".git"), real) || !statSync(real).isFile()) return undefined;
+    const real = realpathSync.native(join(realRoot, name));
+    if (!isInside(realRoot, real) || hasGitSegment(realRoot, real) || !statSync(real).isFile()) return undefined;
     return real;
   } catch {
     return undefined;
@@ -71,7 +80,7 @@ function listValueFiles(realRoot: string): string[] {
   const names = readdirSync(realRoot, { withFileTypes: true })
     .filter((d) => (d.isFile() || d.isSymbolicLink()) && (d.name === ".env" || d.name.startsWith(".env.")))
     .map((d) => d.name)
-    .filter((n) => !NOT_VALUE_FILES.has(n) && allowedRealPath(realRoot, n) !== undefined);
+    .filter((n) => !NOT_VALUE_FILES.has(n.toLowerCase()) && allowedRealPath(realRoot, n) !== undefined);
   return names.sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
@@ -84,7 +93,7 @@ function listValueFiles(realRoot: string): string[] {
 export function findProject(startDir: string): Project {
   let dir: string;
   try {
-    dir = realpathSync(startDir);
+    dir = realpathSync.native(startDir);
   } catch {
     throw new NoSchemaError();
   }
@@ -97,7 +106,7 @@ export function findProject(startDir: string): Project {
     }
     if (present) {
       const schemaPath = allowedRealPath(dir, SCHEMA_NAME);
-      if (schemaPath === undefined) throw new NoSchemaError();
+      if (schemaPath === undefined) throw new NoSchemaError(true);
       return { root: dir, schemaPath, valueFiles: listValueFiles(dir) };
     }
     const parent = dirname(dir);
@@ -115,7 +124,7 @@ export function resolveAllowedPath(project: Project, requested: string): string 
   const allowed = new Set([...project.valueFiles, SCHEMA_NAME]);
   if (allowed.has(name)) {
     try {
-      const real = allowedRealPath(realpathSync(project.root), name);
+      const real = allowedRealPath(realpathSync.native(project.root), name);
       if (real !== undefined) return real;
     } catch {
       // fall through
@@ -134,7 +143,7 @@ const CREATABLE_NAMES: ReadonlySet<string> = new Set([".env", ".env.local"]); //
 export function resolveCreatablePath(project: Project, name: string): string {
   if (!CREATABLE_NAMES.has(name)) throw new PathNotAllowedError();
   try {
-    const target = join(realpathSync(project.root), name);
+    const target = join(realpathSync.native(project.root), name);
     try {
       if (!lstatSync(target).isFile()) throw new PathNotAllowedError(); // lstat: a symlink is not isFile()
     } catch (e) {

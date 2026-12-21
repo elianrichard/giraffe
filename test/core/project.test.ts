@@ -31,7 +31,7 @@ const thrown = (fn: () => unknown): Error => {
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-proj-"));
   outside = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-out-"));
-  root = fs.realpathSync(dir);
+  root = fs.realpathSync.native(dir);
   touch(".env.schema", "A=\n");
 });
 afterEach(() => {
@@ -99,7 +99,12 @@ describe("findProject: schema marker", () => {
     fs.mkdirSync(path.join(dir, "p2"));
     fs.writeFileSync(path.join(outside, "schema"), "X=\n");
     fs.symlinkSync(path.join(outside, "schema"), path.join(dir, "p2", ".env.schema"));
-    expect(thrown(() => findProject(path.join(dir, "p2")))).toBeInstanceOf(NoSchemaError);
+    const err = thrown(() => findProject(path.join(dir, "p2")));
+    expect(err).toBeInstanceOf(NoSchemaError);
+    expect(err.message).not.toContain("varlock init"); // a schema IS present: do not claim none was found
+    expect(err.message).toMatch(/resolves outside the project or is not a regular file/);
+    expect(err.message).not.toContain(outside);
+    expect(err.stack ?? "").not.toMatch(/\n\s+at /);
   });
 
   it("a dangling or directory .env.schema is not a marker either, and does not fall through to a parent project", () => {
@@ -141,6 +146,50 @@ describe("resolveAllowedPath: .git", () => {
     const p = { ...findProject(dir), valueFiles: [".env.local"] }; // even if a caller lists it
     expect(thrown(() => resolveAllowedPath(p, ".env.local")).message).toMatch(/not an allowed/);
     expect(fs.readFileSync(path.join(dir, ".git", "config"), "utf8")).toBe("[core]\n");
+  });
+});
+
+describe("resolveAllowedPath: .git segments, any case, any depth", () => {
+  const NOT_ALLOWED = /not an allowed/;
+  /** Plant <dir>/<repoDir>/config, link `.env.local` to <linkTarget>, and expect refusal without touching the config. */
+  const expectRefused = (repoDir: string, linkTarget: string) => {
+    fs.mkdirSync(path.join(dir, repoDir), { recursive: true });
+    fs.writeFileSync(path.join(dir, repoDir, "config"), "[core]\n");
+    fs.symlinkSync(linkTarget, path.join(dir, ".env.local"));
+    touch(".env");
+    const p = findProject(dir);
+    expect(p.valueFiles).toEqual([".env"]);
+    expect(thrown(() => resolveAllowedPath({ ...p, valueFiles: [".env.local"] }, ".env.local")).message).toMatch(NOT_ALLOWED);
+    expect(fs.readFileSync(path.join(dir, repoDir, "config"), "utf8")).toBe("[core]\n");
+  };
+
+  // A directory literally named .GIT works on case-sensitive and case-insensitive filesystems alike.
+  it("refuses .GIT/config", () => expectRefused(".GIT", ".GIT/config"));
+  it("refuses .Git/./config", () => expectRefused(".Git", ".Git/./config"));
+  it("refuses a link spelled with a different case than the directory on disk", () => {
+    fs.mkdirSync(path.join(dir, ".git"));
+    fs.writeFileSync(path.join(dir, ".git", "config"), "[core]\n");
+    fs.symlinkSync(".GIT/config", path.join(dir, ".env.local")); // dangling where case-sensitive; .git/config where not
+    const p = findProject(dir);
+    expect(p.valueFiles).not.toContain(".env.local");
+    expect(fs.readFileSync(path.join(dir, ".git", "config"), "utf8")).toBe("[core]\n");
+  });
+  it("refuses a nested repo: sub/.git/config", () => expectRefused("sub/.git", "sub/.git/config"));
+
+  it("still accepts a legit in-root symlink .env.local -> config/real.env", () => {
+    fs.mkdirSync(path.join(dir, "config"));
+    fs.writeFileSync(path.join(dir, "config", "real.env"), "A=1\n");
+    fs.symlinkSync("config/real.env", path.join(dir, ".env.local"));
+    const p = findProject(dir);
+    expect(p.valueFiles).toEqual([".env.local"]);
+    expect(resolveAllowedPath(p, ".env.local")).toBe(path.join(root, "config", "real.env"));
+  });
+
+  it("excludes .env.EXAMPLE and .env.Schema from valueFiles, case-insensitively", () => {
+    touch(".env.EXAMPLE");
+    touch(".env.Schema");
+    touch(".env");
+    expect(findProject(dir).valueFiles).toEqual([".env"]);
   });
 });
 
