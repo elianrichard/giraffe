@@ -23,10 +23,12 @@ export interface EncodedValue {
 
 const ALL: Consumer[] = ["varlock", "compose", "docker-run"];
 
-/** Candidate forms in order of preference. Only plain and single-quoted values are ever written. */
-const FORMS: { wrap: (v: string) => string; misreadBy: Consumer[] }[] = [
-  { wrap: (v) => v, misreadBy: [] },
-  { wrap: (v) => `'${v}'`, misreadBy: ["docker-run"] },
+/** Candidate forms in order of preference; `applies` keeps each form to values it can hold literally. */
+const FORMS: { applies: (v: string) => boolean; wrap: (v: string) => string; misreadBy: Consumer[] }[] = [
+  { applies: (v) => !needsQuotes(v), wrap: (v) => v, misreadBy: [] },
+  { applies: (v) => !v.includes("'"), wrap: (v) => `'${v}'`, misreadBy: ["docker-run"] },
+  // Compose reads a double-quoted value literally when it has no `"`, `\`, `$`, backtick or newline.
+  { applies: (v) => !/["\\$`\r\n]/.test(v), wrap: (v) => `"${v}"`, misreadBy: ["docker-run"] },
 ];
 
 // `$` is always quoted: compose interpolates it in plain and double-quoted values ($$, ${, \$a ...).
@@ -65,10 +67,8 @@ export function encodeValue(value: string): EncodedValue {
     representable: false,
   };
   if (/[\r\n]/.test(value)) return fallback;
-  // Docker parity wants single quotes, which cannot hold a `'`: no parity-safe form exists.
-  if (value.includes("'") && needsQuotes(value)) return fallback;
-
-  for (const form of needsQuotes(value) ? FORMS.slice(1) : FORMS) {
+  for (const form of FORMS) {
+    if (!form.applies(value)) continue;
     const text = form.wrap(value);
     if (parserReads(text) === value && editorAccepts(text)) {
       return { text, misreadBy: [...form.misreadBy], representable: true };

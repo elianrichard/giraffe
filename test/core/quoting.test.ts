@@ -64,6 +64,25 @@ describe("encodeValue", () => {
     expect(r.text.startsWith('"')).toBe(true);
   });
 
+  it.each(["Bob's Shop", "p@ss'w0rd#1"])("apostrophe value %s is double-quoted and docker-run misreads it", (v) => {
+    const r = encodeValue(v);
+    expect(r).toEqual({ text: `"${v}"`, misreadBy: ["docker-run"], representable: true });
+    expect(parsedValue(r.text)).toBe(v);
+    const set = setLiteralValue(bytes("K=old\nZ=1\n"), "K", r.text);
+    expect(str(set.bytes)).toBe(`K="${v}"\nZ=1\n`);
+    expect(findKeyLines(set.bytes, "Z")).toEqual([2]);
+  });
+
+  it("it's $5 stays representable false", () => {
+    const r = encodeValue("it's $5");
+    expect(r.representable).toBe(false);
+    expect([...r.misreadBy].sort()).toEqual(["compose", "docker-run", "varlock"]);
+  });
+
+  it("the empty string is plain and representable", () => {
+    expect(encodeValue("")).toEqual({ text: "", misreadBy: [], representable: true });
+  });
+
   it("value with a newline is representable false", () => {
     const r = encodeValue("a\nb");
     expect(r.representable).toBe(false);
