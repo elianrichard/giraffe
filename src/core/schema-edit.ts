@@ -493,6 +493,11 @@ function withEditorErrors<T>(fn: () => T): T {
   }
 }
 
+/**
+ * Key collisions are checked CASE-INSENSITIVELY (add, rename target, value files): process environments are
+ * case-insensitive on Windows, so `api_key` next to `API_KEY` would make one shadow the other. Renaming a key to a
+ * different case of itself is allowed.
+ */
 const lower = (k: string) => k.toLowerCase();
 
 /** Build the candidate for `c` from schema bytes, and verify it with the same validator guardedWrite will run. */

@@ -259,7 +259,7 @@ describe("anti-bypass", () => {
     ["VT", "x\v@sensitive=false"], ["FF", "x\f@sensitive=false"], ["NUL", "x\0y"], ["FS", "x\x1c@sensitive=false"],
     ["US", "x\x1f"], ["ESC", "x\x1b[2J"], ["bidi RLO", "x\u202eeslaf=evitisnes@"], ["bidi isolate", "x\u2066y"],
     ["leading @", "@sensitive=false"], ["leading space then @", "  @sensitive=false"], ["tab then @", "\t@sensitive=false"],
-    ["leading whitespace", " padded"], ["too long", "d".repeat(501)], ["commented-out item", "A=x"],
+    ["leading whitespace", " padded"], ["@ then space", "@ hello"], ["too long", "d".repeat(501)], ["commented-out item", "A=x"],
   ];
   for (const [name, description] of UNSAFE_DESCRIPTIONS) {
     it(`a description with ${name} is rejected for set-description and add, nothing written, text not echoed`, () => {
@@ -378,6 +378,13 @@ describe("effect-based classification", () => {
     expect(classifyCandidate(B(before), B(after), none)).toBe("safe");
   });
 
+  it("renaming a secret key that has a value is widening by effect, even with identical metadata", () => {
+    const before = "# @sensitive\nA=\n";
+    const after = "# @sensitive\nB=\n";
+    expect(classifyCandidate(B(before), B(after), new Set(["A"]), ["A", "B"])).toBe("widening");
+    expect(classifyCandidate(B(before), B(after), none, ["A", "B"])).toBe("safe");
+  });
+
   it("an unparseable side is widening (fail closed)", () => {
     expect(classifyCandidate(B("A=1\n"), B('A="open\n'), none)).toBe("widening");
   });
@@ -430,13 +437,29 @@ describe("effect-based classification", () => {
 
 // ---------------------------------------------------------------------------------------------
 describe("rulings", () => {
-  it("D: an unreadable value file fails closed (every key counts as having a value)", () => {
+  it("D: an unparseable value file fails closed (every key counts as having a value)", () => {
+    write(".env", 'OTHER=1\nBROKEN="never closed\n');
+    refresh();
+    // DB_PASS has no value anywhere readable, but the broken layer could hold one
+    expect(submit({ kind: "set-constraint", key: "DB_PASS", decorator: "@type=string" }).status).toBe("pending");
+    expect(schema()).toBe(SCHEMA);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("D: an unreadable value file fails closed (every key counts as having a value)", () => {
     write(".env", "DB_PASS=x\n");
     fs.chmodSync(p(".env"), 0o000);
     refresh();
     // DB_PASS: secret with (now unverifiable) value -> constraint is held
     expect(submit({ kind: "set-constraint", key: "DB_PASS", decorator: "@type=string" }).status).toBe("pending");
     expect(schema()).toBe(SCHEMA);
+  });
+
+  it("D: a value in a value file that is NOT applied (environment unknown) still counts", () => {
+    write(".env.schema", `# @currentEnv=$APP_ENV\n\n${SCHEMA}`);
+    write(".env", "PORT=1\n");
+    write(".env.staging", "DB_PASS=only-in-staging\n");
+    refresh();
+    expect(submit({ kind: "set-constraint", key: "DB_PASS", decorator: "@type=string" }).status).toBe("pending");
   });
 
   it("E: an add into a header-only schema never merges into the header", () => {
@@ -532,7 +555,7 @@ describe("rulings", () => {
     expect(readChangeLog(project).at(-1)).toMatchObject({ id: r.id, status: "applied", durable: false });
   });
 
-  it("I: state files and directory modes, .gitignore, and symlinks refused", () => {
+  it.skipIf(process.platform === "win32")("I: state files and directory modes, .gitignore, and symlinks refused", () => {
     submit({ kind: "set-sensitive", key: "API_KEY", sensitive: false });
     const mode = (f: string) => fs.statSync(p(f)).mode & 0o777;
     expect(mode(".giraffe")).toBe(0o700);
@@ -545,7 +568,7 @@ describe("rulings", () => {
     expect(schema()).toBe(SCHEMA);
   });
 
-  it("I: a symlinked .giraffe directory is refused", () => {
+  it.skipIf(process.platform === "win32")("I: a symlinked .giraffe directory is refused", () => {
     const other = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-other-"));
     try {
       fs.symlinkSync(other, p(".giraffe"));
@@ -575,6 +598,16 @@ describe("rulings", () => {
     const file = p(".giraffe/pending.json");
     const data = JSON.parse(fs.readFileSync(file, "utf8"));
     data.entries[0].change = { kind: "set-description", key: "DB_PASS", description: "x\n# @sensitive=false" };
+    fs.writeFileSync(file, JSON.stringify(data));
+    expect(codeOf(() => approvePending(project, r.id))).toBe("STALE");
+    expect(schema()).toBe(SCHEMA);
+  });
+
+  it("I: approve re-validates the stored change itself (a planted non-allowlisted decorator is never applied)", () => {
+    const r = submit({ kind: "set-sensitive", key: "DB_PASS", sensitive: false });
+    const file = p(".giraffe/pending.json");
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    data.entries[0].change = { kind: "set-constraint", key: "DB_PASS", decorator: "@sensitive=false" };
     fs.writeFileSync(file, JSON.stringify(data));
     expect(codeOf(() => approvePending(project, r.id))).toBe("STALE");
     expect(schema()).toBe(SCHEMA);
