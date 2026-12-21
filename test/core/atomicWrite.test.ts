@@ -14,9 +14,25 @@ vi.mock("node:crypto", async (orig) => {
       if (rng.first !== undefined) {
         const b = Buffer.alloc(n, rng.first);
         rng.first = undefined;
+  fsHook.dirFsyncCode = undefined;
         return b;
       }
       return actual.randomBytes(n);
+    },
+  };
+});
+
+const fsHook = vi.hoisted(() => ({ dirFsyncCode: undefined as string | undefined }));
+
+vi.mock("node:fs", async (orig) => {
+  const actual = await orig<typeof import("node:fs")>();
+  return {
+    ...actual,
+    fsyncSync: (fd: number) => {
+      if (fsHook.dirFsyncCode !== undefined && actual.fstatSync(fd).isDirectory()) {
+        throw Object.assign(new Error("injected"), { code: fsHook.dirFsyncCode });
+      }
+      return actual.fsyncSync(fd);
     },
   };
 });
@@ -68,5 +84,17 @@ describe("atomicWriteFile", () => {
     expect(fs.readFileSync(target, "utf8")).toBe("A=1\n");
     expect(fs.readFileSync(outside, "utf8")).toBe("untouched");
     expect(fs.lstatSync(planted).isSymbolicLink()).toBe(true);
+  });
+
+  it("propagates a real I/O error from the directory fsync", () => {
+    fsHook.dirFsyncCode = "EIO";
+    expect(() => atomicWriteFile(path.join(dir, ".env"), new TextEncoder().encode("A=1\n"))).toThrow(/injected/);
+  });
+
+  it("ignores EPERM from the directory fsync", () => {
+    fsHook.dirFsyncCode = "EPERM";
+    const target = path.join(dir, ".env");
+    atomicWriteFile(target, new TextEncoder().encode("A=1\n"));
+    expect(fs.readFileSync(target, "utf8")).toBe("A=1\n");
   });
 });
