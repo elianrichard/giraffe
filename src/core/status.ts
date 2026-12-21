@@ -59,7 +59,7 @@ interface Layer {
   /** Every written form of every plain value under each key: resolved text, raw text with quotes, raw text without. */
   forms: Map<string, string[]>;
   types: Map<string, TypeInfo>;
-  /** Keys carrying a `@sensitive` that is not literally false, or `@proxy`: sensitive whatever other layers say. */
+  /** Keys carrying `@sensitive` (not literally false), `@proxy`, or `@public` (not bare/true): sensitive whatever other layers say. A value-file layer can only tighten. */
   marked: Set<string>;
   /** `@currentEnv=$VAR` in the file's header: the variable name, or null when declared in some other shape. */
   currentEnv?: string | null;
@@ -131,7 +131,10 @@ function readLayer(project: Project, name: string): Layer {
       if (it.value !== undefined) layer.cells.set(it.key, classify(it.value));
       const sens = it.decoratorsArray.filter((d) => d.name === "sensitive");
       const literalFalse = sens.length > 0 && sens.every((d) => d.value instanceof ParsedEnvSpecStaticValue && d.value.value === false);
-      if ((sens.length > 0 && !literalFalse) || it.decoratorsArray.some((d) => d.name === "proxy")) layer.marked.add(it.key);
+      // varlock takes the first `sensitive` or `public` decorator; `@public` is sensitive unless it is bare or literal true.
+      const pub = it.decoratorsArray.filter((d) => d.name === "public");
+      const publicTightens = pub.some((d) => !(d.value === undefined || (d.value instanceof ParsedEnvSpecStaticValue && d.value.value === true)));
+      if ((sens.length > 0 && !literalFalse) || publicTightens || it.decoratorsArray.some((d) => d.name === "proxy")) layer.marked.add(it.key);
       const forms = new Set<string>();
       leaves(it.value, forms);
       layer.forms.set(it.key, [...(layer.forms.get(it.key) ?? []), ...forms]);
@@ -165,21 +168,6 @@ const BASE_NAMES: ReadonlySet<string> = new Set([SCHEMA_NAME, ".env", ".env.loca
  */
 const label = (name: string) => (BASE_NAMES.has(name) ? name : "an environment-specific value file");
 
-/** Key names written in a file the parser rejects (best effort, line based). Null when it cannot be read. */
-function scanRawKeys(project: Project, name: string): Set<string> | null {
-  try {
-    const text = stripBom(readFileSync(resolveAllowedPath(project, name))).text;
-    const keys = new Set<string>();
-    for (const line of text.split(/\r?\n/)) {
-      const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=/.exec(line);
-      if (m) keys.add(m[1]!);
-    }
-    return keys;
-  } catch {
-    return null;
-  }
-}
-
 /** Layers in varlock's load order. Files outside it (.env.bak, .env.sample, ...) are never read here. */
 function effectiveLayers(project: Project): Effective {
   const notes: string[] = [];
@@ -190,8 +178,10 @@ function effectiveLayers(project: Project): Effective {
       return readLayer(project, name);
     } catch (e) {
       if (e instanceof ValueFileError || e instanceof PathNotAllowedError) {
-        failed.push({ name, what: e instanceof ValueFileError ? e.what : "read", keys: scanRawKeys(project, name) });
-        notes.push(`${label(name)} could not be read or parsed, so its values are not shown; the values below may be incomplete.`);
+        const scan = rawScan(project, name);
+        failed.push({ name, what: e instanceof ValueFileError ? e.what : "read", keys: scan ? scan.keys : null });
+        const count = scan ? ` (${scan.keys.size} value-file entries could not be read)` : "";
+        notes.push(`${label(name)} could not be read or parsed, so its values are not shown${count}; the values below may be incomplete.`);
         return undefined;
       }
       throw e;
@@ -310,7 +300,7 @@ export function listEnvWithNotes(project: Project): { entries: EnvEntry[]; notes
   const { layers, failed, notes, schema } = effectiveLayers(project);
   const effective = merge(layers);
   // A layer we could not use may override anything: its keys (recovered by a raw scan) are reported as set with
-  // no detail, even when a lower layer has them. An unreadable file with unknown keys hides every present value.
+  // no detail, even when a lower layer has them (only keys ALREADY listed are affected). An unreadable file with unknown keys hides every present value.
   const hidden = new Set<string>();
   let hideAllPresent = false;
   for (const f of failed) {
@@ -344,12 +334,18 @@ export function listEnvWithNotes(project: Project): { entries: EnvEntry[]; notes
     const { key: _key, example: _example, unknownDecorators: _unknown, ...rest } = item;
     entries.push(build(item.key, { ...rest, undeclared: false }));
   }
-  const extra = new Set([...effective.keys(), ...hidden]);
-  for (const key of extra) {
+  // Only keys from successfully parsed layers create entries. Names from a raw scan never do.
+  let withheld = 0;
+  for (const key of effective.keys()) {
     if (declared.has(key) || seen.has(key)) continue;
     seen.add(key);
+    if (unusualName(key)) {
+      withheld++;
+      continue;
+    }
     entries.push(build(key, { description: "", sensitive: true, required: false, managed: false, undeclared: true }));
   }
+  if (withheld > 0) notes.push(`${withheld} undeclared entries with unusual names were hidden.`);
   return { entries, notes };
 }
 
@@ -363,22 +359,32 @@ export function listEnv(project: Project): EnvEntry[] {
 const QUOTES = ['"""', "```", '"', "'", "`"];
 const stripTrailingComment = (v: string) => v.replace(/\s+#.*$/, "");
 
+interface RawScan {
+  /** Key names at the start of a line OUTSIDE any quote block. Used only to hide detail of keys already listed. */
+  keys: Set<string>;
+  /** Candidate secret texts: a superset, over-registered on purpose (fail-safe). */
+  values: Set<string>;
+}
+
 /**
- * Fallback for a file the parser rejects. Deliberately a SUPERSET (over-registering is fail-safe; the 3-character
- * minimum still applies): for every non-comment line, the text after the first `=` (quotes stripped, with and
- * without a trailing comment), a whole line that has no `=` (a pasted token), and each continuation line of an
- * open quote block separately and joined.
+ * Fallback for a file the parser rejects or that holds something the parser read oddly. For EVERY line, whether
+ * or not it is inside an open quote block: the text after the first `=` (quotes stripped, with and without a
+ * trailing comment), a whole line that has no `=` (a pasted token), and for open quote blocks each
+ * continuation line separately and the joined block. Over-registering is fail-safe; redact() still ignores
+ * anything under 3 characters. Null when the file cannot be read.
  */
-function scanRawValues(project: Project, name: string, out: Set<string>): void {
+function rawScan(project: Project, name: string): RawScan | null {
   let text: string;
   try {
     text = stripBom(readFileSync(resolveAllowedPath(project, name))).text;
   } catch {
-    return;
+    return null;
   }
+  const keys = new Set<string>();
+  const values = new Set<string>();
   const add = (v: string) => {
-    if (v !== "") out.add(v);
-    if (v.trim() !== v && v.trim() !== "") out.add(v.trim());
+    if (v !== "") values.add(v);
+    if (v.trim() !== v && v.trim() !== "") values.add(v.trim());
   };
   const addValue = (v: string) => {
     add(v);
@@ -389,26 +395,17 @@ function scanRawValues(project: Project, name: string, out: Set<string>): void {
     }
   };
   let open: { delim: string; parts: string[] } | undefined;
-  const closeBlock = (line: string): boolean => {
-    const at = line.indexOf(open!.delim);
-    if (at < 0) {
-      open!.parts.push(line);
-      add(line);
-      const eq = line.indexOf("=");
-      if (eq >= 0) addValue(line.slice(eq + 1).trim()); // the block may be a mis-quoted file whose later lines are assignments
-      return false;
-    }
-    const last = line.slice(0, at);
-    open!.parts.push(last);
-    add(last);
-    add(open!.parts.join("\n"));
-    open = undefined;
-    return true;
-  };
   for (const line of text.split(/\r?\n/)) {
+    const wasOpen = open !== undefined;
     if (open) {
-      closeBlock(line);
-      continue;
+      const at = line.indexOf(open.delim);
+      const part = at < 0 ? line : line.slice(0, at);
+      open.parts.push(part);
+      add(part);
+      if (at >= 0) {
+        add(open.parts.join("\n"));
+        open = undefined;
+      }
     }
     const trimmed = line.trim();
     if (trimmed === "" || trimmed.startsWith("#")) continue;
@@ -419,6 +416,9 @@ function scanRawValues(project: Project, name: string, out: Set<string>): void {
     }
     const v = line.slice(eq + 1).trim();
     addValue(v);
+    if (wasOpen) continue;
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=/.exec(line);
+    if (m) keys.add(m[1]!);
     const delim = QUOTES.find((q) => v.startsWith(q));
     if (delim) {
       const rest = v.slice(delim.length);
@@ -428,14 +428,23 @@ function scanRawValues(project: Project, name: string, out: Set<string>): void {
       }
     }
   }
+  return { keys, values };
+}
+
+/** A name that is not a plain identifier, or that looks like a token (a pasted secret the parser read as a key). */
+const ORDINARY_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+function unusualName(name: string): boolean {
+  if (!ORDINARY_NAME.test(name)) return true;
+  return name.length >= 32 && /[A-Z]/.test(name) && /[a-z]/.test(name) && /\d/.test(name);
 }
 
 /**
  * Every form of every sensitive value in the project, for redaction: the resolved text and the text as
  * written (quoted, with escapes), from the schema and EVERY value file (stale ones included: they still
  * hold real secrets that can end up in a message). Sensitive = the schema says so, or any layer marks the
- * key `@sensitive`/`@proxy`; undeclared keys count as sensitive. Key names and references are never
- * registered. Never throws.
+ * key `@sensitive`/`@proxy`/`@public` (not bare/true); undeclared keys count as sensitive. Key names and
+ * references are never registered, except an undeclared name that looks like a pasted token (see unusualName).
+ * Never throws.
  */
 export function collectSecrets(project: Project): string[] {
   const out = new Set<string>();
@@ -450,12 +459,14 @@ export function collectSecrets(project: Project): string[] {
     try {
       layers.push(readLayer(project, name));
     } catch {
-      scanRawValues(project, name, out);
+      for (const v of rawScan(project, name)?.values ?? []) out.add(v);
     }
   }
+  const declaredKeys = new Set(sensitiveByKey.keys());
   const marked = new Set(layers.flatMap((l) => [...l.marked]));
   for (const layer of layers) {
     for (const [key, forms] of layer.forms) {
+      if (layer.name !== SCHEMA_NAME && !declaredKeys.has(key) && unusualName(key)) out.add(key); // a pasted token read as a key
       if ((sensitiveByKey.get(key) ?? true) || marked.has(key)) for (const f of forms) out.add(f);
     }
   }

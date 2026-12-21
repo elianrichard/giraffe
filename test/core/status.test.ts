@@ -381,7 +381,7 @@ describe("a broken higher layer fails closed", () => {
     expect(entry(entries, "K").valid).toBeNull();
     expect(entry(entries, "U").masked).toEqual({ state: "set" });
     expect(entry(entries, "J").masked).toMatchObject({ last4: "OLD1" }); // untouched by the broken file
-    expect(entry(entries, "BAD")).toMatchObject({ undeclared: true, sensitive: true, masked: { state: "set" } });
+    expect(entries.some((e) => e.key === "BAD")).toBe(false); // names from a raw scan never create entries
     expect(JSON.stringify(entry(entries, "K"))).not.toContain("OLD1");
     expect(JSON.stringify({ entries, notes })).not.toContain("NEW2");
   });
@@ -481,5 +481,93 @@ describe("raw-scan fallback for a file the parser rejects", () => {
   it("registers continuation lines of an unterminated quote", () => {
     const s = scan('K="open-secret-first-line\nopen-secret-second-line\n');
     expect(redact("x open-secret-second-line y", s)).toBe("x [redacted] y");
+  });
+});
+
+describe("names recovered by the raw scan never create entries", () => {
+  const BROKEN = 'BROKEN="unterminated\n';
+  const everything = (p: Project) => JSON.stringify(listEnvWithNotes(p));
+
+  it("continuation lines of a multi-line value are not listed as keys", () => {
+    const p = project({
+      ".env.schema": "CERT=\n",
+      ".env.local": `CERT="""-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nQmFzZTY0VGFpbE9mQVByaXZhdGVLZXlNYXRlcmlhbA==\n-----END PRIVATE KEY-----"""\n${BROKEN}`,
+    });
+    const json = everything(p);
+    expect(json).not.toContain("QmFzZTY0");
+    expect(json).not.toContain("MIIEvQ");
+    expect(entry(listEnv(p), "CERT").masked).toEqual({ state: "set" }); // declared key in the broken layer: set, no details
+    expect(listEnv(p).map((e) => e.key)).toEqual(["CERT"]);
+  });
+
+  it("a key-shaped continuation line (sk_live_…=) is not listed", () => {
+    const p = project({ ".env.schema": "DSN=\n", ".env": `DSN="""first line\nsk_live_51Habcdefghijklmnop=\n"""\n${BROKEN}` });
+    expect(everything(p)).not.toContain("sk_live_51H");
+  });
+
+  it("a key-shaped line inside a quote block does not hide the detail of a declared key", () => {
+    const p = project({ ".env.schema": "K=\nX=\n", ".env": `K=${LONG}\n`, ".env.local": `X="""a\nK=inner\n"""\n${BROKEN}` });
+    expect(entry(listEnv(p), "K").masked).toEqual({ state: "set", length: 26, last4: "wxyz" });
+    expect(entry(listEnv(p), "X").masked).toEqual({ state: "set" });
+  });
+
+  it("the note counts unreadable entries without naming them", () => {
+    const p = project({ ".env.schema": "A=\n", ".env": `A=1\nSECRET_NAME_X=2\n${BROKEN}` });
+    const { notes } = listEnvWithNotes(p);
+    expect(notes.join(" ")).toMatch(/\d+ value-file entr/);
+    expect(JSON.stringify(notes)).not.toContain("SECRET_NAME_X");
+  });
+});
+
+describe("@public in a value file can only tighten", () => {
+  const URL = "postgres://admin:hunter2-very-secret@db/prod";
+  const schema = "# @sensitive=false\nDB_URL=\n";
+  for (const deco of ["@public=false", "@public=forEnv(development)", '@public="true"']) {
+    it(`${deco} above the key makes it sensitive`, () => {
+      const p = project({ ".env.schema": schema, ".env.local": `# ${deco}\nDB_URL=${URL}\n` });
+      const e = entry(listEnv(p), "DB_URL");
+      expect(e.sensitive).toBe(true);
+      expect(JSON.stringify(e)).not.toContain("hunter2");
+      expect(collectSecrets(p)).toContain(URL);
+    });
+  }
+  for (const deco of ["@public", "@public=true"]) {
+    it(`${deco} does not loosen a schema-sensitive key`, () => {
+      const p = project({ ".env.schema": "DB_URL=\n", ".env.local": `# ${deco}\nDB_URL=${URL}\n` });
+      expect(entry(listEnv(p), "DB_URL").sensitive).toBe(true);
+    });
+  }
+  it("a literal @public in a value file leaves an otherwise non-sensitive key readable", () => {
+    const p = project({ ".env.schema": schema, ".env.local": "# @public\nDB_URL=plain\n" });
+    expect(entry(listEnv(p), "DB_URL")).toMatchObject({ sensitive: false, masked: { full: "plain" } });
+  });
+});
+
+describe("raw-scan: every line gets the normal handling", () => {
+  for (const [label, nl] of [["LF", "\n"], ["CRLF", "\r\n"]] as const) {
+    it(`a line that closes an open quote still registers its own assignment (${label})`, () => {
+      const body = ["K=\"unterminated", 'J="real-secret-value-xyz"', "L=plain-secret-after-xyz", ""].join(nl);
+      const s = collectSecrets(project({ ".env.schema": "K=\n", ".env": body }));
+      expect(redact("log: real-secret-value-xyz", s)).toBe("log: [redacted]");
+      expect(redact("log: plain-secret-after-xyz", s)).toBe("log: [redacted]");
+    });
+  }
+});
+
+describe("unusual undeclared names (a pasted token parsed as a key)", () => {
+  const TOKEN = "dGhpc0lzQVNlY3JldFRva2VuVmFsdWVYeXo";
+  it("is withheld from the listing, counted in a note, and registered for redaction", () => {
+    const p = project({ ".env.schema": "A=\n", ".env": `A=1\n${TOKEN}==\nweird.name-x=hello-there-value\n` });
+    const { entries, notes } = listEnvWithNotes(p);
+    const json = JSON.stringify({ entries, notes });
+    expect(json).not.toContain(TOKEN.slice(0, 12));
+    expect(json).not.toContain("weird.name");
+    expect(notes.join(" ")).toContain("2 undeclared entries with unusual names were hidden");
+    expect(redact(`leak ${TOKEN} here`, collectSecrets(p))).toBe("leak [redacted] here");
+  });
+
+  it("ordinary names are still listed", () => {
+    const p = project({ ".env.schema": "A=\n", ".env": "STRIPE_SECRET_KEY=abc\nlowercase_key=abc\nA1=abc\n" });
+    expect(listEnv(p).map((e) => e.key).sort()).toEqual(["A", "A1", "STRIPE_SECRET_KEY", "lowercase_key"]);
   });
 });
