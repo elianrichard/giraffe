@@ -1,0 +1,280 @@
+// Guarded writes: the last line of defence before an .env / .env.schema file is replaced.
+//
+// guardedWrite computes the edit in memory, proves the edit touched only the lines it reports,
+// runs the caller's validator on the result, then writes atomically and reads the target back
+// when the write throws (atomicWriteFile can throw AFTER its rename landed).
+//
+// Error hygiene: every error thrown from here carries the path and fixed text only. Never file
+// contents, never values, never the message or cause of a lower-level error.
+
+import { readFileSync } from "node:fs";
+import {
+  ParsedEnvSpecComment,
+  ParsedEnvSpecDecoratorComment,
+  parseEnvSpecDotEnvFile,
+  type ParsedEnvSpecConfigItem,
+  type ParsedEnvSpecDecorator,
+} from "@env-spec/parser";
+import { atomicWriteFile } from "./atomic-write.js";
+import type { EditResult } from "./line-editor.js";
+import { valueShape, type Shape } from "./parse-compare.js";
+
+export type WriteGuardCode =
+  | "SPAN_DISHONEST"
+  | "VALIDATION_FAILED"
+  | "READ_FAILED"
+  | "WRITE_RESTORED"
+  | "RESTORE_FAILED";
+
+/** The edit or its result was refused, or a failed write could not be cleanly undone. Message: path + fixed text. */
+export class WriteGuardError extends Error {
+  constructor(
+    path: string,
+    public readonly reason: string,
+    public readonly code: WriteGuardCode = "VALIDATION_FAILED",
+  ) {
+    super(`refusing to write ${path}: ${reason}`);
+    this.name = "WriteGuardError";
+  }
+}
+
+/**
+ * The existing file does not parse, so "nothing else changed" cannot be verified. Deliberately not a
+ * WriteGuardError: callers show distinct copy ("giraffe can't safely edit this file").
+ */
+export class UnverifiableFileError extends Error {
+  readonly code = "ORIGINAL_UNPARSEABLE" as const;
+  constructor(path: string) {
+    super(`giraffe can't safely edit this file: ${path} (it does not parse, so changes cannot be verified; nothing was changed)`);
+    this.name = "UnverifiableFileError";
+  }
+}
+
+export interface GuardedWriteResult {
+  /** False when the data is in place but the final directory sync failed (it may not survive a crash). */
+  durable: boolean;
+}
+
+const UNKNOWN_PATH = "(file)";
+const BOM = [0xef, 0xbb, 0xbf] as const;
+
+function splitBom(b: Buffer): { bom: boolean; body: Buffer } {
+  const bom = b.length >= 3 && BOM.every((x, i) => b[i] === x);
+  return { bom, body: bom ? b.subarray(3) : b };
+}
+
+/** Lines with their terminators; a last line without one is still a line. */
+function splitLines(b: Buffer): Buffer[] {
+  const out: Buffer[] = [];
+  let from = 0;
+  for (let i = b.indexOf(0x0a); i >= 0; i = b.indexOf(0x0a, from)) {
+    out.push(b.subarray(from, i + 1));
+    from = i + 1;
+  }
+  if (from < b.length) out.push(b.subarray(from));
+  return out;
+}
+
+const sameLines = (a: Buffer[], b: Buffer[]) => a.length === b.length && a.every((l, i) => l.equals(b[i]!));
+
+/** True when the result differs from the original only inside the reported span. */
+function spanIsHonest(original: Buffer, result: Buffer, span: EditResult["span"]): boolean {
+  const { start, oldLines, newLines } = span;
+  if (![start, oldLines, newLines].every((n) => Number.isSafeInteger(n) && n >= 0)) return false;
+  const o = splitBom(original);
+  const r = splitBom(result);
+  if (o.bom !== r.bom) return false;
+  const before = splitLines(o.body);
+  const after = splitLines(r.body);
+  if (start + oldLines > before.length) return false;
+  if (after.length !== before.length - oldLines + newLines) return false;
+  return (
+    sameLines(before.slice(0, start), after.slice(0, start)) &&
+    sameLines(before.slice(start + oldLines), after.slice(start + newLines))
+  );
+}
+
+/**
+ * Edit a file in place, safely. `edit` receives the current bytes and returns the new bytes plus the
+ * span of lines it replaced; callers never count lines. Throws WriteGuardError (nothing changed, or the
+ * original was restored) or UnverifiableFileError; the typed errors of `edit` propagate unchanged.
+ * A failed write is read back: intended bytes in place -> `{durable:false}`; original untouched -> the
+ * original error; anything else -> the original is restored and WriteGuardError is thrown.
+ */
+export function guardedWrite(
+  path: string,
+  edit: (original: Uint8Array) => EditResult,
+  opts: { validate?: (bytes: Uint8Array) => void } = {},
+): GuardedWriteResult {
+  let original: Buffer;
+  try {
+    original = readFileSync(path);
+  } catch {
+    throw new WriteGuardError(path, "the file cannot be read", "READ_FAILED");
+  }
+
+  const edited = edit(new Uint8Array(original)); // a copy: the edit cannot alter what we compare against
+  const intended = Buffer.from(edited.bytes);
+
+  if (!spanIsHonest(original, intended, edited.span)) {
+    throw new WriteGuardError(path, "the edit changed lines outside the span it reported", "SPAN_DISHONEST");
+  }
+
+  if (opts.validate) {
+    try {
+      opts.validate(new Uint8Array(intended));
+    } catch (e) {
+      if (e instanceof UnverifiableFileError) throw new UnverifiableFileError(path);
+      if (e instanceof WriteGuardError) throw new WriteGuardError(path, e.reason, e.code);
+      throw new WriteGuardError(path, "the result failed validation", "VALIDATION_FAILED");
+    }
+  }
+
+  try {
+    atomicWriteFile(path, new Uint8Array(intended));
+    return { durable: true };
+  } catch (writeError) {
+    let now: Buffer | undefined;
+    try {
+      now = readFileSync(path);
+    } catch {
+      now = undefined; // unreadable: assume the worst and restore
+    }
+    if (now?.equals(intended)) return { durable: false };
+    if (now?.equals(original)) throw writeError;
+    try {
+      atomicWriteFile(path, new Uint8Array(original));
+    } catch {
+      throw new WriteGuardError(path, "the write failed and the original could not be restored", "RESTORE_FAILED");
+    }
+    throw new WriteGuardError(path, "the write failed; the original was restored", "WRITE_RESTORED");
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// parsedMapValidator
+
+export interface IntendedChange {
+  /** Key of a new entry; `value` (plaintext) is checked when given. */
+  added?: string;
+  /** Key of an existing entry whose value is replaced by `value` (required with `set`). */
+  set?: string;
+  /** Plaintext the target (`added` / `set`) must parse as. */
+  value?: string;
+  removed?: string;
+  renamed?: [from: string, to: string];
+}
+
+interface Entry {
+  key: string;
+  value: Shape;
+  /** Decorators, description and trailing comment: schema edits must not disturb them. */
+  meta: Shape;
+  /** Compare key and value only (a freshly appended entry inherits comments above it). */
+  loose?: boolean;
+}
+
+const decoratorShape = (d: ParsedEnvSpecDecorator): Shape => [
+  d.name,
+  d.isBareFnCall ? "bare" : "",
+  d.strayText ?? "",
+  valueShape(d.value),
+];
+
+function postShape(it: ParsedEnvSpecConfigItem): Shape {
+  const p = it.data.postComment;
+  if (p === undefined) return "";
+  if (p instanceof ParsedEnvSpecComment) return ["c", p.contents];
+  if (p instanceof ParsedEnvSpecDecoratorComment) return ["d", ...p.decorators.map(decoratorShape)];
+  return "?";
+}
+
+/** The file as an ORDERED LIST of entries (never a Map: duplicates of other keys must stay visible). */
+function parseEntries(buf: Uint8Array): { entries: Entry[]; fileDecorators: Shape } {
+  const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(splitBom(Buffer.from(buf)).body);
+  const file = parseEnvSpecDotEnvFile(text);
+  return {
+    entries: file.configItems.map((it) => ({
+      key: it.key,
+      value: valueShape(it.value),
+      meta: [it.description, ...it.decoratorsArray.map(decoratorShape), postShape(it)],
+    })),
+    fileDecorators: file.decoratorsArray.map(decoratorShape),
+  };
+}
+
+function indexOfOnly(entries: Entry[], key: string): number {
+  const hits = entries.flatMap((e, i) => (e.key === key ? [i] : []));
+  return hits.length === 1 ? hits[0]! : -1;
+}
+
+function applyIntent(original: Entry[], intended: IntendedChange): Entry[] | null {
+  const out = original.map((e) => ({ ...e }));
+  if (intended.set !== undefined) {
+    const i = indexOfOnly(out, intended.set);
+    if (i < 0 || intended.value === undefined) return null;
+    out[i]!.value = ["s", intended.value];
+  }
+  if (intended.renamed) {
+    const [from, to] = intended.renamed;
+    const i = indexOfOnly(out, from);
+    if (i < 0) return null;
+    out[i]!.key = to;
+  }
+  if (intended.removed !== undefined) {
+    const i = indexOfOnly(out, intended.removed);
+    if (i < 0) return null;
+    out.splice(i, 1);
+  }
+  if (intended.added !== undefined) {
+    out.push({
+      key: intended.added,
+      value: intended.value === undefined ? "*" : ["s", intended.value],
+      meta: "",
+      loose: true,
+    });
+  }
+  return out;
+}
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * Build a validator for guardedWrite: the result must parse, and its parsed entries (key, value,
+ * decorators, description, in order) must equal the original's plus or minus exactly `intended`.
+ * Non-static values are compared structurally. If the ORIGINAL does not parse the check cannot run:
+ * UnverifiableFileError, never a silent skip. Messages never contain values.
+ */
+export function parsedMapValidator(
+  original: Uint8Array,
+  intended: IntendedChange,
+): (bytes: Uint8Array) => void {
+  const snapshot = new Uint8Array(original);
+  return (bytes) => {
+    let before: ReturnType<typeof parseEntries>;
+    try {
+      before = parseEntries(snapshot);
+    } catch {
+      throw new UnverifiableFileError(UNKNOWN_PATH);
+    }
+    let after: ReturnType<typeof parseEntries>;
+    try {
+      after = parseEntries(bytes);
+    } catch {
+      throw new WriteGuardError(UNKNOWN_PATH, "the result does not parse", "VALIDATION_FAILED");
+    }
+    const expected = applyIntent(before.entries, intended);
+    const mismatch = (): never => {
+      throw new WriteGuardError(UNKNOWN_PATH, "the result does not match the intended change", "VALIDATION_FAILED");
+    };
+    if (expected === null) return mismatch();
+    if (expected.length !== after.entries.length) return mismatch();
+    if (!same(before.fileDecorators, after.fileDecorators)) return mismatch();
+    expected.forEach((e, i) => {
+      const a = after.entries[i]!;
+      if (e.key !== a.key) return mismatch();
+      if (!(e.loose && e.value === "*") && !same(e.value, a.value)) return mismatch();
+      if (!e.loose && !same(e.meta, a.meta)) return mismatch();
+    });
+  };
+}

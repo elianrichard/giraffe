@@ -1,0 +1,567 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  guardedWrite,
+  parsedMapValidator,
+  UnverifiableFileError,
+  WriteGuardError,
+} from "../../src/core/guarded-write.js";
+import { appendKey, renameKey, setLiteralValue, type EditResult } from "../../src/core/line-editor.js";
+import { encodeValue } from "../../src/core/quoting.js";
+
+// Failure injection: by default atomicWriteFile is the real one. A hook may replace one call.
+const hook = vi.hoisted(() => ({
+  next: [] as Array<(path: string, data: Uint8Array) => void>,
+  calls: [] as Array<{ path: string; data: Uint8Array }>,
+  real: undefined as unknown as (path: string, data: Uint8Array) => void,
+}));
+
+vi.mock("../../src/core/atomic-write.js", async (orig) => {
+  const actual = await orig<typeof import("../../src/core/atomic-write.js")>();
+  hook.real = actual.atomicWriteFile;
+  return {
+    ...actual,
+    atomicWriteFile: (p: string, data: Uint8Array, mode?: number) => {
+      hook.calls.push({ path: p, data: new Uint8Array(data) });
+      const h = hook.next.shift();
+      if (h) return h(p, data);
+      return actual.atomicWriteFile(p, data, mode);
+    },
+  };
+});
+
+const SECRET = "hunter2-PLANTED-SECRET";
+let dir: string;
+let file: string;
+
+const bytes = (s: string) => new Uint8Array(Buffer.from(s, "utf8"));
+const read = () => fs.readFileSync(file);
+const put = (content: string | Uint8Array) => {
+  fs.writeFileSync(file, content);
+  return Buffer.from(fs.readFileSync(file));
+};
+const eio = () => Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-guard-"));
+  file = path.join(dir, ".env");
+  hook.next = [];
+  hook.calls = [];
+});
+afterEach(() => {
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe("guardedWrite: span honesty", () => {
+  it("writes when only the reported span changed", () => {
+    put("A=old\nB=keep\nC=keep\n");
+    const res = guardedWrite(file, (o) => setLiteralValue(o, "A", "new"));
+    expect(res).toEqual({ durable: true });
+    expect(read().toString()).toBe("A=new\nB=keep\nC=keep\n");
+  });
+
+  it("a 3-line value replaced by a 1-line value passes (line count changes)", () => {
+    put('A="l1\nl2\nl3"\nB=keep\n');
+    guardedWrite(file, (o) => setLiteralValue(o, "A", "one"));
+    expect(read().toString()).toBe("A=one\nB=keep\n");
+  });
+
+  it("appendKey results pass", () => {
+    put("A=1\nB=2\n");
+    guardedWrite(file, (o) => appendKey(o, "C", "3"));
+    expect(read().toString()).toBe("A=1\nB=2\nC=3\n");
+
+    put("A=1\nB=2"); // no final newline: the previous last line is part of the span
+    guardedWrite(file, (o) => appendKey(o, "C", "3"));
+    expect(read().toString()).toBe("A=1\nB=2\nC=3\n");
+
+    put("A=1\r\nB=2\r\n");
+    guardedWrite(file, (o) => appendKey(o, "C", "3"));
+    expect(read().toString()).toBe("A=1\r\nB=2\r\nC=3\r\n");
+  });
+
+  it("renameKey and a BOM-prefixed file pass", () => {
+    const original = put(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("A=1\nB=2\n")]));
+    guardedWrite(file, (o) => renameKey(o, "A", "Z"));
+    expect(read().equals(Buffer.concat([original.subarray(0, 3), Buffer.from("Z=1\nB=2\n")]))).toBe(true);
+  });
+
+  it("throws WriteGuardError and leaves the file untouched when any byte outside the span differs", () => {
+    const original = put("A=old\nB=keep\nC=keep\n");
+    // Honest span for line 0, but line 2 is changed too.
+    const sneaky = (): EditResult => ({
+      bytes: bytes("A=new\nB=keep\nC=EVIL\n"),
+      span: { start: 0, oldLines: 1, newLines: 1 },
+    });
+    expect(() => guardedWrite(file, sneaky)).toThrow(WriteGuardError);
+    expect(read().equals(original)).toBe(true);
+    expect(hook.calls).toEqual([]);
+  });
+
+  it.each([
+    ["span lies about its length", { start: 0, oldLines: 1, newLines: 2 }],
+    ["span starts in the wrong place", { start: 1, oldLines: 1, newLines: 1 }],
+    ["span is out of range", { start: 9, oldLines: 1, newLines: 1 }],
+    ["span is negative", { start: -1, oldLines: 1, newLines: 1 }],
+    ["span is not an integer", { start: 0.5, oldLines: 1, newLines: 1 }],
+  ])("rejects a dishonest span: %s", (_name, span) => {
+    const original = put("A=old\nB=keep\n");
+    expect(() => guardedWrite(file, () => ({ bytes: bytes("A=new\nB=keep\n"), span }))).toThrow(WriteGuardError);
+    expect(read().equals(original)).toBe(true);
+  });
+
+  it("rejects a result that drops or adds a BOM", () => {
+    const original = put(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("A=1\n")]));
+    expect(() =>
+      guardedWrite(file, () => ({ bytes: bytes("A=2\n"), span: { start: 0, oldLines: 1, newLines: 1 } })),
+    ).toThrow(WriteGuardError);
+    expect(read().equals(original)).toBe(true);
+  });
+
+  it("an edit that throws its own typed error propagates and writes nothing", () => {
+    const original = put("A=1\n");
+    expect(() => guardedWrite(file, (o) => setLiteralValue(o, "MISSING", "x"))).toThrow(/key not found/);
+    expect(read().equals(original)).toBe(true);
+    expect(hook.calls).toEqual([]);
+  });
+
+  it("property: honest random edits are accepted, dishonest ones rejected", () => {
+    let seed = 12345;
+    const rnd = (n: number) => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed % n;
+    };
+    const mkLines = () =>
+      Array.from({ length: 1 + rnd(6) }, () => `K${rnd(50)}=${"x".repeat(rnd(4))}${rnd(100)}\n`);
+    let accepted = 0;
+    let rejected = 0;
+    for (let i = 0; i < 300; i++) {
+      const lines = mkLines();
+      const original = put(lines.join(""));
+      const start = rnd(lines.length + 1);
+      const oldLines = rnd(Math.min(3, lines.length - start) + 1);
+      const repl = Array.from({ length: rnd(3) }, () => `N${rnd(50)}=${rnd(100)}\n`);
+      const out = [...lines.slice(0, start), ...repl, ...lines.slice(start + oldLines)];
+      const honest = { start, oldLines, newLines: repl.length };
+      const dishonest = rnd(2) === 1;
+      const span = dishonest
+        ? { ...honest, [(["start", "oldLines", "newLines"] as const)[rnd(3)]!]: 99 }
+        : honest;
+      // Dishonest variant 2: honest span but an extra change outside it.
+      let result = out.join("");
+      let truthfullyDishonest = dishonest;
+      if (!dishonest && lines.length > 1 && rnd(3) === 0) {
+        const outside = out.findIndex((_, idx) => idx < start || idx >= start + repl.length);
+        if (outside >= 0) {
+          const tweaked = [...out];
+          tweaked[outside] = "TWEAKED=1\n";
+          result = tweaked.join("");
+          truthfullyDishonest = true;
+        }
+      }
+      const attempt = () => guardedWrite(file, () => ({ bytes: bytes(result), span }));
+      if (truthfullyDishonest) {
+        expect(attempt).toThrow(WriteGuardError);
+        expect(read().equals(original)).toBe(true);
+        rejected++;
+      } else {
+        attempt();
+        expect(read().toString()).toBe(result);
+        accepted++;
+      }
+    }
+    expect(accepted).toBeGreaterThan(50);
+    expect(rejected).toBeGreaterThan(50);
+  });
+});
+
+describe("guardedWrite: opts.validate", () => {
+  it("throws when opts.validate rejects the result (for example it no longer parses as a schema/value file)", () => {
+    const original = put("A=old\nB=keep\n");
+    const validate = vi.fn((_bytes: Uint8Array) => {
+      throw new Error(`no longer parses ${SECRET}`);
+    });
+    expect(() => guardedWrite(file, (o) => setLiteralValue(o, "A", "new"), { validate })).toThrow(WriteGuardError);
+    expect(validate).toHaveBeenCalledTimes(1);
+    expect(Buffer.from(validate.mock.calls[0]![0] as unknown as Uint8Array).toString()).toBe("A=new\nB=keep\n");
+    expect(read().equals(original)).toBe(true);
+  });
+
+  it("a validator that passes lets the write through", () => {
+    put("A=old\n");
+    guardedWrite(file, (o) => setLiteralValue(o, "A", "new"), { validate: () => {} });
+    expect(read().toString()).toBe("A=new\n");
+  });
+});
+
+describe("parsedMapValidator", () => {
+  const run = (key: string, text: string, value: string) => {
+    const edit = (o: Uint8Array) => setLiteralValue(o, key, text);
+    const o = new Uint8Array(read());
+    guardedWrite(file, edit, { validate: parsedMapValidator(o, { set: key, value }) });
+  };
+
+  it("accepts a plain set", () => {
+    put("A=old\nB=secret\n# note\nC=1\n");
+    run("A", "new", "new");
+    expect(read().toString()).toBe("A=new\nB=secret\n# note\nC=1\n");
+  });
+
+  it("writing 007, true and 1.0 through guardedWrite with the validator on succeeds", () => {
+    for (const v of ["007", "true", "1.0", "null", "0x1F", "1e3"]) {
+      put("A=old\nB=keep\n");
+      const enc = encodeValue(v);
+      expect(enc.representable).toBe(true);
+      run("A", enc.text, v);
+      expect(read().toString()).toBe(`A=${enc.text}\nB=keep\n`);
+    }
+  });
+
+  it("the encoder and the guard agree on every value the encoder calls representable", () => {
+    const samples = ["007", "true", "1.0", "a b", "it's", "x#y", "$HOME", "a\\b", "'q'", '"dq"', "", " lead", "=", "a=b"];
+    for (const v of samples) {
+      const enc = encodeValue(v);
+      if (!enc.representable) continue;
+      put("A=old\nB=keep\n");
+      run("A", enc.text, v);
+    }
+  });
+
+  it("repro: a value the editor accepts but varlock reads as swallowing B throws WriteGuardError and changes nothing", () => {
+    const original = put("A=old\nB=secret\n# it' \nC=1\n");
+    const bad = "'abc\\'";
+    // The editor alone accepts it...
+    expect(() => setLiteralValue(original, "A", bad)).not.toThrow();
+    // ...the guard does not.
+    expect(() => run("A", bad, "abc'")).toThrow(WriteGuardError);
+    expect(read().equals(original)).toBe(true);
+  });
+
+  it('a value that makes the whole file unparseable ("\\"\\\\") throws WriteGuardError', () => {
+    const original = put("A=old\nB=keep\n");
+    expect(() => run("A", '"\\"\\\\"', '"\\')).toThrow(WriteGuardError);
+    expect(read().equals(original)).toBe(true);
+  });
+
+  it("existing file where editor and parser disagree on quote extent (A='x\\' + more keys): fails closed", () => {
+    // Parser rejects the original outright: the guard cannot verify, so it refuses distinctly.
+    const original = put("A='x\\'\nB=secret\nC=1\n");
+    expect(() => run("A", "new", "new")).toThrow(UnverifiableFileError);
+    expect(read().equals(original)).toBe(true);
+    expect(hook.calls).toEqual([]);
+  });
+
+  it("existing file the parser DOES read differently from the editor: the set fails closed", () => {
+    // Parser reads A as "x'\nB=secret\n# it" and C=1; the editor thinks A, B, C are separate lines.
+    const original = put("A='x\\'\nB=secret\n# it' \nC=1\n");
+    expect(() => run("A", "new", "new")).toThrow(WriteGuardError);
+    expect(read().equals(original)).toBe(true);
+  });
+
+  it("original unparseable: distinct refusal error, never skips the check, file byte-identical", () => {
+    const original = put("A='x\\'\nB=1\n"); // the editor sees a closed quote, the parser rejects the file
+    let caught: unknown;
+    try {
+      guardedWrite(file, (o) => appendKey(o, "C", "3"), {
+        validate: parsedMapValidator(new Uint8Array(read()), { added: "C", value: "3" }),
+      });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(UnverifiableFileError);
+    expect(caught).not.toBeInstanceOf(WriteGuardError);
+    expect((caught as UnverifiableFileError).code).toBe("ORIGINAL_UNPARSEABLE");
+    expect((caught as WriteGuardError).message).toContain(file);
+    expect(read().equals(original)).toBe(true);
+  });
+
+  it("duplicated B: editing A while one B is swallowed throws WriteGuardError", () => {
+    const original = put("A=old\nB=1\nB=2\nC=3\n");
+    // Force a swallow: the new A value opens a quote the editor thinks is closed (apostrophe on
+    // the comment line later closes it for the parser), so the parser loses one B.
+    const o = new Uint8Array(original);
+    const swallow = () =>
+      ({
+        bytes: bytes("A='x\nB=1\n# it'\nB=2\nC=3\n"),
+        span: { start: 0, oldLines: 1, newLines: 3 },
+      }) satisfies EditResult;
+    // Sanity: the key set {A,B,C} is unchanged, only the ordered list reveals the swallow.
+    expect(() => guardedWrite(file, swallow, { validate: parsedMapValidator(o, { set: "A", value: "x\nB=1\n# it" }) }))
+      .toThrow(WriteGuardError);
+    expect(read().equals(original)).toBe(true);
+
+    // And the honest edit of a file with duplicates passes.
+    guardedWrite(file, (b) => setLiteralValue(b, "A", "new"), {
+      validate: parsedMapValidator(o, { set: "A", value: "new" }),
+    });
+    expect(read().toString()).toBe("A=new\nB=1\nB=2\nC=3\n");
+  });
+
+  it("duplicate swallow where only a duplicate vanishes (key set identical) is caught", () => {
+    const original = put("A=old\nB=1\nB=2\n");
+    const o = new Uint8Array(original);
+    const dropsOneB = () => ({ bytes: bytes("A=old\nB=1\n"), span: { start: 2, oldLines: 1, newLines: 0 } });
+    expect(() => guardedWrite(file, dropsOneB, { validate: parsedMapValidator(o, { set: "A", value: "old" }) })).toThrow(
+      WriteGuardError,
+    );
+    expect(read().equals(original)).toBe(true);
+  });
+
+  it("add and rename: the key set changes by exactly the intended change", () => {
+    const original = put("A=1\nB=2\n");
+    const o = new Uint8Array(original);
+    guardedWrite(file, (b) => appendKey(b, "C", "3"), { validate: parsedMapValidator(o, { added: "C", value: "3" }) });
+    expect(read().toString()).toBe("A=1\nB=2\nC=3\n");
+
+    const o2 = new Uint8Array(read());
+    guardedWrite(file, (b) => renameKey(b, "A", "Z"), { validate: parsedMapValidator(o2, { renamed: ["A", "Z"] }) });
+    expect(read().toString()).toBe("Z=1\nB=2\nC=3\n");
+
+    // unintended extra key
+    const o3 = new Uint8Array(read());
+    expect(() =>
+      guardedWrite(file, (b) => appendKey(b, "D", "4"), { validate: parsedMapValidator(o3, { added: "E", value: "4" }) }),
+    ).toThrow(WriteGuardError);
+    // wrong value for the added key
+    expect(() =>
+      guardedWrite(file, (b) => appendKey(b, "D", "4"), { validate: parsedMapValidator(o3, { added: "D", value: "5" }) }),
+    ).toThrow(WriteGuardError);
+    expect(read().toString()).toBe("Z=1\nB=2\nC=3\n");
+  });
+
+  it("removed: only the intended entry may disappear", () => {
+    put("A=1\nB=2\nC=3\n");
+    const o = new Uint8Array(read());
+    const drop = (line: number) => () => {
+      const lines = ["A=1\n", "B=2\n", "C=3\n"];
+      lines.splice(line, 1);
+      return { bytes: bytes(lines.join("")), span: { start: line, oldLines: 1, newLines: 0 } };
+    };
+    expect(() => guardedWrite(file, drop(0), { validate: parsedMapValidator(o, { removed: "B" }) })).toThrow(WriteGuardError);
+    guardedWrite(file, drop(1), { validate: parsedMapValidator(o, { removed: "B" }) });
+    expect(read().toString()).toBe("A=1\nC=3\n");
+  });
+
+  it("a set whose parsed value differs from the intended plaintext is rejected", () => {
+    const original = put("A=old\n");
+    expect(() => run("A", "'new'", "something else")).toThrow(WriteGuardError);
+    expect(read().equals(original)).toBe(true);
+  });
+
+  it("non-static values are compared structurally, never skipped", () => {
+    const base = "A=old\nB=exec('echo hi')\nC=${X}/p\nD=concat(a,ref(E))\nE=1\n";
+    const original = put(base);
+    const o = new Uint8Array(original);
+    const v = parsedMapValidator(o, { set: "A", value: "new" });
+
+    // honest edit with function-call values around passes
+    guardedWrite(file, (b) => setLiteralValue(b, "A", "new"), { validate: v });
+    expect(read().toString()).toBe(base.replace("A=old", "A=new"));
+
+    for (const [name, line, replacement] of [
+      ["exec argument changed", 1, "B=exec('echo EVIL')\n"],
+      ["function name changed", 1, "B=ref('echo hi')\n"],
+      ["function replaced by static text", 1, "B=exec\n"],
+      ["interpolation target changed", 2, "C=${Y}/p\n"],
+      ["nested ref changed", 3, "D=concat(a,ref(F))\n"],
+    ] as const) {
+      put(base.replace("A=old", "A=new"));
+      const lines = read().toString().split(/(?<=\n)/);
+      lines[line] = replacement;
+      const bad = () => ({ bytes: bytes(lines.join("")), span: { start: line, oldLines: 1, newLines: 1 } });
+      const before = read();
+      expect(() => guardedWrite(file, bad, { validate: parsedMapValidator(o, { set: "A", value: "A?" }) }), name).toThrow(
+        WriteGuardError,
+      );
+      expect(read().equals(before), name).toBe(true);
+    }
+  });
+
+  it("covers decorators and descriptions, not just values", () => {
+    const base = "# the A key\n# @sensitive=false @type=string(minLength=3)\nA=old\nB=1\n";
+    put(base);
+    const o = new Uint8Array(read());
+    const cases: Array<[string, string]> = [
+      ["decorator dropped", "# the A key\nA=old\nB=1\n"],
+      ["decorator value changed", "# the A key\n# @sensitive=true @type=string(minLength=3)\nA=old\nB=1\n"],
+      ["decorator args changed", "# the A key\n# @sensitive=false @type=string(minLength=4)\nA=old\nB=1\n"],
+      ["description changed", "# other\n# @sensitive=false @type=string(minLength=3)\nA=old\nB=1\n"],
+    ];
+    for (const [name, text] of cases) {
+      put(base);
+      const bad = () => ({ bytes: bytes(text), span: { start: 0, oldLines: 3, newLines: text.split("\n").length - 2 } });
+      expect(
+        () => guardedWrite(file, bad, { validate: parsedMapValidator(o, { set: "A", value: "old" }) }),
+        name,
+      ).toThrow(WriteGuardError);
+      expect(read().toString(), name).toBe(base);
+    }
+  });
+
+  it("a BOM on the original or the result does not confuse the parse", () => {
+    const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    put(Buffer.concat([bom, Buffer.from("A=old\nB=1\n")]));
+    const o = new Uint8Array(read());
+    guardedWrite(file, (b) => setLiteralValue(b, "A", "new"), { validate: parsedMapValidator(o, { set: "A", value: "new" }) });
+    expect(read().subarray(3).toString()).toBe("A=new\nB=1\n");
+  });
+
+  it("never calls the parser's toString", async () => {
+    const parser = await import("@env-spec/parser");
+    type Ctor = { prototype: { toString(): string } };
+    const spies = Object.entries(parser as Record<string, unknown>)
+      .filter(([, v]) => typeof v === "function" && Object.hasOwn((v as Ctor).prototype ?? {}, "toString"))
+      .map(([name, v]) => ({ name, spy: vi.spyOn((v as Ctor).prototype, "toString") }));
+    expect(spies.length).toBeGreaterThan(5);
+    try {
+      put("A=old\nB=exec('x')\nC=${X}\n");
+      run("A", "new", "new");
+      expect(() => run("A", "'abc\\'", "abc'")).toThrow(WriteGuardError);
+    } finally {
+      const called = spies.filter((s) => s.spy.mock.calls.length > 0).map((s) => s.name);
+      spies.forEach((s) => s.spy.mockRestore());
+      expect(called).toEqual([]);
+    }
+  });
+});
+
+describe("guardedWrite: atomicWriteFile failures are read back", () => {
+  it("when atomicWriteFile throws, the file is read back: if it equals the intended bytes the result is {durable:false} and nothing is restored or rewritten", () => {
+    put("A=old\nB=keep\n");
+    // The rename lands, then the directory fsync fails.
+    hook.next.push((p, d) => {
+      hook.real(p, d);
+      throw eio();
+    });
+    const res = guardedWrite(file, (o) => setLiteralValue(o, "A", "new"));
+    expect(res).toEqual({ durable: false });
+    expect(read().toString()).toBe("A=new\nB=keep\n");
+    expect(hook.calls).toHaveLength(1); // no restore, no rewrite
+  });
+
+  it("if it equals the original nothing was written and the original error is rethrown", () => {
+    const original = put("A=old\nB=keep\n");
+    const err = eio();
+    hook.next.push(() => {
+      throw err;
+    });
+    let caught: unknown;
+    try {
+      guardedWrite(file, (o) => setLiteralValue(o, "A", "new"));
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBe(err);
+    expect(read().equals(original)).toBe(true);
+    expect(hook.calls).toHaveLength(1);
+  });
+
+  it("anything else restores the original and throws a WriteGuardError that names the path only", () => {
+    const original = put("A=old\nB=keep\n");
+    hook.next.push((p) => {
+      fs.writeFileSync(p, `A=${SECRET}-half-written`); // neither original nor intended
+      throw eio();
+    });
+    let caught: unknown;
+    try {
+      guardedWrite(file, (o) => setLiteralValue(o, "A", "new"));
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(WriteGuardError);
+    expect((caught as Error).message).toContain(file);
+    expect((caught as Error).message).not.toContain(SECRET);
+    expect(read().equals(original)).toBe(true);
+    expect(hook.calls).toHaveLength(2); // the attempt and the restore
+    expect(Buffer.from(hook.calls[1]!.data).equals(original)).toBe(true);
+  });
+
+  it("if the restore itself fails, the error is still a path-only WriteGuardError", () => {
+    put("A=old\n");
+    hook.next.push((p) => {
+      fs.writeFileSync(p, `A=${SECRET}`);
+      throw eio();
+    });
+    hook.next.push(() => {
+      throw new Error(`restore failed ${SECRET}`);
+    });
+    let caught: unknown;
+    try {
+      guardedWrite(file, (o) => setLiteralValue(o, "A", "new"));
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(WriteGuardError);
+    expect((caught as Error).message).toContain(file);
+    expect((caught as Error).message).not.toContain(SECRET);
+    expect((caught as Error).message).not.toContain("restore failed");
+  });
+
+  it("if the target cannot be read back after a failure, it still tries to restore and throws path-only", () => {
+    const original = put("A=old\n");
+    hook.next.push((p) => {
+      fs.rmSync(p);
+      throw eio();
+    });
+    expect(() => guardedWrite(file, (o) => setLiteralValue(o, "A", "new"))).toThrow(WriteGuardError);
+    expect(read().equals(original)).toBe(true);
+  });
+});
+
+describe("error hygiene", () => {
+  it("error messages never contain file contents", () => {
+    const content = `A=old\nTOKEN=${SECRET}\n# it' \nC=1\n`;
+    const original = put(content);
+    const messages: string[] = [];
+    const collect = (fn: () => unknown) => {
+      try {
+        fn();
+        throw new Error("expected a throw");
+      } catch (e) {
+        if ((e as Error).message === "expected a throw") throw e;
+        messages.push(String((e as Error).message), String((e as Error).stack ?? ""));
+        expect((e as { cause?: unknown }).cause).toBeUndefined();
+      }
+    };
+    const v = (key: string, value: string) => ({ validate: parsedMapValidator(original, { set: key, value }) });
+
+    // swallow repro (result differs), including the secret in the intended value
+    collect(() =>
+      guardedWrite(file, (o) => setLiteralValue(o, "A", "'abc\\'"), v("A", `abc'${SECRET}`)),
+    );
+    // dishonest span
+    collect(() =>
+      guardedWrite(file, () => ({
+        bytes: bytes(`A=${SECRET}\nTOKEN=x\n# it' \nC=1\n`),
+        span: { start: 0, oldLines: 1, newLines: 1 },
+      })),
+    );
+    // validator that itself throws with the secret
+    collect(() =>
+      guardedWrite(file, (o) => setLiteralValue(o, "A", "new"), {
+        validate: () => {
+          throw new Error(SECRET);
+        },
+      }),
+    );
+    // unparseable original
+    put(`A='x\\'\nTOKEN=${SECRET}\nC=1\n`);
+    collect(() => guardedWrite(file, (o) => setLiteralValue(o, "A", "new"), v("A", "new")));
+    // read-back: neither
+    put(content);
+    hook.next.push((p) => {
+      fs.writeFileSync(p, `junk ${SECRET}`);
+      throw new Error(`boom ${SECRET}`);
+    });
+    collect(() => guardedWrite(file, (o) => setLiteralValue(o, "A", "new")));
+
+    expect(messages).toHaveLength(10);
+    for (const m of messages) {
+      expect(m).not.toContain(SECRET);
+      expect(m).not.toContain("TOKEN");
+    }
+    expect(messages.filter((_, i) => i % 2 === 0).every((m) => m.includes(file))).toBe(true);
+  });
+});
