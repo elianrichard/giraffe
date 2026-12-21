@@ -339,7 +339,7 @@ export function listEnvWithNotes(project: Project): { entries: EnvEntry[]; notes
   for (const key of effective.keys()) {
     if (declared.has(key) || seen.has(key)) continue;
     seen.add(key);
-    if (unusualName(key)) {
+    if (unusualName(key, effective.get(key))) {
       withheld++;
       continue;
     }
@@ -418,7 +418,8 @@ function rawScan(project: Project, name: string): RawScan | null {
     addValue(v);
     if (wasOpen) continue;
     const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=/.exec(line);
-    if (m) keys.add(m[1]!);
+    // a bare `KEY=` sets no value (it overrides nothing), so it does not count as an assignment here either
+    if (m && stripTrailingComment(v) !== "") keys.add(m[1]!);
     const delim = QUOTES.find((q) => v.startsWith(q));
     if (delim) {
       const rest = v.slice(delim.length);
@@ -431,11 +432,27 @@ function rawScan(project: Project, name: string): RawScan | null {
   return { keys, values };
 }
 
-/** A name that is not a plain identifier, or that looks like a token (a pasted secret the parser read as a key). */
+/**
+ * HEURISTIC, BEST EFFORT: an undeclared name that is really a secret pasted on its own line (`tok==` parses as
+ * key `tok` with value `=`). Pasting a raw token into a value file is user error; this only limits the damage.
+ * A name is withheld (not listed, counted in a note, registered for redaction) when ANY of:
+ *  - it is not a plain identifier (characters outside [A-Za-z0-9_], too long, starts with a digit);
+ *  - its parsed value is exactly `=` (the base64 padding signature);
+ *  - it has no `_`, mixes upper case, lower case and a digit, and is >= 16 characters;
+ *  - it has no `_`, is letters/digits only and >= 32 characters (hex digests, long lower- or upper-only tokens);
+ *  - it is >= 32 characters mixing upper case, lower case and a digit.
+ * Ordinary names (STRIPE_SECRET_KEY, apiBaseUrl, node_env, A1) stay listed.
+ */
 const ORDINARY_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-function unusualName(name: string): boolean {
+function unusualName(name: string, cell?: Cell): boolean {
   if (!ORDINARY_NAME.test(name)) return true;
-  return name.length >= 32 && /[A-Z]/.test(name) && /[a-z]/.test(name) && /\d/.test(name);
+  if (cell?.kind === "static" && cell.text === "=") return true;
+  const mixed = /[A-Z]/.test(name) && /[a-z]/.test(name) && /\d/.test(name);
+  if (!name.includes("_")) {
+    if (mixed && name.length >= 16) return true;
+    if (name.length >= 32) return true;
+  }
+  return name.length >= 32 && mixed;
 }
 
 /**
@@ -466,7 +483,7 @@ export function collectSecrets(project: Project): string[] {
   const marked = new Set(layers.flatMap((l) => [...l.marked]));
   for (const layer of layers) {
     for (const [key, forms] of layer.forms) {
-      if (layer.name !== SCHEMA_NAME && !declaredKeys.has(key) && unusualName(key)) out.add(key); // a pasted token read as a key
+      if (layer.name !== SCHEMA_NAME && !declaredKeys.has(key) && unusualName(key, layer.cells.get(key))) out.add(key); // a pasted token read as a key
       if ((sensitiveByKey.get(key) ?? true) || marked.has(key)) for (const f of forms) out.add(f);
     }
   }

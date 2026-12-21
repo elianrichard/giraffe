@@ -571,3 +571,62 @@ describe("unusual undeclared names (a pasted token parsed as a key)", () => {
     expect(listEnv(p).map((e) => e.key).sort()).toEqual(["A", "A1", "STRIPE_SECRET_KEY", "lowercase_key"]);
   });
 });
+
+describe("token-like undeclared names (best effort)", () => {
+  const MISSED: Array<[string, string]> = [
+    ["22-char base64", "q83vEjRWeJASNFZ4kKvN7w"],
+    ["31-char mixed", "aB3dE5gH7jK9mN1pQ3sT5vX7zC9eF1h"],
+    ["40-char hex starting with a letter", "a3f9c2e17b4d8a60f1c3e5b79d2a4c6e8f0b1d3a"],
+    ["64-char hex starting with a letter", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],
+    ["40-char lower-only", "qwertyuiopasdfghjklzxcvbnmqwertyuiopasdf"],
+    ["40-char upper-only", "QWERTYUIOPASDFGHJKLZXCVBNMQWERTYUIOPASDF"],
+  ];
+  for (const [label, tok] of MISSED) {
+    it(`${label} is withheld from the listing and registered`, () => {
+      const p = project({ ".env.schema": "A=\n", ".env": `A=1\n${tok}==\n` });
+      const { entries, notes } = listEnvWithNotes(p);
+      expect(JSON.stringify({ entries, notes })).not.toContain(tok.slice(0, 10));
+      expect(notes.join(" ")).toContain("1 undeclared entries with unusual names were hidden");
+      expect(redact(`x ${tok} y`, collectSecrets(p))).toBe("x [redacted] y");
+    });
+  }
+
+  for (const [label, tok] of MISSED) {
+    it(`${label} is withheld by its shape alone (value is not the padding signature)`, () => {
+      const p = project({ ".env.schema": "A=\n", ".env": `A=1\n${tok}=value-1\n` });
+      expect(listEnv(p).map((e) => e.key)).toEqual(["A"]);
+    });
+  }
+
+  it("the padding signature (value is exactly =) is withheld whatever the name looks like", () => {
+    const p = project({ ".env.schema": "A=\n", ".env": "A=1\nabcdefghijklmnopqrstu==\n" });
+    const json = JSON.stringify(listEnvWithNotes(p));
+    expect(json).not.toContain("abcdefghij");
+  });
+
+  it("ordinary names are still listed", () => {
+    const names = ["STRIPE_SECRET_KEY", "lowercase_key", "A1", "SOME_VERY_LONG_FEATURE_FLAG_NAME_FOR_X", "APP__NESTED__VALUE", "apiBaseUrl", "port", "debug", "node_env"];
+    const p = project({ ".env.schema": "A=\n", ".env": names.map((n) => `${n}=abc`).join("\n") + "\n" });
+    expect(listEnv(p).map((e) => e.key).filter((k) => k !== "A").sort()).toEqual([...names].sort());
+  });
+
+  it("500 random 16-31 char mixed-case alnum tokens pasted as tok== never appear in the listing", () => {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let seed = 12345;
+    const rnd = () => (seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296;
+    const toks: string[] = [];
+    for (let i = 0; i < 500; i++) {
+      const len = 16 + Math.floor(rnd() * 16);
+      toks.push(Array.from({ length: len }, () => alphabet[Math.floor(rnd() * alphabet.length)]).join(""));
+    }
+    const p = project({ ".env.schema": "A=\n", ".env": "A=1\n" + toks.map((t) => `${t}==`).join("\n") + "\n" });
+    const json = JSON.stringify(listEnvWithNotes(p));
+    for (const t of toks) expect(json.includes(t), t).toBe(false);
+  });
+
+  it("a bare D= that exists only in a broken layer is not reported as set", () => {
+    const p = project({ ".env.schema": "D=\nE=\n", ".env": 'D=\nE=real-value\nBROKEN="unterminated\n' });
+    expect(entry(listEnv(p), "D").masked).toEqual({ state: "unset" });
+    expect(entry(listEnv(p), "E").masked).toEqual({ state: "set" });
+  });
+});
