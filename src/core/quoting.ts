@@ -10,6 +10,10 @@ import { appendKey, findKeyLines, setLiteralValue } from "./line-editor.js";
 export type Consumer = "varlock" | "compose" | "docker-run";
 
 export interface EncodedValue {
+  /**
+   * Text to put after `KEY=`. MUST NOT be written to a file when `representable` is false:
+   * it is for display/warnings only (it can even make the real parser reject the whole file).
+   */
   text: string;
   /** Consumers that read `text` differently from the value (e.g. docker run keeps quotes literally). */
   misreadBy: Consumer[];
@@ -19,22 +23,14 @@ export interface EncodedValue {
 
 const ALL: Consumer[] = ["varlock", "compose", "docker-run"];
 
-interface Form {
-  wrap: (v: string) => string;
-  misreadBy: (v: string) => Consumer[];
-}
-
-const FORMS: Form[] = [
-  { wrap: (v) => v, misreadBy: () => [] },
-  { wrap: (v) => `'${v}'`, misreadBy: () => ["docker-run"] },
-  {
-    wrap: (v) => `"${v.replaceAll('"', '\\"')}"`,
-    misreadBy: (v) => (/[\\$]/.test(v) ? ["compose", "docker-run"] : ["docker-run"]),
-  },
-  { wrap: (v) => `\`${v}\``, misreadBy: () => ["compose", "docker-run"] },
+/** Candidate forms in order of preference. Only plain and single-quoted values are ever written. */
+const FORMS: { wrap: (v: string) => string; misreadBy: Consumer[] }[] = [
+  { wrap: (v) => v, misreadBy: [] },
+  { wrap: (v) => `'${v}'`, misreadBy: ["docker-run"] },
 ];
 
-const needsQuotes = (v: string): boolean => /[\s#"]/.test(v) || /^['`]/.test(v);
+// `$` is always quoted: compose interpolates it in plain and double-quoted values ($$, ${, \$a ...).
+const needsQuotes = (v: string): boolean => /[\s#"$]/.test(v) || /^['`]/.test(v);
 
 /** What varlock's parser reads for K, or null when it errors, swallows/changes keys, or yields a non-static value. */
 function parserReads(text: string): string | null {
@@ -72,11 +68,10 @@ export function encodeValue(value: string): EncodedValue {
   // Docker parity wants single quotes, which cannot hold a `'`: no parity-safe form exists.
   if (value.includes("'") && needsQuotes(value)) return fallback;
 
-  const quoted = needsQuotes(value) || value.includes("#");
-  for (const form of quoted ? FORMS.slice(1) : FORMS) {
+  for (const form of needsQuotes(value) ? FORMS.slice(1) : FORMS) {
     const text = form.wrap(value);
     if (parserReads(text) === value && editorAccepts(text)) {
-      return { text, misreadBy: form.misreadBy(value), representable: true };
+      return { text, misreadBy: [...form.misreadBy], representable: true };
     }
   }
   return fallback;

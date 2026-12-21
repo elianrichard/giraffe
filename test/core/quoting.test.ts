@@ -67,7 +67,7 @@ describe("encodeValue", () => {
   it("value with a newline is representable false", () => {
     const r = encodeValue("a\nb");
     expect(r.representable).toBe(false);
-    expect(r.misreadBy.length).toBeGreaterThan(0);
+    expect([...r.misreadBy].sort()).toEqual(["compose", "docker-run", "varlock"]);
   });
 
   it("a value containing # is always quoted", () => {
@@ -78,13 +78,30 @@ describe("encodeValue", () => {
   });
 
   it("a value ending in a backslash (for example abc\\) is representable:false unless parsing K=<text> with @env-spec/parser returns exactly the input", () => {
-    for (const v of ["abc\\", "a b\\", "it's\\", "a#\\"]) {
+    expect(encodeValue("abc\\")).toEqual({ text: "abc\\", misreadBy: [], representable: true });
+    for (const v of ["a b\\", "a#\\"]) {
       const r = encodeValue(v);
-      expect(r.representable).toBe(parsedValue(r.text) === v);
+      expect(r.representable, v).toBe(false);
+      expect([...r.misreadBy].sort()).toEqual(["compose", "docker-run", "varlock"]);
     }
-    // plain abc\ does round-trip, so it is representable; a quoted trailing backslash is not
-    expect(encodeValue("abc\\").representable).toBe(true);
-    expect(encodeValue("a#\\").representable).toBe(false);
+  });
+
+  it.each(["$", "$$", "a$", "\\$a", "${", "$1"])("dollar value %s is single-quoted, round-trips and is accepted by the editor", (v) => {
+    const r = encodeValue(v);
+    expect(r).toEqual({ text: `'${v}'`, misreadBy: ["docker-run"], representable: true });
+    expect(parsedValue(r.text)).toBe(v);
+    const set = setLiteralValue(bytes("K=old\nZ=1\n"), "K", r.text);
+    expect(str(set.bytes)).toBe(`K='${v}'\nZ=1\n`);
+    expect(findKeyLines(set.bytes, "Z")).toEqual([2]);
+  });
+
+  it("the unrepresentable fallback never throws, and a quote plus two backslashes is unrepresentable", () => {
+    for (const v of ['"\\\\', "a\nb", "a b\\", `it's a "test"`]) {
+      expect(() => encodeValue(v)).not.toThrow();
+    }
+    const r = encodeValue('"\\\\');
+    expect(r.representable).toBe(false);
+    expect([...r.misreadBy].sort()).toEqual(["compose", "docker-run", "varlock"]);
   });
 
   it("representable is true only when a round trip through @env-spec/parser (read-only) returns exactly the input value", () => {
@@ -99,7 +116,7 @@ describe("encodeValue", () => {
     for (const v of TRICKY) {
       const r = encodeValue(v);
       if (r.representable) expect(parsedValue(r.text)).toBe(v);
-      else expect(r.misreadBy.length).toBeGreaterThan(0);
+      else expect([...r.misreadBy].sort()).toEqual(["compose", "docker-run", "varlock"]);
     }
   });
 
