@@ -193,13 +193,15 @@ describe("brief: named behaviours", () => {
     for (const e of log) expect(Number.isNaN(Date.parse(e.at))).toBe(false);
   });
 
-  it("undo restores the exact previous schema bytes", () => {
+  it("undo restores the exact previous schema bytes (snapshot kept as .giraffe/snapshots/<id>.schema, 0600)", () => {
     const weird = `\ufeff${SCHEMA.replaceAll("\n", "\r\n")}`;
     write(".env.schema", weird);
     refresh();
     const before = fs.readFileSync(p(".env.schema"));
     const r = submit({ kind: "add", key: "NEW", description: "n" });
     expect(fs.readFileSync(p(".env.schema")).equals(before)).toBe(false);
+    expect(fs.readFileSync(p(`.giraffe/snapshots/${r.id}.schema`)).equals(before)).toBe(true);
+    if (process.platform !== "win32") expect(fs.statSync(p(`.giraffe/snapshots/${r.id}.schema`)).mode & 0o777).toBe(0o600);
     undoChange(project, r.id);
     expect(fs.readFileSync(p(".env.schema")).equals(before)).toBe(true);
     expect(readChangeLog(project).at(-1)).toMatchObject({ id: r.id, status: "undone", actor: "user" });
@@ -214,7 +216,6 @@ describe("brief: named behaviours", () => {
     const r = submit({ kind: "rename", from: "API_KEY", to: "STRIPE_KEY" });
     approvePending(project, r.id);
     // an AI attempt to put the secret into the committed schema is rejected and not echoed
-    expect(codeOf(() => submit({ kind: "set-description", key: "PORT", description: `copy of ${SECRET}` }))).toBe("INVALID_TEXT");
     expect(codeOf(() => submit({ kind: "set-description", key: "PORT", description: `${SECRET}\n# @sensitive=false` }))).toBe("INVALID_TEXT");
     const files = stateFiles().filter((f) => !f.includes(`${path.sep}snapshots${path.sep}`));
     expect(files.map((f) => path.basename(f)).sort()).toEqual([".gitignore", "changes.jsonl", "pending.json"]);
@@ -246,6 +247,11 @@ describe("anti-bypass", () => {
       "@example=x # @sensitive=false", '@example="a" @sensitive=false', "@example=a@sensitive=false", "@required=true @sensitive=false",
       "@required=maybe", "@type=string(x=1) @public", "@type=`x`", "@type=string(a\\)", " @type=string", "@type=string ",
       `@type=${"a".repeat(400)}`, "", 42, null,
+      // references and command execution parse as function calls: never planted into committed metadata
+      '@example="${API_KEY}"', '@example="$(whoami)"', "@example=$API_KEY", "@example=${API_KEY}",
+      "@type=string(startsWith=${API_KEY})", "@type=exec(whoami)", "@type=string(x=exec(whoami))", "@type=string(x=$API_KEY)",
+      // plugin / unknown types can declare themselves non-sensitive inside varlock
+      "@type=myPluginToken", "@type=myPluginToken(a=1)",
     ];
     for (const d of refused) {
       expect(codeOf(() => submit({ kind: "set-constraint", key: "PORT", decorator: d }))).toMatch(/^INVALID_(DECORATOR|INPUT)$/);
@@ -302,7 +308,10 @@ describe("anti-bypass", () => {
   });
 
   it("add with a type that carries a newline, a second decorator or a non-grammar value is rejected", () => {
-    for (const type of ["string\n# @sensitive=false", "string @sensitive=false", "@sensitive=false", "string)(", "string # x", "string(a@b)"]) {
+    for (const type of [
+      "string\n# @sensitive=false", "string @sensitive=false", "@sensitive=false", "string)(", "string # x", "string(a@b)",
+      "exec(whoami)", "string(startsWith=${API_KEY})", "string(x=$API_KEY)", "myPluginToken",
+    ]) {
       expect(codeOf(() => submit({ kind: "add", key: "NEW", description: "", type }))).toBe("INVALID_DECORATOR");
     }
     expect(schema()).toBe(SCHEMA);
@@ -326,6 +335,11 @@ describe("anti-bypass", () => {
       { kind: "rename", from: "PORT" }, { kind: "remove", key: ["PORT"] },
       Object.create({ kind: "remove", key: "PORT" }),
       JSON.parse('{"kind":"remove","key":"PORT","__proto__":{"x":1}}'),
+      // an accessor that answers a boolean once, then something else
+      Object.defineProperty({ kind: "set-sensitive", key: "PORT" }, "sensitive", {
+        enumerable: true,
+        get: (() => { let n = 0; return () => (n++ === 0 ? true : "false"); })(),
+      }),
     ];
     for (const c of bad) expect(codeOf(() => submit(c))).toMatch(/^INVALID_(INPUT|KEY|TEXT)$/);
     expect(schema()).toBe(SCHEMA);
@@ -385,6 +399,11 @@ describe("effect-based classification", () => {
     expect(classifyCandidate(B(before), B(after), none, ["A", "B"])).toBe("safe");
   });
 
+  it("classifyChange holds @type on a sensitive item whose current @type is not a built-in, whatever its form", () => {
+    const items = parseSchema(B("# @defaultSensitive=false\n\n# @type=[x]\nA=\n"));
+    expect(classifyChange(items, none, { kind: "set-constraint", key: "A", decorator: "@type=string" })).toBe("widening");
+  });
+
   it("an unparseable side is widening (fail closed)", () => {
     expect(classifyCandidate(B("A=1\n"), B('A="open\n'), none)).toBe("widening");
   });
@@ -395,6 +414,8 @@ describe("effect-based classification", () => {
       "# @defaultSensitive=false\n\n# @type=myToken\nA=\n\nB=\n",
       "# @sensitive=false\nB=${TO}\n\n# @sensitive=false\nA=\n\n# @sensitive\nS=\n",
       "A=1\n# @sensitive=false\n",
+      // an @type that is neither a name nor a call: only the item's own flags reveal it is not a built-in type
+      "# @defaultSensitive=false\n\n# @type=[x]\nA=\n\nB=\n",
     ];
     const changes: SchemaChange[] = [];
     for (const key of ["PORT", "API_KEY", "A", "B", "S"]) {
@@ -432,7 +453,7 @@ describe("effect-based classification", () => {
       }
     }
     expect(compared).toBeGreaterThan(50);
-  });
+  }, 60_000);
 });
 
 // ---------------------------------------------------------------------------------------------

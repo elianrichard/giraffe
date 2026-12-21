@@ -4,7 +4,9 @@
 // protection silently. Defences, in order:
 //   1. parseChange rebuilds a clean change from the input: exact fields and types, key grammar, text that holds no line
 //      break / control / bidi character (text-safety.ts), descriptions that round-trip through the parser, and a
-//      decorator allowlist (@type, @required, @example) with a conservative value grammar. Rejected, never cleaned.
+//      decorator allowlist (@type, @required, @example) whose parsed value must be static (never a reference, exec() or
+//      plugin call; @type only a varlock built-in). Rejected, never cleaned. There is deliberately NO "contains a known
+//      secret" check: its refusal would be an oracle confirming guesses.
 //   2. The edit is byte-level (line-editor.ts) and goes through guardedWrite with an intent that states exactly which
 //      metadata may change; every other item, the root header and detached comment blocks must compare equal.
 //   3. Widening is decided BY EFFECT: the schema loader runs on the candidate bytes and every resolved key is compared
@@ -18,7 +20,12 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import { join } from "node:path";
-import { parseEnvSpecDotEnvFile } from "@env-spec/parser";
+import {
+  ParsedEnvSpecFunctionCall,
+  ParsedEnvSpecKeyValuePair,
+  ParsedEnvSpecStaticValue,
+  parseEnvSpecDotEnvFile,
+} from "@env-spec/parser";
 import { atomicCreateFile, atomicWriteFile } from "./atomic-write.js";
 import { decoratorShape, guardedWrite, parsedMapValidator, UnverifiableFileError, WriteGuardError, type IntendedChange } from "./guarded-write.js";
 import {
@@ -35,7 +42,7 @@ import {
 import { valueShape } from "./parse-compare.js";
 import { resolveAllowedPath, type Project } from "./project.js";
 import { BUILTIN_TYPES, parseSchema, readSchemaDefaults, stripBom, type SchemaItem } from "./schema.js";
-import { collectSecrets, listEnvWithNotes, readValues } from "./status.js";
+import { listEnvWithNotes, readValues } from "./status.js";
 import { isUnsafeText } from "./text-safety.js";
 
 export type SchemaChange =
@@ -119,9 +126,9 @@ const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_KEY = 128;
 const MAX_DESCRIPTION = 500;
 /** Type value: a name, optionally one level of parentheses holding plain option text (no @, #, backslash, backtick, parens). */
-const TYPE_VALUE = /^[A-Za-z][A-Za-z0-9_-]{0,63}(?:\([A-Za-z0-9_=,.:/ "'+*?^$[\]{}|~%&;!<>-]{0,200}\))?$/;
+const TYPE_VALUE = /^[A-Za-z][A-Za-z0-9_-]{0,63}(?:\([A-Za-z0-9_=,.:/ "'+*?^[\]|~%&;!<>-]{0,200}\))?$/;
 /** Example value: a bare token, or a double-quoted string without `"`, `@`, `#`, backslash or backtick. */
-const EXAMPLE_VALUE = /^(?:[A-Za-z0-9_.:/+%,-]{1,200}|"[A-Za-z0-9_.:/+%, =;!?&*()[\]{}'|~^<>$-]{0,200}")$/;
+const EXAMPLE_VALUE = /^(?:[A-Za-z0-9_.:/+%,-]{1,200}|"[A-Za-z0-9_.:/+%, =;!?&*[\]'|~^<>-]{0,200}")$/;
 const ALLOWED_DECORATOR = /^@(type|required|example)(?:=([\s\S]*))?$/;
 
 const FIELDS: Record<SchemaChange["kind"], { required: string[]; optional: string[] }> = {
@@ -157,7 +164,27 @@ function checkDescription(v: unknown): string {
 function checkType(v: unknown): string {
   if (typeof v !== "string") return fail("INVALID_INPUT");
   if (isUnsafeText(v) || !TYPE_VALUE.test(v)) return fail("INVALID_DECORATOR");
+  checkDecorator(`@type=${v}`);
   return v;
+}
+
+const isStatic = (n: unknown) => n instanceof ParsedEnvSpecStaticValue;
+/** A plain argument: a static value, or `name=static`. Never a call, reference, array or object. */
+const isPlainArg = (n: unknown) => isStatic(n) || (n instanceof ParsedEnvSpecKeyValuePair && isStatic(n.value));
+
+/**
+ * STRUCTURAL check on the parsed decorator value (the grammar is only a first filter): `${X}`, `$X`, `$(cmd)`, `exec()`
+ * and plugin functions all parse as function calls and must never be planted into committed metadata. @example: a static
+ * value. @required: bare or a static boolean. @type: a varlock BUILT-IN type, as a name or a call whose arguments are all
+ * plain (a plugin type may declare itself non-sensitive inside varlock, where giraffe's loader cannot see it).
+ */
+function staticDecoratorValue(name: string, value: unknown): boolean {
+  if (name === "example") return isStatic(value);
+  if (name === "required") return value === undefined || (isStatic(value) && typeof (value as ParsedEnvSpecStaticValue).value === "boolean");
+  if (value instanceof ParsedEnvSpecFunctionCall) {
+    return BUILTIN_TYPES.has(value.name) && (value.data.args.values as unknown[]).every(isPlainArg);
+  }
+  return isStatic(value) && typeof (value as ParsedEnvSpecStaticValue).value === "string" && BUILTIN_TYPES.has((value as ParsedEnvSpecStaticValue).value as string);
 }
 
 function checkDecorator(v: unknown): string {
@@ -178,6 +205,7 @@ function checkDecorator(v: unknown): string {
     const items = parseEnvSpecDotEnvFile(`# ${v}\nX=\n`).configItems;
     const decs = items.length === 1 ? items[0]!.decoratorsArray : [];
     if (decs.length !== 1 || decs[0]!.name !== name || decs[0]!.strayText || items[0]!.description !== "") fail("INVALID_DECORATOR");
+    if (!staticDecoratorValue(name!, decs[0]!.value)) fail("INVALID_DECORATOR");
   } catch (e) {
     if (e instanceof SchemaChangeError) throw e;
     fail("INVALID_DECORATOR");
@@ -191,12 +219,18 @@ export function parseChange(input: unknown): SchemaChange {
   const proto = Object.getPrototypeOf(input);
   if (proto !== Object.prototype && proto !== null) return fail("INVALID_INPUT");
   if (Object.getOwnPropertySymbols(input).length > 0) return fail("INVALID_INPUT");
-  const o = input as Record<string, unknown>;
+  // Copy DATA properties once: an accessor could pass a typeof check and return something else on the next read.
+  const o: Record<string, unknown> = Object.create(null);
+  for (const n of Object.getOwnPropertyNames(input)) {
+    const d = Object.getOwnPropertyDescriptor(input, n);
+    if (!d || !("value" in d)) return fail("INVALID_INPUT");
+    o[n] = d.value;
+  }
   const own = (k: string) => Object.prototype.hasOwnProperty.call(o, k);
   const kind = own("kind") ? o.kind : undefined;
   if (typeof kind !== "string" || !Object.prototype.hasOwnProperty.call(FIELDS, kind)) return fail("INVALID_INPUT");
   const spec = FIELDS[kind as SchemaChange["kind"]];
-  const names = Object.getOwnPropertyNames(o);
+  const names = Object.keys(o);
   if (names.some((n) => n !== "kind" && !spec.required.includes(n) && !spec.optional.includes(n))) return fail("INVALID_INPUT");
   if (spec.required.some((n) => !own(n))) return fail("INVALID_INPUT");
   switch (kind as SchemaChange["kind"]) {
@@ -225,18 +259,6 @@ export function parseChange(input: unknown): SchemaChange {
   }
 }
 
-/** Text from the AI that contains a known secret value is refused (the schema is committed). Whole-secret match only: no oracle on prefixes. */
-function assertNoSecrets(project: Project, c: SchemaChange): void {
-  const texts = [
-    "description" in c ? c.description : "",
-    c.kind === "add" ? (c.type ?? "") : "",
-    c.kind === "set-constraint" ? c.decorator : "",
-  ].filter((t) => t !== "");
-  if (texts.length === 0) return;
-  const secrets = collectSecrets(project).filter((s) => s.length >= 8);
-  for (const t of texts) if (secrets.some((s) => t.includes(s))) fail("INVALID_TEXT");
-}
-
 // ---------------------------------------------------------------------------------------------
 // Classification
 
@@ -256,9 +278,8 @@ const decoratorName = (decorator: string) => /^@([A-Za-z]+)/.exec(decorator)?.[1
  *  - set-description: descriptions cannot change sensitivity (decorator text is rejected by parseChange).
  *  - set-sensitive: false is always widening here; true only tightens.
  *  - set-constraint: widening here on a secret key with a value, on a key missing from `items`, and for @type on a secret key
- *    whose current type is not a built-in name (replacing a plugin type could let the header default reach it). A sensitive
- *    item with no recognised type that still has an odd `@type` (neither a name nor a call) is the one case only the effect
- *    check sees; it is held because the two are OR-ed.
+ *    whose current `@type` is not a built-in in any form (`customType`: replacing it could let the header default reach the
+ *    item). New types are built-ins only (parseChange), so a set-constraint can never introduce a plugin type.
  */
 export function classifyChange(items: SchemaItem[], keysWithValue: Set<string>, c: SchemaChange): "safe" | "widening" {
   const item = (k: string) => items.find((i) => i.key === k);
@@ -283,7 +304,7 @@ export function classifyChange(items: SchemaItem[], keysWithValue: Set<string>, 
       const it = item(c.key);
       if (!it) return "widening";
       if (keysWithValue.has(c.key) && sensitive(c.key)) return "widening";
-      if (decoratorName(c.decorator) === "type" && sensitive(c.key) && it.type !== undefined && !BUILTIN_TYPES.has(it.type)) {
+      if (decoratorName(c.decorator) === "type" && sensitive(c.key) && items.some((i) => i.key === c.key && i.customType)) {
         return "widening";
       }
       return "safe";
@@ -850,7 +871,7 @@ function renameTransaction(paths: string[], from: string, to: string, last: () =
 function snapshotPaths(dir: string, id: string): { before: string; after: string } {
   const snaps = join(dir, "snapshots");
   ensureDir(snaps);
-  return { before: stateFile(snaps, `${id}.before`), after: stateFile(snaps, `${id}.after`) };
+  return { before: stateFile(snaps, `${id}.schema`), after: stateFile(snaps, `${id}.after`) };
 }
 
 /** Write `next` over the schema through the guard, requiring that it still holds `expected`. */
@@ -931,7 +952,6 @@ function logRejectedInput(project: Project, input: unknown, code: SchemaChangeCo
 function prepare(project: Project, c: SchemaChange) {
   const { path, bytes } = readSchemaBytes(project);
   const items = parseSchema(bytes);
-  assertNoSecrets(project, c);
   const plan = planChange(bytes, c);
   if (c.kind === "rename") planValueRenames(project, c.from, c.to); // refuse early (KEY_EXISTS in a value file, ambiguity)
   const kv = keysWithValueOf(project, [...items.map((i) => i.key), ...keysOf(c)]);

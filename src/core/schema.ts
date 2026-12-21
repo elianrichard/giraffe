@@ -34,6 +34,8 @@ export interface SchemaItem {
   managed: boolean;
   /** Decorator names this loader does not recognise (names only, never values). */
   unknownDecorators: string[];
+  /** Present (true) when some `@type` is not a varlock built-in type in any form (a plugin type, or a value that is not a name or call). */
+  customType?: true;
 }
 
 const BOM = [0xef, 0xbb, 0xbf] as const;
@@ -247,6 +249,7 @@ function parseItem(it: ParsedEnvSpecConfigItem, defaultSensitive: boolean): Pars
     unknownDecorators,
   };
   if (type !== undefined) item.type = type;
+  if (!builtinTypes) item.customType = true;
   const example = staticString(named("example").at(-1));
   if (example !== undefined) item.example = example;
   return { item, explicitNonSensitive, sources };
