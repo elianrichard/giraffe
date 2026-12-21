@@ -17,7 +17,7 @@ import {
 import { maskValue, type MaskedValue } from "./mask.js";
 import { staticText } from "./parse-compare.js";
 import { PathNotAllowedError, resolveAllowedPath, type Project } from "./project.js";
-import { loadSchema, stripBom } from "./schema.js";
+import { isBuiltinTypeValue, loadSchema, stripBom } from "./schema.js";
 
 const SCHEMA_NAME = ".env.schema";
 const ENV_NAME = /^[A-Za-z0-9_-]+$/;
@@ -87,6 +87,15 @@ function leaves(node: unknown, out: Set<string>): void {
   }
 }
 
+const PURE_CALLS = new Set(["ref", "concat"]);
+function hasOpaqueCall(node: unknown): boolean {
+  if (node instanceof ParsedEnvSpecFunctionCall) return !PURE_CALLS.has(node.name) || hasOpaqueCall(node.data.args);
+  if (node instanceof ParsedEnvSpecFunctionArgs || node instanceof ParsedEnvSpecArrayLiteral || node instanceof ParsedEnvSpecObjectLiteral) {
+    return node.values.some(hasOpaqueCall);
+  }
+  return node instanceof ParsedEnvSpecKeyValuePair ? hasOpaqueCall(node.value) : false;
+}
+
 function classify(node: unknown): Cell {
   if (node instanceof ParsedEnvSpecStaticValue) return { kind: "static", text: staticText(node) ?? "" };
   return { kind: "managed" };
@@ -126,7 +135,20 @@ function readLayer(project: Project, name: string): Layer {
       const ref = v instanceof ParsedEnvSpecFunctionCall && v.name === "ref" ? v.data.args.values[0] : undefined;
       layer.currentEnv = ref instanceof ParsedEnvSpecStaticValue && typeof ref.value === "string" ? ref.value : null;
     }
+    // A value file can only tighten: its own @defaultSensitive that is not exactly one literal `false` marks
+    // every key it defines (varlock lets the highest-precedence file with a root @defaultSensitive decide).
+    const rootDefaults = file.decoratorsArray.filter((d) => d.name === "defaultSensitive");
+    const tightenAll =
+      name !== SCHEMA_NAME &&
+      rootDefaults.length > 0 &&
+      !(rootDefaults.length === 1 && rootDefaults[0]!.value instanceof ParsedEnvSpecStaticValue && rootDefaults[0]!.value.value === false);
     for (const it of file.configItems) {
+      if (tightenAll) layer.marked.add(it.key);
+      // A custom (non built-in) @type decides sensitivity itself, and the highest layer's type wins in varlock.
+      // (The schema layer is handled item by item in loadSchema, where an explicit @sensitive=false still wins.)
+      if (name !== SCHEMA_NAME && it.decoratorsArray.some((d) => d.name === "type" && !isBuiltinTypeValue(d.value))) layer.marked.add(it.key);
+      // Resolvers such as keychain() and varlock() imply sensitivity in varlock; so do other opaque calls here.
+      if (hasOpaqueCall(it.value)) layer.marked.add(it.key);
       // A bare `KEY=` sets no value (varlock 1.26.0): it must not override a lower layer. `KEY=""` does.
       if (it.value !== undefined) layer.cells.set(it.key, classify(it.value));
       const sens = it.decoratorsArray.filter((d) => d.name === "sensitive");

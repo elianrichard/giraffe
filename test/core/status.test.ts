@@ -684,6 +684,52 @@ describe("header @defaultSensitive=false", () => {
     expect([...collectSecrets(p)]).toContain("value-in-env-12345");
   });
 
+  it("a custom-typed item stays sensitive, in the schema and when only a value file declares the type", () => {
+    const p = project({
+      ".env.schema": HDR + "# @type=opServiceAccountToken\nOP_TOKEN=\n\nVF_TYPED=\n\n# @type=string(startsWith=sk_)\nOK=\n",
+      ".env.local": "OP_TOKEN=ops_secret_token_value_1\nOK=sk_visible\n# @type=customPluginType\nVF_TYPED=typed-secret-value-22\n",
+    });
+    const e = listEnv(p);
+    expect(entry(e, "OP_TOKEN").sensitive).toBe(true);
+    expect(entry(e, "VF_TYPED").sensitive).toBe(true);
+    expect(entry(e, "OK")).toMatchObject({ sensitive: false, valid: true });
+    expect(JSON.stringify(e)).not.toContain("ops_secret_token_value_1");
+    expect(JSON.stringify(e)).not.toContain("typed-secret-value-22");
+    const secrets = [...collectSecrets(p)];
+    expect(secrets).toContain("ops_secret_token_value_1");
+    expect(secrets).toContain("typed-secret-value-22");
+    expect(secrets).not.toContain("sk_visible");
+  });
+
+  it("a value file's @defaultSensitive that is not exactly one literal false tightens its keys", () => {
+    for (const [file, hdr] of [[".env.local", "# @defaultSensitive=true"], [".env", "# @defaultSensitive=inferFromPrefix(PUBLIC_)"], [".env", "# @defaultSensitive"], [".env", "# @defaultSensitive=false\n# @defaultSensitive=false"], [".env", '# @defaultSensitive="false"']] as const) {
+      const p = project({ ".env.schema": HDR + "API_KEY=\n\nOTHER=\n", [file]: `${hdr}\n\nAPI_KEY=sk_live_abcdef123456\n` });
+      const e = listEnv(p);
+      expect(entry(e, "API_KEY").sensitive, hdr).toBe(true);
+      expect(JSON.stringify(e), hdr).not.toContain("sk_live_abcdef123456");
+      expect([...collectSecrets(p)], hdr).toContain("sk_live_abcdef123456");
+      expect(entry(e, "OTHER").sensitive, hdr).toBe(false); // keys that file does not define are untouched
+    }
+  });
+
+  it("a value file's literal @defaultSensitive=false does not loosen a schema that is sensitive", () => {
+    const p = project({ ".env.schema": "API_KEY=\n", ".env.local": "# @defaultSensitive=false\n\nAPI_KEY=sk_live_abcdef123456\n" });
+    expect(entry(listEnv(p), "API_KEY").sensitive).toBe(true);
+  });
+
+  it("a value-file managed cell from a resolver that implies sensitivity is flagged sensitive", () => {
+    const p = project({ ".env.schema": HDR + "A=\n\nB=\n\nC=\n\nD=\n", ".env": 'A=keychain("svc")\nB=varlock("x")\nC=${D}\nD=1\n' });
+    const e = listEnv(p);
+    expect(entry(e, "A")).toMatchObject({ sensitive: true, managed: true });
+    expect(entry(e, "B").sensitive).toBe(true);
+    expect(entry(e, "C").sensitive).toBe(false);
+  });
+
+  it("a schema @proxy item is sensitive under header false", () => {
+    const p = project({ ".env.schema": HDR + "# @proxy\nI=\n", ".env": "I=proxied-secret-9999\n" });
+    expect(entry(listEnv(p), "I").sensitive).toBe(true);
+  });
+
   it("mixed schema: no 5-char window of any sensitive value leaks, non-sensitive values are shown", () => {
     const secrets = ["SENTINEL-abc123XYZ-secret-9876", "another-Sentinel-Zq81-secret", "third-hidden-Value-77aa"];
     const p = project({

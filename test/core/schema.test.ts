@@ -464,6 +464,71 @@ describe("header @defaultSensitive", () => {
   });
 
   it("parseSchema errors carry no content", () => {
-    expect(() => parseSchema(new TextEncoder().encode('A="unterminated sup3r\n'))).toThrow();
+    const secret = "sup3r-s3cret-fragment";
+    let msg = "";
+    try {
+      parseSchema(new TextEncoder().encode(`A="unterminated ${secret}\n`));
+    } catch (e) {
+      msg = (e as Error).message;
+      expect((e as Error).cause).toBeUndefined();
+    }
+    expect(msg).toBe("Failed to parse schema file");
+    expect(msg).not.toContain(secret);
+  });
+
+  describe("data types", () => {
+    const BUILTIN = ["string", "number", "boolean", "simpleObject", "simple-object", "enum", "email", "url", "domain", "ip", "port", "semver", "isoDate", "timeZone", "uuid", "md5", "duration", "array", "record"];
+    it("built-in types, bare or with arguments, get the header default", () => {
+      for (const t of BUILTIN) {
+        expect(sens(H("@defaultSensitive=false") + `# @type=${t}\nK=\n`), t).toBe(false);
+        if (t !== "simple-object") expect(sens(H("@defaultSensitive=false") + `# @type=${t}(x)\nK=\n`), `${t}(x)`).toBe(false);
+      }
+      expect(sens(H("@defaultSensitive=false") + "# @type=string(startsWith=sk_)\nK=\n")).toBe(false);
+      expect(sens(H("@defaultSensitive=false") + "# @type=enum(a, b)\nK=\n")).toBe(false);
+    });
+    it("any other @type stays sensitive: plugin, unknown, near-miss, non-static forms", () => {
+      for (const t of ["opServiceAccountToken", "opToken", "unknownType", "String", "ipAddress", "ref(OTHER)", '"nope"', "forEnv(dev)"]) {
+        expect(sens(H("@defaultSensitive=false") + `# @type=${t}\nK=\n`), t).toBe(true);
+      }
+      const stock = "# @defaultSensitive=false\n# @plugin(@varlock/1password-plugin)\n\n# @type=opServiceAccountToken\nOP_TOKEN=\n";
+      expect(byKey(load(stock), "OP_TOKEN").sensitive).toBe(true);
+      // an explicit @sensitive=false still wins
+      expect(sens(H("@defaultSensitive=false") + "# @sensitive=false @type=opToken\nK=\n")).toBe(false);
+    });
+    it("a managed item whose source has a custom type is sensitive", () => {
+      const items = load(H("@defaultSensitive=false") + "# @type=opToken\nT=\n\nM=${T}\n");
+      expect(byKey(items, "M").sensitive).toBe(true);
+    });
+  });
+
+  describe("misplaced markers", () => {
+    it("a decorator in the header block, or in a detached block, disables the header default", () => {
+      expect(sens("# @defaultSensitive=false\n# @sensitive\n\nK=x\n")).toBe(true);
+      expect(sens("# @defaultSensitive=false @required\n\nK=x\n")).toBe(true);
+      expect(sens("# @defaultSensitive=false\n\n# @sensitive\n\nK=x\n")).toBe(true);
+      expect(sens("# @defaultSensitive=false\n\nK=x\n\n# @sensitive\n\nL=y\n", "K")).toBe(true);
+      for (const d of ["sensitive", "public", "proxy", "required", "optional", "type=string", "example=1", "docs=x", "icon=x", "internal", "dynamic", "static", "tag=x", "placeholder=x", "deprecated"]) {
+        expect(sens(`# @defaultSensitive=false\n# @${d}\n\nK=x\n`), d).toBe(true);
+      }
+    });
+    it("a full stock varlock init header is still honored", () => {
+      const header = [
+        "# This env file uses @env-spec - see https://varlock.dev/env-spec for more info",
+        "#",
+        "# @defaultRequired=infer @defaultSensitive=false",
+        "# @currentEnv=$APP_ENV",
+        "# @generateTypes(lang=ts, path=env.d.ts)",
+        "# @redactLogs @preventLeaks",
+        "# ----------",
+        "",
+      ].join("\n");
+      expect(sens(header + "K=1\n")).toBe(false);
+      expect(readSchemaDefaults(new TextEncoder().encode(header + "K=1\n"))).toEqual({ defaultSensitive: false });
+    });
+  });
+
+  it("@proxy items are sensitive under header false; non-bare @public too", () => {
+    const items = load(H("@defaultSensitive=false") + "# @proxy\nI=x\n\n# @sensitive=false @proxy\nJ=x\n\n# @public=false\nP=x\n\nOK=1\n");
+    expect(["I", "J", "P", "OK"].map((k) => byKey(items, k).sensitive)).toEqual([true, true, true, false]);
   });
 });

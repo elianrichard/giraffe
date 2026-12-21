@@ -105,6 +105,24 @@ interface Parsed {
   sources: Sources;
 }
 
+/** Decorators varlock allows only on an item (verified against varlock 1.26.0). In a header they invalidate the file. */
+const ITEM_ONLY_DECORATORS = new Set([
+  "required", "optional", "sensitive", "public", "internal", "dynamic", "static",
+  "type", "example", "docsUrl", "docs", "tag", "icon", "deprecated", "placeholder", "proxy",
+]);
+
+/** varlock's built-in data types (frozen-boot-keys BaseDataTypes + the deprecated `simple-object` alias). Only these defer to the header default. */
+export const BUILTIN_TYPES: ReadonlySet<string> = new Set([
+  "string", "number", "boolean", "simpleObject", "simple-object", "enum", "email", "url", "domain",
+  "ip", "port", "semver", "isoDate", "timeZone", "uuid", "md5", "duration", "array", "record",
+]);
+
+/** True when a `@type` decorator value names a built-in type (`string` or `string(...)`). Any other form is not. */
+export function isBuiltinTypeValue(v: unknown): boolean {
+  if (v instanceof ParsedEnvSpecFunctionCall) return BUILTIN_TYPES.has(v.name);
+  return v instanceof ParsedEnvSpecStaticValue && typeof v.value === "string" && BUILTIN_TYPES.has(v.value);
+}
+
 /**
  * The schema file's ROOT HEADER default (comment blocks before the first item, separated from it by a
  * blank line; a comment directly above an item belongs to that item). Only a single static boolean
@@ -112,6 +130,10 @@ interface Parsed {
  * `inferFromPrefix(...)`, duplicates) keeps the fail-safe default of sensitive.
  */
 function headerDefaults(file: ParsedEnvSpecFile): { defaultSensitive: boolean } {
+  // varlock rejects a file whose header holds an item-only decorator, or that has a decorator in a detached
+  // comment block. The author's intent (probably a marker like @sensitive) is lost, so stay sensitive.
+  if (file.orphanCommentBlocks.some((b) => b.decoratorsArray.length > 0)) return { defaultSensitive: true };
+  if (file.decoratorsArray.some((d) => ITEM_ONLY_DECORATORS.has(d.name))) return { defaultSensitive: true };
   const decs = file.decoratorsArray.filter((d) => d.name === "defaultSensitive");
   const only = decs.length === 1 ? decs[0] : undefined;
   const literalFalse = only?.value instanceof ParsedEnvSpecStaticValue && only.value.value === false;
@@ -129,8 +151,14 @@ function parseItem(it: ParsedEnvSpecConfigItem, defaultSensitive: boolean): Pars
     sens.length > 0 &&
     sens.every((d) => d.value instanceof ParsedEnvSpecStaticValue && d.value.value === false);
   // The header default only reaches an item that says nothing about sensitivity itself.
-  const noOwnMarker = sens.length === 0 && named("public").length === 0;
-  const explicitNonSensitive = literalFalse || (noOwnMarker && !defaultSensitive);
+  // A data type outside varlock's built-ins (plugin types such as tokens) decides sensitivity itself.
+  const builtinTypes = named("type").every((d) => isBuiltinTypeValue(d.value));
+  const proxied = named("proxy").length > 0;
+  const publicTightens = named("public").some(
+    (d) => !(d.value === undefined || (d.value instanceof ParsedEnvSpecStaticValue && d.value.value === true)),
+  );
+  const noOwnMarker = sens.length === 0 && named("public").length === 0 && !proxied && builtinTypes;
+  const explicitNonSensitive = !proxied && !publicTightens && (literalFalse || (noOwnMarker && !defaultSensitive));
 
   const req = named("required").at(-1);
   const required = req?.value instanceof ParsedEnvSpecStaticValue && req.value.value === true;
