@@ -76,11 +76,21 @@ function allowedRealPath(realRoot: string, name: string): string | undefined {
   }
 }
 
+/**
+ * True for a name varlock may load as a value file: `.env` or `.env.*`, compared CASE-INSENSITIVELY (on macOS/Windows
+ * `.ENV.LOCAL` is `.env.local`), except the schema and `.env.example`. A name that is not exactly one of the load-order
+ * names is listed but never applied, so callers that need certainty fail closed on it.
+ */
+export function isValueFileName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (lower === ".env" || lower.startsWith(".env.")) && !NOT_VALUE_FILES.has(lower);
+}
+
 function listValueFiles(realRoot: string): string[] {
   const names = readdirSync(realRoot, { withFileTypes: true })
-    .filter((d) => (d.isFile() || d.isSymbolicLink()) && (d.name === ".env" || d.name.startsWith(".env.")))
+    .filter((d) => (d.isFile() || d.isSymbolicLink()) && isValueFileName(d.name))
     .map((d) => d.name)
-    .filter((n) => !NOT_VALUE_FILES.has(n.toLowerCase()) && allowedRealPath(realRoot, n) !== undefined);
+    .filter((n) => allowedRealPath(realRoot, n) !== undefined);
   return names.sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
@@ -140,7 +150,7 @@ export function refusedValueFileNames(project: Project): string[] | null {
   try {
     const allowed = new Set(project.valueFiles);
     return readdirSync(project.root, { withFileTypes: true })
-      .filter((d) => (d.name === ".env" || d.name.startsWith(".env.")) && !NOT_VALUE_FILES.has(d.name.toLowerCase()) && !allowed.has(d.name))
+      .filter((d) => isValueFileName(d.name) && !allowed.has(d.name))
       .map((d) => d.name);
   } catch {
     return null;

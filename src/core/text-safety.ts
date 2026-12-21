@@ -19,9 +19,12 @@ export const BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/;
 /**
  * Every control (Cc: C0 except tab, DEL, C1), format character (Cf: bidi marks and overrides, zero-width characters,
  * a BOM mid-string, soft hyphen, tag characters), line/paragraph separator (Zl, Zp), private-use character (Co) and
- * unpaired surrogate (Cs, only reachable as a lone UTF-16 unit): text that displays as something other than it is.
+ * unpaired surrogate (Cs, only reachable as a lone UTF-16 unit), unassigned code point (Cn), default-ignorable code
+ * point (variation selectors, U+034F, U+3164 ...), noncharacter, and U+2800 (braille blank): text that displays as
+ * something other than it is.
  */
-const INVISIBLE = /(?!\t)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cs}]/u;
+const INVISIBLE =
+  /(?!\t)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cs}\p{Cn}\p{Default_Ignorable_Code_Point}\p{Noncharacter_Code_Point}\u2800]/u;
 
 export function hasLineBreak(s: string): boolean {
   return LINE_BREAKS.test(s);

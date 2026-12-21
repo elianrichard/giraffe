@@ -73,10 +73,14 @@ describe("C1: the project is re-discovered under the lock; rename targets inheri
   it("a value file created after findProject still counts (remove held; rename onto the secret name never applied)", () => {
     write(".env.schema", SCHEMA);
     const serverProject = findProject(dir); // snapshot: no value files yet
-    write(".env.local", `STRIPE_KEY=${SECRET}\n`);
+    write(".env.local", `STRIPE_KEY=${SECRET}\nSTRIPE_KEY_2=${SECRET}2\n`);
     expect(outcome({ kind: "remove", key: "STRIPE_KEY" }, serverProject)).toBe("pending");
-    expect(outcome({ kind: "rename", from: "BASE_URL", to: "STRIPE_KEY" }, serverProject)).not.toBe("applied");
+    // STRIPE_KEY is still in the schema (its removal is only pending): visible, so KEY_EXISTS is not an oracle
+    expect(outcome({ kind: "rename", from: "BASE_URL", to: "STRIPE_KEY" }, serverProject)).toBe("KEY_EXISTS");
+    // a name that exists only in the value file created after the snapshot: held
+    expect(outcome({ kind: "rename", from: "BASE_URL", to: "STRIPE_KEY_2" }, serverProject)).toBe("pending");
     expect(entry("STRIPE_KEY")!.sensitive).toBe(true);
+    expect(entry("STRIPE_KEY_2")!.sensitive).toBe(true);
   });
 
   it("after the user removes the secret key, the AI renaming a public key onto its name is held", () => {
@@ -160,20 +164,21 @@ describe("I1: 'secret' includes the layered (value-file) sensitivity", () => {
 describe("I2: decorators are replaced in place; @sensitive/@public order never changes", () => {
   const order = (s: string) => parseEnvSpecDotEnvFile(s).configItems[0]!.decoratorsArray.map((d) => d.name);
 
-  it("set-sensitive true keeps @sensitive before @public", () => {
-    write(".env.schema", "# token\n# @sensitive=false\n# @public\nK=\n");
+  it("a decorator is replaced in place (order kept)", () => {
+    write(".env.schema", "# token\n# @type=string\n# @required\nK=\n");
     refresh();
-    expect(submit({ kind: "set-sensitive", key: "K", sensitive: true }).status).toBe("applied");
-    expect(read(".env.schema")).toBe("# token\n# @sensitive\n# @public\nK=\n");
-    expect(order(read(".env.schema"))).toEqual(["sensitive", "public"]);
+    expect(submit({ kind: "set-constraint", key: "K", decorator: "@type=url" }).status).toBe("applied");
+    expect(read(".env.schema")).toBe("# token\n# @type=url\n# @required\nK=\n");
+    expect(order(read(".env.schema"))).toEqual(["type", "required"]);
   });
 
-  it("an already-sensitive item before @public stays byte-identical", () => {
-    const s = "# token\n# @sensitive\n# @public\nK=\n";
-    write(".env.schema", s);
-    refresh();
-    submit({ kind: "set-sensitive", key: "K", sensitive: true });
-    expect(read(".env.schema")).toBe(s);
+  it("round 2: any @sensitive edit next to @public is refused, in either order, bytes untouched", () => {
+    for (const s of ["# token\n# @sensitive=false\n# @public\nK=\n", "# token\n# @sensitive\n# @public\nK=\n"]) {
+      write(".env.schema", s);
+      refresh();
+      expect(codeOf(() => submit({ kind: "set-sensitive", key: "K", sensitive: true }))).toBe("UNSUPPORTED");
+      expect(read(".env.schema")).toBe(s);
+    }
   });
 
   it("adding @sensitive after an existing @public (public would win) is refused", () => {

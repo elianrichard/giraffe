@@ -41,7 +41,7 @@ import {
 } from "./line-editor.js";
 import { valueShape } from "./parse-compare.js";
 import { projectAtRoot, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
-import { BUILTIN_TYPES, parseSchema, readSchemaDefaults, stripBom, type SchemaItem } from "./schema.js";
+import { BUILTIN_TYPES, parseSchema, readSchemaDefaults, schemaHeaderIsModelled, stripBom, type SchemaItem } from "./schema.js";
 import { isWithheldName, listEnvWithNotes, readValues, valueLayerReport } from "./status.js";
 import { isUnsafeText } from "./text-safety.js";
 
@@ -295,6 +295,10 @@ const decoratorName = (decorator: string) => /^@([A-Za-z]+)/.exec(decorator)?.[1
  * candidate bytes and holds when EITHER says widening. Why this pre-check cannot say 'safe' where the effect check says
  * 'widening', for any change the guard lets through (the guard intent forbids any other item, the root header or detached
  * comment blocks from changing, so only the target item, references to it and key presence can differ):
+ * First, the can't-model rule: a change touching an item whose sensitivity giraffe cannot model (`unmodelled`), or a key
+ * that decorators reference (`referencedByDecorators`), is widening; so is any add/remove/rename while the header default
+ * is not a literal boolean (seen through items with `unmodelled: "header"`; a schema with no such item is the one case
+ * only the effect check sees, and the verdicts are OR-ed).
  * `items` passed by submitAiChange carry the EFFECTIVE sensitivity (schema loader OR the layered listing: value-file
  * markers, value-file @defaultSensitive, custom value-file types), and when the layers cannot all be verified (unreadable,
  * refused by the allowlist, or present but not applied) every key counts as secret AND as having a value.
@@ -314,6 +318,12 @@ const decoratorName = (decorator: string) => /^@([A-Za-z]+)/.exec(decorator)?.[1
 export function classifyChange(items: SchemaItem[], keysWithValue: Set<string>, c: SchemaChange): "safe" | "widening" {
   const item = (k: string) => items.find((i) => i.key === k);
   const sensitive = (k: string) => items.filter((i) => i.key === k).some((i) => i.sensitive) || item(k) === undefined;
+  // GENERAL RULE: where giraffe cannot model varlock, its "sensitive" is a display fallback, never proof of safety.
+  const touched = keysOf(c);
+  const hits = items.filter((i) => touched.includes(i.key));
+  if (hits.some((i) => i.referencedByDecorators)) return "widening"; // frozen: decides other items' exposure
+  if (c.kind !== "set-description" && hits.some((i) => i.unmodelled)) return "widening";
+  if ((c.kind === "add" || c.kind === "remove" || c.kind === "rename") && items.some((i) => i.unmodelled === "header")) return "widening";
   switch (c.kind) {
     case "add":
       if (c.sensitive === false) return "widening";
@@ -349,8 +359,11 @@ const UNCONSTRAINED = JSON.stringify([[[], valueShape(undefined)]]);
 interface Exposure {
   header: string;
   keys: Map<string, { sensitive: boolean; shape: string; description: string }>;
-  /** Keys the root header's decorators reference (`@currentEnv=$APP_ENV`, `ref(X)`): they decide which layers apply. */
+  /** Keys referenced by the root header's or any item's decorators (`@currentEnv=$APP_ENV`, `@sensitive=$FLAG`). */
   headerRefs: Set<string>;
+  /** Keys whose sensitivity giraffe cannot model (SchemaItem.unmodelled). */
+  unmodelled: Set<string>;
+  headerModelled: boolean;
 }
 
 function collectRefs(node: unknown, out: Set<string>): void {
@@ -393,9 +406,24 @@ function exposure(bytes: Uint8Array): Exposure | null {
     }
     const headerRefs = new Set<string>();
     for (const d of file.decoratorsArray) collectRefs(d.value, headerRefs);
-    return { header, keys, headerRefs };
+    for (const it of file.configItems) for (const d of it.decoratorsArray) collectRefs(d.value, headerRefs);
+    const unmodelled = new Set(items.filter((i) => i.unmodelled).map((i) => i.key));
+    return { header, keys, headerRefs, unmodelled, headerModelled: schemaHeaderIsModelled(bytes) };
   } catch {
     return null;
+  }
+}
+
+/**
+ * True when giraffe models varlock's sensitivity decision exactly: with `key`, for that item (absent keys: true);
+ * without, for the header default. False (or unparseable bytes) means any change relying on it must be held.
+ */
+export function exposureIsModelled(bytes: Uint8Array, key?: string): boolean {
+  try {
+    if (key === undefined) return schemaHeaderIsModelled(bytes);
+    return !parseSchema(bytes).some((i) => i.key === key && i.unmodelled);
+  } catch {
+    return false;
   }
 }
 
@@ -421,6 +449,15 @@ export function classifyCandidate(
   if (!b || !a) return "widening";
   if (b.header !== a.header) return "widening";
   if (renamed && (keysWithValue.has(renamed[0]) || keysWithValue.has(renamed[1]))) return "widening";
+  // GENERAL RULE: a can't-model fallback on EITHER side means the comparison below proves nothing.
+  if (!b.headerModelled || !a.headerModelled) {
+    const same = b.keys.size === a.keys.size && [...b.keys.keys()].every((k) => a.keys.has(k));
+    if (!same) return "widening";
+  }
+  for (const key of new Set([...b.unmodelled, ...a.unmodelled])) {
+    const view = (e?: { sensitive: boolean; shape: string }) => (e ? JSON.stringify([e.sensitive, e.shape]) : "absent");
+    if (view(b.keys.get(key)) !== view(a.keys.get(key))) return "widening";
+  }
   for (const key of b.headerRefs) if (JSON.stringify(b.keys.get(key)) !== JSON.stringify(a.keys.get(key))) return "widening";
   for (const key of new Set([...b.keys.keys(), ...a.keys.keys()])) {
     const was = b.keys.get(key);
@@ -442,21 +479,28 @@ export function classifyCandidate(
  * NOT applied (another environment's file, `.env.bak`): its contents must not change any answer the AI sees (uniform
  * outcome, ruling I3), and they apply as soon as the environment changes.
  */
-function keysWithValueOf(project: Project, all: Iterable<string>): { kv: Set<string>; unverifiable: boolean } {
-  const closed = () => ({ kv: new Set(all), unverifiable: true });
+function keysWithValueOf(
+  project: Project,
+  all: Iterable<string>,
+): { kv: Set<string>; unverifiable: boolean; listed: Set<string>; hidden: boolean } {
+  const closed = () => ({ kv: new Set(all), unverifiable: true, listed: new Set<string>(), hidden: true });
   try {
     readValues(project); // throws ValueFileError when an applied layer is unusable
     const refused = refusedValueFileNames(project);
     if (refused === null || refused.length > 0) return closed();
     const report = valueLayerReport(project);
     if (report.failed.length > 0 || project.valueFiles.some((n) => !report.applied.includes(n))) return closed();
-    const out = new Set(
-      listEnvWithNotes(project)
-        .entries.filter((e) => e.masked.state !== "unset")
-        .map((e) => e.key),
-    );
-    for (const name of project.valueFiles) for (const k of definedKeys(fs.readFileSync(resolveAllowedPath(project, name)))) out.add(k);
-    return { kv: out, unverifiable: false };
+    const entries = listEnvWithNotes(project).entries;
+    const listed = new Set(entries.map((e) => e.key));
+    const out = new Set(entries.filter((e) => e.masked.state !== "unset").map((e) => e.key));
+    let hidden = false;
+    for (const name of project.valueFiles) {
+      for (const k of definedKeys(fs.readFileSync(resolveAllowedPath(project, name)))) {
+        out.add(k);
+        if (!listed.has(k)) hidden = true; // withheld by listEnv, or a bare `KEY=` it does not list
+      }
+    }
+    return { kv: out, unverifiable: false, listed, hidden };
   } catch {
     return closed();
   }
@@ -528,6 +572,11 @@ function blockOf(bytes: Uint8Array, key: string) {
   }
 }
 
+function hasInlinePublic(bytes: Uint8Array, key: string): boolean {
+  const it = parseEnvSpecDotEnvFile(stripBom(bytes).text).configItems.find((i) => i.key === key);
+  return it?.decoratorsArray.some((d) => d.name === "public") ?? false;
+}
+
 function hasInlineDecorators(bytes: Uint8Array, key: string): boolean {
   const it = parseEnvSpecDotEnvFile(stripBom(bytes).text).configItems.find((i) => i.key === key);
   const post = it?.data.postComment as { decorators?: unknown[] } | undefined;
@@ -552,14 +601,14 @@ function setDecorator(bytes: Uint8Array, key: string, decorator: string): EditRe
     }
   });
   if (hits.length > 1) fail("UNSUPPORTED"); // which copy wins is order-dependent: never reorder
+  // varlock takes the FIRST of @sensitive/@public; giraffe does not model that, so never edit @sensitive next to @public.
+  if (name === "sensitive" && (hasPublic || hasInlinePublic(bytes, key))) fail("UNSUPPORTED");
   if (hits.length === 1) {
     // REPLACE IN PLACE: varlock takes the first of @sensitive/@public, so a decorator never moves.
     const out: Array<Buffer | string> = [...block];
     out[hits[0]!] = `# ${decorator}`;
     return rewrite(bytes, blk.start, block.length, out);
   }
-  // A new @sensitive below an existing @public would lose to it (first wins): refuse rather than reorder.
-  if (name === "sensitive" && hasPublic) fail("UNSUPPORTED");
   return rewrite(bytes, blk.start, block.length, [...block, `# ${decorator}`]);
 }
 
@@ -1111,14 +1160,20 @@ function prepare(project: Project, c: SchemaChange, actor: "ai" | "user") {
   let hold = false;
   if (c.kind === "rename") {
     try {
-      planValueRenames(project, c.from, c.to); // refuse early (ambiguity, unparseable value file)
+      planValueRenames(project, c.from, c.to); // refuse early (ambiguity, unparseable value file, collision)
     } catch (e) {
-      if (!(actor === "ai" && e instanceof SchemaChangeError && e.code === "KEY_EXISTS")) throw e;
+      // R1: the AI path never acts on value files, so value-file content must never shape the AI's answer: every
+      // planning failure (collision, ambiguity, unparseable, unreadable) is a HOLD. The user sees the real error on approval.
+      if (actor !== "ai") throw e;
       hold = true;
     }
   }
   const allKeys = [...items.map((i) => i.key), ...keysOf(c)];
-  const { kv, unverifiable } = keysWithValueOf(project, allKeys);
+  const { kv, unverifiable, listed, hidden } = keysWithValueOf(project, allKeys);
+  // I3b: when some value-file name is not listed by listEnv (withheld for its name or value, or a bare `KEY=`), an
+  // add that carries a constraint, or a rename onto a name listEnv does not list, is held whatever the name: the answer
+  // must not depend on whether the hidden name exists (listEnv's note already says hidden entries exist).
+  if (hidden && ((c.kind === "add" && c.type !== undefined) || (c.kind === "rename" && !listed.has(c.to)))) hold = true;
   const layeredBefore = layeredSensitivity(project, bytes);
   const layeredAfter = layeredSensitivity(project, plan.edit.bytes);
   const secretOf = (m: Map<string, boolean> | null) => new Set<string>(unverifiable || !m ? allKeys : [...m].filter(([, v]) => v).map(([k]) => k));

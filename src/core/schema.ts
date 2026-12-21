@@ -36,6 +36,16 @@ export interface SchemaItem {
   unknownDecorators: string[];
   /** Present (true) when some `@type` is not a varlock built-in type in any form (a plugin type, or a value that is not a name or call). */
   customType?: true;
+  /**
+   * Present when giraffe CANNOT MODEL how varlock decides this item's sensitivity, so `sensitive` is only a display
+   * fallback: `header` = no own marker under a header default that is not a literal boolean (e.g. inferFromPrefix(...));
+   * `item` = @public together with @sensitive (first wins in varlock), a non-literal @sensitive/@public value
+   * (`$FLAG`), a plugin type, an unrecognised decorator, @proxy, `@sensitive=false` on an opaque function value, or a
+   * reference to an unmodelled item. A widening check must treat any change touching such an item as widening.
+   */
+  unmodelled?: "header" | "item";
+  /** Present when the root header or any item's decorator references this key (`@currentEnv=$K`, `@sensitive=$K`). */
+  referencedByDecorators?: true;
 }
 
 const BOM = [0xef, 0xbb, 0xbf] as const;
@@ -204,7 +214,31 @@ export function schemaHeaderIssues(bytes: Uint8Array): string[] {
   return [...new Set(out)];
 }
 
-function parseItem(it: ParsedEnvSpecConfigItem, defaultSensitive: boolean): Parsed {
+const isLiteralBool = (v: unknown) => v === undefined || (v instanceof ParsedEnvSpecStaticValue && typeof v.value === "boolean");
+
+/** True when the header's sensitivity default is something giraffe models exactly: absent, or one literal boolean, with no detached/item-only decorators. */
+function headerIsModelled(file: ParsedEnvSpecFile): boolean {
+  if (file.orphanCommentBlocks.some((b) => b.decoratorsArray.length > 0)) return false;
+  if (file.decoratorsArray.some((d) => ITEM_ONLY_LOWER.has(d.name.toLowerCase()))) return false;
+  const decs = file.decoratorsArray.filter((d) => d.name === "defaultSensitive");
+  if (decs.length === 0) return true;
+  return decs.length === 1 && decs[0]!.value instanceof ParsedEnvSpecStaticValue && typeof decs[0]!.value.value === "boolean";
+}
+
+/** Key names referenced (`ref(K)`, `$K`, `${K}`) anywhere inside a decorator value. */
+function refsIn(node: unknown, out: Set<string>): void {
+  if (node instanceof ParsedEnvSpecFunctionCall) {
+    const first = node.data.args.values[0];
+    if (node.name === "ref" && first instanceof ParsedEnvSpecStaticValue && typeof first.value === "string") out.add(first.value);
+    for (const v of node.data.args.values as unknown[]) refsIn(v, out);
+  } else if (node instanceof ParsedEnvSpecKeyValuePair) {
+    refsIn(node.value, out);
+  } else if (node instanceof ParsedEnvSpecFunctionArgs || node instanceof ParsedEnvSpecArrayLiteral || node instanceof ParsedEnvSpecObjectLiteral) {
+    for (const v of node.values) refsIn(v, out);
+  }
+}
+
+function parseItem(it: ParsedEnvSpecConfigItem, defaultSensitive: boolean, headerModelled = true): Parsed {
   const decorators = it.decoratorsArray;
   const named = (name: string) => decorators.filter((d) => d.name === name);
 
@@ -250,6 +284,16 @@ function parseItem(it: ParsedEnvSpecConfigItem, defaultSensitive: boolean): Pars
   };
   if (type !== undefined) item.type = type;
   if (!builtinTypes) item.customType = true;
+  const ownGap =
+    !allRecognised ||
+    proxied ||
+    !builtinTypes ||
+    (sens.length > 0 && named("public").length > 0) ||
+    !sens.every((d) => isLiteralBool(d.value)) ||
+    !named("public").every((d) => isLiteralBool(d.value)) ||
+    (explicitNonSensitive && sources.opaque);
+  if (ownGap) item.unmodelled = "item";
+  else if (noOwnMarker && !headerModelled) item.unmodelled = "header";
   const example = staticString(named("example").at(-1));
   if (example !== undefined) item.example = example;
   return { item, explicitNonSensitive, sources };
@@ -311,13 +355,38 @@ export function readSchemaDefaults(bytes: Uint8Array): { defaultSensitive: boole
   return headerDefaults(file);
 }
 
+/** True when the header's sensitivity default is modelled exactly (see SchemaItem.unmodelled). Throws a content-free error when unparseable. */
+export function schemaHeaderIsModelled(bytes: Uint8Array): boolean {
+  const file = parseFile(stripBom(bytes).text);
+  if (!file) throw new Error("Failed to parse schema file");
+  return headerIsModelled(file);
+}
+
 /** Parse schema bytes. Never serialises them; errors never carry content. */
 export function parseSchema(bytes: Uint8Array): SchemaItem[] {
   const file = parseFile(stripBom(bytes).text);
   if (!file) throw new Error("Failed to parse schema file");
   const { defaultSensitive } = headerDefaults(file);
-  const parsed = file.configItems.map((it) => parseItem(it, defaultSensitive));
+  const headerModelled = headerIsModelled(file);
+  const parsed = file.configItems.map((it) => parseItem(it, defaultSensitive, headerModelled));
   resolveSensitivity(parsed);
+  // An item drawing from an unmodelled one is unmodelled too (fixpoint over references).
+  const byKey = new Map<string, Parsed[]>();
+  for (const p of parsed) byKey.set(p.item.key, [...(byKey.get(p.item.key) ?? []), p]);
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const p of parsed) {
+      if (p.item.unmodelled) continue;
+      if (p.sources.refs.some((r) => byKey.get(r)?.some((t) => t.item.unmodelled))) {
+        p.item.unmodelled = "item";
+        changed = true;
+      }
+    }
+  }
+  const referenced = new Set<string>();
+  for (const d of file.decoratorsArray) refsIn(d.value, referenced);
+  for (const it of file.configItems) for (const d of it.decoratorsArray) refsIn(d.value, referenced);
+  for (const p of parsed) if (referenced.has(p.item.key)) p.item.referencedByDecorators = true;
   return parsed.map((p) => p.item);
 }
 

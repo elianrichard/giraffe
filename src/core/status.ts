@@ -363,7 +363,7 @@ export function listEnvWithNotes(project: Project, schemaBytes?: Uint8Array): { 
   for (const item of items) {
     if (seen.has(item.key)) continue;
     seen.add(item.key);
-    const { key: _key, example: _example, unknownDecorators: _unknown, customType: _custom, ...rest } = item;
+    const { key: _key, example: _example, unknownDecorators: _unknown, customType: _custom, unmodelled: _unmodelled, referencedByDecorators: _refd, ...rest } = item;
     entries.push(build(item.key, { ...rest, undeclared: false }));
   }
   // Only keys from successfully parsed layers create entries. Names from a raw scan never do.

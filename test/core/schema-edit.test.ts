@@ -502,7 +502,10 @@ describe("rulings", () => {
   it("F: an appended item inherits no metadata from a trailing comment", () => {
     write(".env.schema", "A=1\n# @sensitive=false\n");
     refresh();
-    expect(submit({ kind: "add", key: "K", description: "" }).status).toBe("applied");
+    // a detached block with decorators is a header giraffe cannot model (varlock rejects it): held; approved by the user
+    const r = submit({ kind: "add", key: "K", description: "" });
+    expect(r.status).toBe("pending");
+    approvePending(project, r.id);
     expect(itemOf("K")!.sensitive).toBe(true);
     expect(loadSchema(p(".env.schema")).find((i) => i.key === "K")!.sensitive).toBe(true);
   });
