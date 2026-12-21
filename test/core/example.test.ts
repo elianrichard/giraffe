@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { parseEnvSpecDotEnvFile } from "@env-spec/parser";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runExampleCommand } from "../../src/cli/example.js";
 import { runCheck } from "../../src/core/check.js";
@@ -96,6 +97,23 @@ describe("renderExample", () => {
     expect(out).toContain("A='has space'\n");
     expect(out).toContain("\nB=\n");
   });
+});
+
+describe("line-break safety", () => {
+  const SEPS: [string, string][] = [["LS", "\u2028"], ["PS", "\u2029"], ["NEL", "\u0085"], ["VT", "\v"], ["FF", "\f"], ["NUL", "\0"], ["CR", "\r"]];
+  const base = { required: false, managed: false, unknownDecorators: [] };
+  for (const [name, ch] of SEPS) {
+    it(`a description or @example containing ${name} yields exactly the schema keys`, () => {
+      const out = renderExample([
+        { ...base, key: "A", description: `a${ch}EVIL=1`, sensitive: false, example: `x${ch}EVIL2=1` },
+        { ...base, key: "B", description: `b${ch}`, sensitive: false },
+      ]);
+      const viaRegex = [...out.matchAll(/^[A-Z_0-9]+(?==)/gm)].map((m) => m[0]);
+      expect(viaRegex).toEqual(["A", "B"]);
+      const viaParser = parseEnvSpecDotEnvFile(out).configItems.map((i) => i.key);
+      expect(viaParser).toEqual(["A", "B"]);
+    });
+  }
 });
 
 describe("writeExample", () => {
@@ -200,6 +218,15 @@ describe("giraffe example (CLI)", () => {
     const r = await run(["--force"]);
     expect(r.code).toBe(1);
     expect(r.text).not.toContain(outside);
+  });
+
+  it("an unparseable schema prints a fixed, accurate line (exit 1)", async () => {
+    project();
+    fs.chmodSync(path.join(dir, ".env.schema"), 0o000); // unreadable: loadSchema throws (message would carry the path)
+    const r = await run([]);
+    fs.chmodSync(path.join(dir, ".env.schema"), 0o600);
+    expect(r.code).toBe(1);
+    expect(r.text).toBe("Could not read .env.schema; fix it and try again.");
   });
 
   it("unknown flags are a usage error (2)", async () => {
