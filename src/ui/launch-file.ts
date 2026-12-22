@@ -1,7 +1,7 @@
 // The launch code never travels in a process argument: `ps` shows argv to every local user for as long as the opener
 // runs, and a sandboxed agent that can run `ps` and reach 127.0.0.1 could exchange the code. Instead the tokenized URL
-// goes into a redirect page (mode 0600) in a fresh mkdtemp directory (mode 0700, unguessable name) under the OS temp
-// directory, OUTSIDE the project (the project directory is the one place a sandboxed agent shell can certainly read).
+// goes into a redirect page (mode 0600) in a fresh mkdtemp directory (unguessable name) inside the fixed 0700 parent
+// `<os.tmpdir()>/giraffe-launch/`, OUTSIDE the project (the project directory is the one place a sandboxed agent shell can certainly read).
 // Only the page's file:// URL is handed to the opener.
 //
 // Residual: a local shell of the same user can still read (or race for) the file while it exists; the agent sandbox's
@@ -9,7 +9,7 @@
 // successful code exchange, after the code's 60 s lifetime, when another launch replaces it, and on close().
 
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, lstatSync, mkdtempSync, openSync, realpathSync, rmSync, writeSync, constants } from "node:fs";
+import { chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, writeSync, constants } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,6 +27,9 @@ export class LaunchFileError extends Error {
     this.name = "LaunchFileError";
   }
 }
+
+/** The fixed parent directory name under the OS temp directory (Task 15 can deny exactly this path). */
+export const LAUNCH_PARENT = "giraffe-launch";
 
 const escapeHtml = (s: string) => s.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
@@ -68,7 +71,16 @@ export function writeLaunchFile(url: string, projectRoot: string, baseDir: strin
       root = projectRoot;
     }
     if (inside(root, base)) throw new LaunchFileError();
-    dir = mkdtempSync(join(base, `giraffe-${randomBytes(9).toString("base64url")}-`));
+    // One FIXED parent, so a sandbox can deny a single path: <tmp>/giraffe-launch, a real directory (never a link),
+    // owned by this user, mode 0700. Each launch gets its own unguessable subdirectory inside it.
+    const parent = join(base, LAUNCH_PARENT);
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    const pst = lstatSync(parent);
+    const uid = process.getuid?.();
+    if (pst.isSymbolicLink() || !pst.isDirectory() || (uid !== undefined && pst.uid !== uid)) throw new LaunchFileError();
+    if ((pst.mode & 0o777) !== 0o700) chmodSync(parent, 0o700);
+    if ((lstatSync(parent).mode & 0o777) !== 0o700) throw new LaunchFileError();
+    dir = mkdtempSync(join(parent, `${randomBytes(9).toString("base64url")}-`));
     chmodSync(dir, 0o700);
     const st = lstatSync(dir);
     if (!st.isDirectory() || (st.mode & 0o777) !== 0o700) throw new LaunchFileError();

@@ -1,0 +1,100 @@
+// Real-terminal integration for `giraffe set` (fix round 1, I1): a multi-line paste is refused and its remainder never
+// reaches the parent shell. Uses python3's pty module (no new dependency); skipped only when python3 is unavailable.
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { execFileSync, spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+const hasPython = spawnSync("python3", ["-c", "import pty"], { stdio: "ignore" }).status === 0;
+let build: string;
+let proj: string;
+
+const DRIVER = `
+import os, pty, sys, time, select
+main, chunks, delay = sys.argv[1], sys.argv[2:-1], float(sys.argv[-1])
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("bash", ["bash", "--norc", "--noprofile", "-c",
+        'node "$0" set API_KEY; echo "EXIT=$?"; read -t 1 X; echo "SHELL_GOT=[$X]"', main])
+out = b""
+def pump(t):
+    global out
+    end = time.time() + t
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                d = os.read(fd, 4096)
+            except OSError:
+                return False
+            if not d:
+                return False
+            out += d
+    return True
+deadline = time.time() + 10
+while b"input hidden" not in out and time.time() < deadline:
+    if not pump(0.1): break
+for c in chunks:
+    os.write(fd, c.encode().decode("unicode_escape").encode())
+    pump(delay)
+while pump(0.2):
+    if b"SHELL_GOT=" in out and out.rstrip().endswith(b"]"): break
+    if time.time() > deadline + 5: break
+sys.stdout.write(out.decode(errors="replace"))
+`;
+
+function drive(chunks: string[], delay = 0.05): string {
+  return execFileSync("python3", ["-c", DRIVER, path.join(build, "dist/cli/main.js"), ...chunks, String(delay)], {
+    cwd: proj,
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+}
+
+describe.skipIf(!hasPython)("giraffe set in a real pty", () => {
+  beforeAll(() => {
+    build = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-ptybuild-"));
+    execFileSync("npx", ["tsc", "-p", "tsconfig.build.json", "--outDir", path.join(build, "dist")], { stdio: "ignore" });
+    fs.symlinkSync(path.resolve("node_modules"), path.join(build, "node_modules"));
+    fs.writeFileSync(path.join(build, "package.json"), fs.readFileSync(path.resolve("package.json")));
+  }, 120_000);
+  afterAll(() => fs.rmSync(build, { recursive: true, force: true }));
+
+  const fresh = () => {
+    proj = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-ptyproj-")));
+    fs.writeFileSync(path.join(proj, ".env.schema"), "# @sensitive\nAPI_KEY=\n");
+    fs.writeFileSync(path.join(proj, ".env"), "API_KEY=old\n", { mode: 0o600 });
+  };
+  const env = () => fs.readFileSync(path.join(proj, ".env"), "utf8");
+
+  it("a one-line value is saved", () => {
+    fresh();
+    const out = drive(["good-secret\\r"]);
+    expect(out).toContain("Saved API_KEY.");
+    expect(out).toContain("EXIT=0");
+    expect(out).not.toContain("good-secret");
+    expect(env()).toBe("API_KEY=good-secret\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+
+  it("a multi-line paste in one chunk is refused; nothing saved; nothing reaches the shell", () => {
+    fresh();
+    const out = drive(["line1-secret\\nline2-secret\\n"]);
+    expect(out).toContain("EXIT=1");
+    expect(out).toContain("SHELL_GOT=[]");
+    expect(out).not.toContain("secret");
+    expect(env()).toBe("API_KEY=old\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+
+  it("a second chunk arriving after Enter is drained, refused, and never read by the shell", () => {
+    fresh();
+    const out = drive(["part1-secret\\n", "part2-secret-LEAK\\n"], 0.02);
+    expect(out).toContain("EXIT=1");
+    expect(out).toContain("SHELL_GOT=[]");
+    expect(out).not.toContain("LEAK");
+    expect(env()).toBe("API_KEY=old\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+});

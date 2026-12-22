@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { readHidden, runSetCommand, type SetTerminal } from "../../src/cli/set.js";
+import { readHidden, runSetCommand, type HiddenInput, type SetTerminal } from "../../src/cli/set.js";
 import * as copy from "../../src/ui/copy.js";
 
 const hook = vi.hoisted(() => ({ guard: null as null | (() => never), writes: 0 }));
@@ -30,12 +30,16 @@ beforeEach(() => {
 });
 afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-function term(answers: Array<string | null>, isTTY = true): SetTerminal & { prompts: string[] } {
+function term(answers: Array<string | null | HiddenInput>, isTTY = true): SetTerminal & { prompts: string[] } {
   const prompts: string[] = [];
   return {
     isTTY,
     prompts,
-    readSecret: async (prompt) => (prompts.push(prompt), answers.shift() ?? null),
+    readSecret: async (prompt): Promise<HiddenInput> => {
+      prompts.push(prompt);
+      const a = answers.shift() ?? null;
+      return a === null ? { status: "cancelled" } : typeof a === "string" ? { status: "value", value: a } : a;
+    },
   };
 }
 function io() {
@@ -114,6 +118,18 @@ describe("giraffe set", () => {
     expect(read(".env")).toBe("API_KEY=old\n");
   });
 
+  it("a multi-line or control-character input is refused with fixed copy and nothing is written", async () => {
+    for (const [answer, text] of [
+      [{ status: "multiline" }, copy.MULTILINE_INPUT],
+      [{ status: "control" }, copy.INVALID_VALUE],
+    ] as const) {
+      const o = io();
+      expect(await runSetCommand(dir, ["API_KEY"], o.io, term([answer]))).toBe(1);
+      expect(o.err).toEqual([text]);
+    }
+    expect(read(".env")).toBe("API_KEY=old\n");
+  });
+
   it("an unknown or managed key is refused BEFORE prompting (no value is ever read for it)", async () => {
     for (const k of ["NOPE", "COMPUTED"]) {
       const t = term([SENTINEL]);
@@ -174,37 +190,62 @@ class FakeTty extends EventEmitter {
 }
 
 describe("readHidden", () => {
-  const run = async (chunks: string[]) => {
+  const run = async (chunks: Array<string | number>, quietMs = 30) => {
     const input = new FakeTty();
     const written: string[] = [];
     const output = { write: (s: string) => (written.push(s), true) };
-    const pending = readHidden(input as never, output, "Value for API_KEY: ");
-    for (const c of chunks) input.emit("data", c);
-    const value = await pending;
-    return { value, written: written.join(""), raw: input.raw, listeners: input.listenerCount("data") };
+    const pending = readHidden(input as never, output, "Value for API_KEY: ", { quietMs });
+    for (const c of chunks) {
+      if (typeof c === "number") await new Promise((r) => setTimeout(r, c));
+      else input.emit("data", c);
+    }
+    const result = await pending;
+    return { result, written: written.join(""), raw: input.raw, listeners: input.listenerCount("data"), input };
   };
 
-  it("reads without echo, handles backspace, stops at Enter, restores raw mode", async () => {
+  it("reads without echo, handles backspace, stops at Enter, restores raw mode; bracketed paste on and off", async () => {
     const r = await run(["abc", "\x7f", "d", "\r"]);
-    expect(r.value).toBe("abd");
-    expect(r.written).toBe("Value for API_KEY: \n");
+    expect(r.result).toEqual({ status: "value", value: "abd" });
+    expect(r.written).toBe("\x1b[?2004hValue for API_KEY: \x1b[?2004l\n");
     expect(r.raw).toEqual([true, false]);
     expect(r.listeners).toBe(0);
   });
 
-  it("a pasted chunk with text after the Enter is cut there; escape sequences (bracketed paste) are dropped", async () => {
-    expect((await run(["\x1b[200~secret\x1b[201~\rTRAILING"])).value).toBe("secret");
+  it("text after the first Enter (a multi-line paste in one chunk) is REFUSED, never truncated", async () => {
+    expect((await run(["line1-secret\nline2-secret\n"])).result).toEqual({ status: "multiline" });
+    expect((await run(["\x1b[200~line1\r\nline2\x1b[201~"])).result).toEqual({ status: "multiline" });
   });
 
-  it("Ctrl-C cancels (null) and still restores raw mode", async () => {
+  it("input arriving after Enter within the quiet period is drained (never reaches the shell) and refuses", async () => {
+    const r = await run(["part1-secret\n", 10, "part2-secret-LEAK\n"], 80);
+    expect(r.result).toEqual({ status: "multiline" });
+    expect(r.raw).toEqual([true, false]); // cooked mode only after the drain
+    expect(r.listeners).toBe(0);
+  });
+
+  it("trailing whitespace after Enter (CRLF, a pasted trailing newline) is fine", async () => {
+    expect((await run(["secret\r\n"])).result).toEqual({ status: "value", value: "secret" });
+    expect((await run(["\x1b[200~secret\n\x1b[201~"])).result).toEqual({ status: "value", value: "secret" });
+  });
+
+  it("a pasted value inside bracketed-paste markers is kept exactly", async () => {
+    expect((await run(["\x1b[200~s3cr#t $x\x1b[201~\r"])).result).toEqual({ status: "value", value: "s3cr#t $x" });
+  });
+
+  it("TAB and other control characters are refused, never silently dropped", async () => {
+    expect((await run(["a\tb\r"])).result).toEqual({ status: "control" });
+    expect((await run(["a\x01c\r"])).result).toEqual({ status: "control" });
+  });
+
+  it("Ctrl-C cancels and still restores raw mode", async () => {
     const r = await run(["abc", "\x03"]);
-    expect(r.value).toBeNull();
+    expect(r.result).toEqual({ status: "cancelled" });
     expect(r.raw).toEqual([true, false]);
     expect(r.written).not.toContain("abc");
   });
 
   it("Ctrl-U clears; Ctrl-D on an empty line cancels", async () => {
-    expect((await run(["abc\x15xy\n"])).value).toBe("xy");
-    expect((await run(["\x04"])).value).toBeNull();
+    expect((await run(["abc\x15xy\n"])).result).toEqual({ status: "value", value: "xy" });
+    expect((await run(["\x04"])).result).toEqual({ status: "cancelled" });
   });
 });

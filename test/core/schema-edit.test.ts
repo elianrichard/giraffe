@@ -9,6 +9,7 @@ import {
   SchemaChangeError,
   approvePending,
   listPendingChanges,
+  listUndoable,
   classifyCandidate,
   classifyChange,
   readChangeLog,
@@ -20,6 +21,8 @@ import {
 
 /** Task 13: approvePending requires the hash the UI showed; this is what GET /api/changes would return. */
 const hashOf = (pr: Project, id: string): string => listPendingChanges(pr).find((e) => e.id === id)?.hash ?? "0".repeat(64);
+/** Fix round 1: undo requires the hash the change feed showed. */
+const undoHashOf = (pr: Project, id: string): string => listUndoable(pr).find((e) => e.id === id)?.hash ?? "0".repeat(64);
 
 // Failure injection for atomicWriteFile (same pattern as guarded-write.test.ts).
 const hook = vi.hoisted(() => ({ next: [] as Array<((p: string, d: Uint8Array) => void) | null> }));
@@ -211,7 +214,7 @@ describe("brief: named behaviours", () => {
     expect(fs.readFileSync(p(".env.schema")).equals(before)).toBe(false);
     expect(fs.readFileSync(p(`.giraffe/snapshots/${r.id}.schema`)).equals(before)).toBe(true);
     if (process.platform !== "win32") expect(fs.statSync(p(`.giraffe/snapshots/${r.id}.schema`)).mode & 0o777).toBe(0o600);
-    undoChange(project, r.id);
+    undoChange(project, r.id, undoHashOf(project, r.id));
     expect(fs.readFileSync(p(".env.schema")).equals(before)).toBe(true);
     expect(readChangeLog(project).at(-1)).toMatchObject({ id: r.id, status: "undone", actor: "user" });
   });
@@ -541,7 +544,7 @@ describe("rulings", () => {
     expect(read(".env")).toBe(ENV.replace("API_KEY=", "TOKEN="));
     expect(read(".env.local")).toBe(ENV_LOCAL.replace("API_KEY=", "TOKEN="));
     expect(read(".env.prod")).toBe(`TOKEN="${SECRET}"\n`);
-    undoChange(project, r.id);
+    undoChange(project, r.id, undoHashOf(project, r.id));
     expect(read(".env")).toBe(ENV);
     expect(read(".env.local")).toBe(ENV_LOCAL);
     expect(read(".env.prod")).toBe(`API_KEY="${SECRET}"\n`);
@@ -660,26 +663,26 @@ describe("rulings", () => {
 
   it("I: rejectPending removes the entry and logs the rejection", () => {
     const r = submit({ kind: "set-sensitive", key: "DB_PASS", sensitive: false });
-    rejectPending(project, r.id);
+    rejectPending(project, r.id, hashOf(project, r.id));
     expect(readChangeLog(project).at(-1)).toMatchObject({ id: r.id, status: "rejected", actor: "user" });
     expect(codeOf(() => approvePending(project, r.id, hashOf(project, r.id)))).toBe("NOT_FOUND");
-    expect(codeOf(() => rejectPending(project, r.id))).toBe("NOT_FOUND");
+    expect(codeOf(() => rejectPending(project, r.id, hashOf(project, r.id)))).toBe("NOT_FOUND");
   });
 
   it("I: undo is refused once the schema moved on, and twice", () => {
     const a = submit({ kind: "add", key: "NEW", description: "" });
     submit({ kind: "add", key: "NEW2", description: "" });
-    expect(codeOf(() => undoChange(project, a.id))).toBe("CONCURRENT");
+    expect(codeOf(() => undoChange(project, a.id, undoHashOf(project, a.id)))).toBe("CONCURRENT");
     const b = readChangeLog(project).at(-1)!.id;
-    undoChange(project, b);
-    expect(codeOf(() => undoChange(project, b))).toBe("NOT_UNDOABLE");
-    undoChange(project, a.id);
+    undoChange(project, b, undoHashOf(project, b));
+    expect(codeOf(() => undoChange(project, b, undoHashOf(project, b)))).toBe("NOT_UNDOABLE");
+    undoChange(project, a.id, undoHashOf(project, a.id));
     expect(schema()).toBe(SCHEMA);
   });
 
   it("I: ids are validated (no path traversal into snapshots)", () => {
     for (const id of ["../../etc/passwd", "", "x".repeat(36), "00000000-0000-0000-0000-000000000000"]) {
-      expect(codeOf(() => undoChange(project, id))).toBe("NOT_FOUND");
+      expect(codeOf(() => undoChange(project, id, undoHashOf(project, id)))).toBe("NOT_FOUND");
       expect(codeOf(() => approvePending(project, id, hashOf(project, id)))).toBe("NOT_FOUND");
     }
   });

@@ -874,12 +874,26 @@ export interface LockOptions {
 
 const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-function lockIsStale(content: string): boolean {
-  const [pidText, atText] = content.trim().split(" ");
+const LOCK_FUTURE_SKEW_MS = 5_000;
+const EMPTY_LOCK_GRACE_MS = 2_000;
+
+/**
+ * Whether a lock left by someone else may be taken over. `mtimeMs` is the lock file's modification time.
+ *  - empty: a holder between create and write; stale only once older than ~2 s by mtime;
+ *  - unparseable: stale once older than the stale limit by mtime (never removed at once);
+ *  - a timestamp more than a few seconds in the FUTURE is corrupt (it would never age): stale;
+ *  - otherwise stale when older than 30 s or when its process is gone.
+ */
+function lockIsStale(content: string, mtimeMs: number): boolean {
+  const now = Date.now();
+  const trimmed = content.trim();
+  if (trimmed === "") return now - mtimeMs > EMPTY_LOCK_GRACE_MS;
+  const [pidText, atText] = trimmed.split(" ");
   const pid = Number(pidText);
   const at = Number(atText);
-  if (!Number.isFinite(at) || Date.now() - at > LOCK_STALE_MS) return true;
-  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  if (!Number.isFinite(at) || !Number.isSafeInteger(pid) || pid <= 0) return now - mtimeMs > LOCK_STALE_MS;
+  if (at > now + LOCK_FUTURE_SKEW_MS) return true;
+  if (now - at > LOCK_STALE_MS) return true;
   try {
     process.kill(pid, 0);
     return false;
@@ -916,7 +930,13 @@ function withLock<T>(project: Project, fn: (dir: string) => T, opts: LockOptions
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") return fail("STATE_UNSAFE");
     }
     const held = readState(stateFile(dir, "lock"))?.toString("utf8");
-    if (held !== undefined && lockIsStale(held)) {
+    let mtimeMs = Date.now();
+    try {
+      mtimeMs = fs.lstatSync(path).mtimeMs;
+    } catch {
+      // gone meanwhile: the next attempt creates it
+    }
+    if (held !== undefined && lockIsStale(held, mtimeMs)) {
       // Re-read right before removing so a lock taken over meanwhile is not removed.
       if (readState(path)?.toString("utf8") === held) fs.rmSync(path, { force: true });
       continue;
@@ -959,12 +979,26 @@ function canonicalJson(v: unknown): string {
 }
 
 /**
- * THE approval hash (the only place it is computed): SHA-256 hex of the canonical JSON of a pending change, `{id,
- * change}`. The UI shows the change with this hash and sends it back on approve; approvePending recomputes it from what
- * is stored at that moment, so an entry swapped between display and click is never applied.
+ * THE hash binding a user action to what the user was shown (the only place it is computed): SHA-256 hex of the
+ * canonical JSON of the displayed subject. Two subjects use it:
+ *  - a held change: `{for: "pending", id, change, schema}` where `schema` is the SHA-256 of the schema bytes at display
+ *    time, so the diff the user reviewed cannot go stale (approve and reject recompute it under the lock);
+ *  - an undoable change: `{for: "undo", id, at, change, before, after}` with the SHA-256 of both snapshot files, so a
+ *    forged log entry or snapshot never turns the user's Undo click into arbitrary schema bytes.
  */
-export function changeHash(entry: { id: string; change: unknown }): string {
-  return crypto.createHash("sha256").update(canonicalJson({ id: entry.id, change: entry.change }), "utf8").digest("hex");
+export function changeHash(subject: Readonly<Record<string, unknown>>): string {
+  return crypto.createHash("sha256").update(canonicalJson(subject), "utf8").digest("hex");
+}
+
+const sha256Hex = (b: Uint8Array) => crypto.createHash("sha256").update(b).digest("hex");
+
+/** SHA-256 of the schema bytes as they are now ("unreadable" when they cannot be read: such a hash never matches a later good read). */
+function schemaDigest(project: Project): string {
+  try {
+    return sha256Hex(fs.readFileSync(resolveAllowedPath(project, ".env.schema")));
+  } catch {
+    return "unreadable";
+  }
 }
 
 /** The stored change as it is shown and hashed: re-validated by parseChange, or null when it no longer parses. */
@@ -975,19 +1009,44 @@ function shownChange(raw: unknown): SchemaChange | null {
     return null;
   }
 }
-const hashOfStored = (e: PendingEntry) => {
-  const shown = shownChange(e.change);
-  return changeHash({ id: e.id, change: shown ?? e.change });
-};
+const pendingHash = (e: PendingEntry, schema: string) =>
+  changeHash({ for: "pending", id: e.id, change: shownChange(e.change) ?? e.change, schema });
 
 /**
- * The held changes, oldest first, each with its approval hash (changeHash). `change` is null when the stored entry no
- * longer parses (it can still be rejected). Read-only, takes no lock. Throws SchemaChangeError STATE_UNSAFE.
+ * The held changes, oldest first, each with its hash (changeHash over the change AND the current schema bytes).
+ * `change` is null when the stored entry no longer parses (it can still be rejected). Read-only, takes no lock.
+ * Throws SchemaChangeError STATE_UNSAFE.
  */
 export function listPendingChanges(project: Project): Array<{ id: string; at: string; change: SchemaChange | null; hash: string }> {
   const dir = stateDir(project, false);
   if (!dir) return [];
-  return readPending(dir).map((e) => ({ id: e.id, at: typeof e.at === "string" ? e.at : "", change: shownChange(e.change), hash: hashOfStored(e) }));
+  const schema = schemaDigest(project);
+  return readPending(dir).map((e) => ({ id: e.id, at: typeof e.at === "string" ? e.at : "", change: shownChange(e.change), hash: pendingHash(e, schema) }));
+}
+
+/** The undo hash of the latest log entry of a change, or undefined when it is not undoable (not applied, or snapshots missing). */
+function undoHash(dir: string, last: ChangeLogEntry): string | undefined {
+  if (last.status !== "applied" || !ID.test(last.id)) return undefined;
+  const snaps = join(dir, "snapshots");
+  if (kindOf(snaps) !== "dir") return undefined;
+  const before = readState(stateFile(snaps, `${last.id}.schema`));
+  const after = readState(stateFile(snaps, `${last.id}.after`));
+  if (!before || !after) return undefined;
+  return changeHash({ for: "undo", id: last.id, at: last.at, change: last.change, before: sha256Hex(before), after: sha256Hex(after) });
+}
+
+/** Changes whose latest status is `applied` and that still have both snapshots, each with its undo hash. Read-only. */
+export function listUndoable(project: Project): Array<{ id: string; hash: string }> {
+  const dir = stateDir(project, false);
+  if (!dir) return [];
+  const latest = new Map<string, ChangeLogEntry>();
+  for (const e of readChangeLog(project)) latest.set(e.id, e);
+  const out: Array<{ id: string; hash: string }> = [];
+  for (const e of latest.values()) {
+    const hash = undoHash(dir, e);
+    if (hash !== undefined) out.push({ id: e.id, hash });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1422,8 +1481,9 @@ export function approvePending(project: Project, id: string, expectedHash: strin
     const pending = readPending(dir);
     const entry = pending.find((e) => e.id === id);
     if (!entry) return fail("NOT_FOUND");
-    // Bound to what the user saw: checked before anything else, and a mismatch keeps the entry pending (not STALE).
-    if (typeof expectedHash !== "string" || hashOfStored(entry) !== expectedHash) return fail("CHANGED");
+    // Bound to what the user saw (the change AND the schema it was shown against): checked before anything else, and a
+    // mismatch keeps the entry pending (not STALE).
+    if (typeof expectedHash !== "string" || pendingHash(entry, schemaDigest(project)) !== expectedHash) return fail("CHANGED");
     const drop = () => writePending(dir, pending.filter((e) => e.id !== id));
     let change: SchemaChange;
     let prepared: ReturnType<typeof prepare>;
@@ -1450,12 +1510,13 @@ export function approvePending(project: Project, id: string, expectedHash: strin
 }
 
 /** USER-ONLY (never expose through MCP). Discard a held change and log the rejection. */
-export function rejectPending(project: Project, id: string, opts: LockOptions = {}): void {
+export function rejectPending(project: Project, id: string, expectedHash: string, opts: LockOptions = {}): void {
   if (typeof id !== "string" || !ID.test(id)) fail("NOT_FOUND");
   withLock(project, (dir) => {
     const pending = readPending(dir);
     const entry = pending.find((e) => e.id === id);
     if (!entry) return fail("NOT_FOUND");
+    if (typeof expectedHash !== "string" || pendingHash(entry, schemaDigest(project)) !== expectedHash) return fail("CHANGED");
     writePending(dir, pending.filter((e) => e.id !== id));
     let change: SchemaChange;
     try {
@@ -1473,13 +1534,17 @@ export function rejectPending(project: Project, id: string, opts: LockOptions = 
  * status is `applied`. Undoing a rename also renames the key back in the value files (value files first, schema last,
  * with rollback).
  */
-export function undoChange(project: Project, id: string, opts: LockOptions = {}): void {
+export function undoChange(project: Project, id: string, expectedHash: string, opts: LockOptions = {}): void {
   if (typeof id !== "string" || !ID.test(id)) fail("NOT_FOUND");
   withLock(project, (dir) => {
     const history = readChangeLog(project).filter((e) => e.id === id);
     if (history.length === 0) return fail("NOT_FOUND");
     const last = history.at(-1)!;
     if (last.status !== "applied") return fail("NOT_UNDOABLE");
+    const shown = undoHash(dir, last);
+    if (shown === undefined) return fail("NOT_UNDOABLE");
+    // Bound to the displayed log entry and the exact snapshot bytes: a forged entry or snapshot never gets written.
+    if (typeof expectedHash !== "string" || shown !== expectedHash) return fail("CHANGED");
     const snaps = snapshotPaths(dir, id);
     const before = readState(snaps.before);
     const after = readState(snaps.after);

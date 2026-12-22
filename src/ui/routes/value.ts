@@ -32,7 +32,8 @@ export function valueReply(r: ValueWriteResult, key: string): Reply {
         misreadBy: r.misreadBy,
         representable: true,
         durable: r.durable,
-        message: r.durable ? copy.SAVED : copy.SAVED_NOT_DURABLE,
+        effective: r.effective,
+        message: !r.effective ? copy.SAVED_NOT_EFFECTIVE : r.durable ? copy.SAVED : copy.SAVED_NOT_DURABLE,
         warnings: r.warnings,
       },
     };
@@ -52,7 +53,8 @@ export const valueRoute: Route = {
       const key = field(body, "key");
       const r = writeValue(root, key, field(body, "value"), { acknowledged: field(body, "acknowledged") === true, wait: false });
       // only a saved key reaches here as a listed name (writeValue validated it); a refusal never echoes the key
-      if (r.status === "saved" && typeof key === "string") requests.markKeySet(key);
+      // a save another layer still overrides is not "set" for the AI: no request completes
+      if (r.status === "saved" && r.effective && typeof key === "string") requests.markKeySet(key);
       return valueReply(r, typeof key === "string" ? key : "");
     }),
 };

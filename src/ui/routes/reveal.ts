@@ -2,7 +2,7 @@
 // Only a key listEnv lists (declared, or listed undeclared; a withheld name answers exactly like an unknown one), only
 // the effective value (the highest-precedence applied layer, via readValues, which fails closed when any applied
 // layer cannot be read or parsed), and the body is `{value}` and nothing else. Nothing is logged.
-import { refusedValueFileNames } from "../../core/project.js";
+import { refusedValueFileNames, symlinkedValueFiles } from "../../core/project.js";
 import { listEnvWithNotes, readValues, ValueFileError } from "../../core/status.js";
 import * as copy from "../copy.js";
 import { ReplyError, errorReply, freshProject, guarded, isKey } from "./common.js";
@@ -17,6 +17,8 @@ export const revealRoute: Route = {
       const key = field(body, "key");
       if (!isKey(key)) return errorReply(400, copy.INVALID_KEY);
       const project = freshProject(root);
+      // fail closed: never read a value through a link (even one inside the project) or past an unusable .env* entry
+      if (symlinkedValueFiles(project).length > 0) return errorReply(409, copy.UNREADABLE);
       const refused = refusedValueFileNames(project);
       if (refused === null || refused.length > 0) return errorReply(409, copy.UNREADABLE);
       let entries: ReturnType<typeof listEnvWithNotes>["entries"];

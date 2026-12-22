@@ -4,6 +4,7 @@
 
 import type { SchemaChangeCode } from "../core/schema-edit.js";
 import type { ValueWriteRefusal } from "../core/value-write.js";
+import { GITIGNORE_CAPPED_NOTE } from "../core/project.js";
 
 export const heading = (n: number) => (n === 1 ? "Claude needs 1 value" : `Claude needs ${n} values`);
 export const HELPER = "Only you can see these. Claude is told whether each is set, plus the last 4 characters of long secrets.";
@@ -22,12 +23,16 @@ export const WRITE_RESTORED = "giraffe couldn't save this value. Your file is un
 export const WRITE_FAILED = "giraffe couldn't save this value. Your file is unchanged.";
 export const RESTORE_FAILED =
   "giraffe couldn't finish saving and couldn't put the file back as it was. Check the file before you continue.";
-export const SYMLINK_TARGET = "This value file is a symbolic link, so giraffe won't edit it. Nothing was changed.";
+export const SYMLINK_TARGET =
+  "A value file here is a symbolic link, so giraffe won't write any value until it is a regular file. Nothing was changed.";
 export const NOT_REPRESENTABLE =
   "giraffe can't save this value so every tool reads it the same way. Remove any line break, or avoid mixing quote marks with spaces, # or $. Nothing was saved.";
 export const UNKNOWN_KEY = "giraffe doesn't know this key. Add it to your .env.schema first.";
 export const INVALID_KEY = "That is not a valid key name. Use letters, digits and _, not starting with a digit.";
-export const INVALID_VALUE = "This value can't be saved: it is longer than 64 KiB or contains a NUL character.";
+export const INVALID_VALUE =
+  "This value can't be saved: it is longer than 64 KiB, or it contains a control character (such as a tab) or broken Unicode text. Nothing was saved.";
+export const MULTILINE_INPUT = "The value had a line break, so giraffe did not save it. A value must be a single line. Nothing was saved.";
+export const SAVED_NOT_EFFECTIVE = "Saved, but another file overrides it. giraffe can't change which file wins.";
 export const NOT_ALLOWED = "giraffe won't create a value file here: something that is not a regular file already has that name. Nothing was saved.";
 export const STATE_UNSAFE = "giraffe's state folder (.giraffe) is not a plain folder of plain files, so it changed nothing.";
 export const FAILED = "giraffe couldn't complete this. Reload and check before you try again.";
@@ -63,6 +68,9 @@ export const VALUE_REFUSAL_COPY: Readonly<Record<Exclude<ValueWriteRefusal, "DUP
   READ_FAILED: UNREADABLE,
   FAILED,
 });
+
+/** Shown in the state warnings when a project has more value files than giraffe checks against .gitignore. */
+export const GITIGNORE_CAPPED = GITIGNORE_CAPPED_NOTE;
 
 export const CHANGE_NOT_FOUND = "That change is no longer waiting for you. Reload to see the current list.";
 

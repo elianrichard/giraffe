@@ -30,8 +30,18 @@ import {
   findKeyLines,
   setLiteralValue,
 } from "./line-editor.js";
-import { NoSchemaError, PathNotAllowedError, gitignoreWarnings, projectAtRoot, refusedValueFileNames, resolveAllowedPath, resolveCreatablePath, type Project } from "./project.js";
-import { encodeValue, type Consumer } from "./quoting.js";
+import {
+  NoSchemaError,
+  PathNotAllowedError,
+  gitignoreWarnings,
+  projectAtRoot,
+  refusedValueFileNames,
+  resolveCreatablePath,
+  symlinkedValueFiles,
+  writableValueFilePath,
+  type Project,
+} from "./project.js";
+import { encodeValue, type Consumer, type EncodedValue } from "./quoting.js";
 import { SchemaChangeError, withStateLock } from "./schema-edit.js";
 import { label, listEnvWithNotes, readValues, valueLayerReport, ValueFileError } from "./status.js";
 
@@ -76,6 +86,11 @@ export type ValueWriteResult =
       created: boolean;
       /** gitignore warnings (labelled) for a newly created file. */
       warnings: string[];
+      /**
+       * Re-read after the write (fail closed): the effective value now equals what was saved. false: another layer still
+       * overrides it (or it could not be confirmed): callers must not report the key as set.
+       */
+      effective: boolean;
     }
   | { status: "needs-ack"; misreadBy: Consumer[] }
   | {
@@ -93,6 +108,18 @@ export interface ValueWriteOptions {
   acknowledged?: boolean;
   /** false (servers): a held lock is BUSY at once. Default true (CLI): wait up to 1.5 s. */
   wait?: boolean;
+}
+
+/** Text that is not well-formed UTF-16 (it cannot be written as UTF-8 faithfully). */
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
+/**
+ * encodeValue, except for the empty string: a bare `KEY=` sets NO value in varlock (it does not override a lower
+ * layer), so an explicit empty value is written as `KEY=""`, which docker run --env-file reads literally (the usual
+ * quoting warning applies).
+ */
+function encodeFor(value: string): EncodedValue {
+  return value === "" ? { text: '""', misreadBy: ["docker-run"], representable: true } : encodeValue(value);
 }
 
 class Refusal extends Error {
@@ -151,7 +178,7 @@ function chooseTarget(project: Project, key: string): Target {
     let path: string;
     let bytes: Buffer;
     try {
-      path = resolveAllowedPath(project, name);
+      path = writableValueFilePath(project, name); // unresolved; a link is refused (and checked again by guardedWrite)
       bytes = readFileSync(path);
     } catch {
       return refuse("UNREADABLE");
@@ -168,7 +195,7 @@ function chooseTarget(project: Project, key: string): Target {
   for (const name of [".env.local", ".env"]) {
     if (!applied.includes(name)) continue;
     try {
-      return { path: resolveAllowedPath(project, name), name, exists: true, hasLine: false };
+      return { path: writableValueFilePath(project, name), name, exists: true, hasLine: false };
     } catch {
       return refuse("UNREADABLE");
     }
@@ -176,10 +203,20 @@ function chooseTarget(project: Project, key: string): Target {
   return { path: resolveCreatablePath(project, ".env"), name: ".env", exists: false, hasLine: false };
 }
 
-function locked(root: string, key: string, value: string, opts: ValueWriteOptions): ValueWriteResult {
-  const project = projectAtRoot(root); // fresh: never a snapshot from startup
+/**
+ * Fail closed on the project's `.env*` entries. A value file that is a link (even one pointing inside the project, e.g.
+ * `.env.local -> notes.txt`) would send the secret somewhere else: SYMLINK_TARGET. An entry that is not an allowed
+ * regular file (a dangling link, a directory, a link leaving the project): UNREADABLE.
+ */
+function unsafeEntries(project: Project): void {
+  if (symlinkedValueFiles(project).length > 0) refuse("SYMLINK_TARGET");
   const refused = refusedValueFileNames(project);
   if (refused === null || refused.length > 0) refuse("UNREADABLE");
+}
+
+function locked(root: string, key: string, value: string, opts: ValueWriteOptions): ValueWriteResult {
+  const project = projectAtRoot(root); // fresh: never a snapshot from startup
+  unsafeEntries(project);
 
   let entries: ReturnType<typeof listEnvWithNotes>["entries"];
   try {
@@ -191,7 +228,7 @@ function locked(root: string, key: string, value: string, opts: ValueWriteOption
   if (!entry) return refuse("UNKNOWN_KEY");
   if (entry.managed) return refuse("MANAGED");
 
-  const encoded = encodeValue(value);
+  const encoded = encodeFor(value);
   if (!encoded.representable) return refuse("NOT_REPRESENTABLE"); // the fallback text is never written
   if (encoded.misreadBy.length > 0 && opts.acknowledged !== true) return { status: "needs-ack", misreadBy: [...encoded.misreadBy] };
 
@@ -208,7 +245,13 @@ function locked(root: string, key: string, value: string, opts: ValueWriteOption
     { validate: (b) => parsedMapValidator(original!, intent)(b), createIfMissing: !target.exists },
   );
   const warnings = target.exists ? [] : gitignoreWarnings({ ...project, valueFiles: [target.name] }, label);
-  return { status: "saved", durable: result.durable, misreadBy: [...encoded.misreadBy], file: label(target.name), created: !target.exists, warnings };
+  let effective: boolean;
+  try {
+    effective = readValues(projectAtRoot(root)).get(key) === value; // a Map lookup; fail closed on any error
+  } catch {
+    effective = false;
+  }
+  return { status: "saved", durable: result.durable, misreadBy: [...encoded.misreadBy], file: label(target.name), created: !target.exists, warnings, effective };
 }
 
 /**
@@ -220,11 +263,14 @@ export function writeValue(root: string, key: unknown, value: unknown, opts: Val
   let representable = true;
   try {
     if (typeof key !== "string" || key.length > MAX_KEY_LENGTH || !KEY.test(key)) return refuse("INVALID_KEY");
-    if (typeof value !== "string" || value.includes("\0") || Buffer.byteLength(value, "utf8") > MAX_VALUE_BYTES) return refuse("INVALID_VALUE");
-    const enc = encodeValue(value);
+    if (typeof value !== "string" || value.includes("\0") || LONE_SURROGATE.test(value) || Buffer.byteLength(value, "utf8") > MAX_VALUE_BYTES) {
+      return refuse("INVALID_VALUE");
+    }
+    const enc = encodeFor(value);
     representable = enc.representable;
     misreadBy = enc.representable ? [...enc.misreadBy] : [];
     const project = projectAtRoot(root);
+    unsafeEntries(project); // refuse before the lock too, so a refused write leaves no trace (not even .giraffe/)
     return withStateLock(project, () => locked(root, key, value, opts), { wait: opts.wait !== false });
   } catch (e) {
     const r = codeOf(e);

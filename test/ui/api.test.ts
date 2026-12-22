@@ -151,7 +151,7 @@ describe("brief: named behaviours", () => {
     expect(list.pending[0]!.hash).toBe(listPendingChanges(project)[0]!.hash);
     expect(list.log.length).toBeGreaterThanOrEqual(2);
     const schemaBefore = read(".env.schema");
-    const rej = await f.api(`/api/changes/${b.id}/reject`, {});
+    const rej = await f.api(`/api/changes/${b.id}/reject`, { hash: list.pending[1]!.hash }); // fix round 1: hash-bound
     expect(rej.status).toBe(200);
     expect(read(".env.schema")).toBe(schemaBefore);
     const ok = await f.api(`/api/changes/${a.id}/approve`, { hash: list.pending[0]!.hash });
@@ -160,7 +160,8 @@ describe("brief: named behaviours", () => {
     expect(read(".env.schema")).toContain("# @sensitive\nAPI_KEY=");
     expect(json(await f.api("/api/changes")).pending).toEqual([]);
     // undo the approved change
-    expect((await f.api(`/api/changes/${a.id}/undo`, {})).status).toBe(200);
+    const undoable = (json(await f.api("/api/changes")) as { undoable: Array<{ id: string; hash: string }> }).undoable;
+    expect((await f.api(`/api/changes/${a.id}/undo`, { hash: undoable.find((u) => u.id === a.id)!.hash })).status).toBe(200);
     expect(read(".env.schema")).toBe(schemaBefore);
     expect(readChangeLog(project).at(-1)).toMatchObject({ id: a.id, status: "undone", actor: "user" });
   });

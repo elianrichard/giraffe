@@ -4,7 +4,7 @@
 // names one of them, and the file it resolves to (realpath) lies inside the project root. Callers
 // must use the RETURNED real path for every read and write, never the name they asked for.
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
@@ -183,6 +183,42 @@ export function resolveAllowedPath(project: Project, requested: string): string 
   throw new PathNotAllowedError();
 }
 
+/**
+ * THE rule for writing (or revealing through) value files: a value file that is a symbolic link is never written or read
+ * for a value, even when it points inside the project (a planted `.env.local -> notes.txt` would otherwise receive the
+ * user's secret). Returns the names of every listed value file whose directory entry is a link (or is no longer a
+ * regular file). Callers refuse ALL value writes and reveals while this is non-empty (fail closed). Never throws:
+ * an entry that cannot be lstat-ed is reported.
+ */
+export function symlinkedValueFiles(project: Project): string[] {
+  return project.valueFiles.filter((name) => {
+    try {
+      const st = lstatSync(join(project.root, name));
+      return st.isSymbolicLink() || !st.isFile();
+    } catch {
+      return true;
+    }
+  });
+}
+
+/**
+ * The UNRESOLVED path `<root>/<name>` of an existing value file that may be written: a listed value file whose entry
+ * is a regular file (not a link) inside the real root. Throws PathNotAllowedError otherwise. Pass this path (never a
+ * realpath) to guardedWrite so its own symlink check sees the real directory entry.
+ */
+export function writableValueFilePath(project: Project, name: string): string {
+  if (!project.valueFiles.includes(name)) throw new PathNotAllowedError();
+  try {
+    const root = realpathSync.native(project.root);
+    const target = join(root, name);
+    const st = lstatSync(target);
+    if (st.isSymbolicLink() || !st.isFile() || realpathSync.native(target) !== target) throw new PathNotAllowedError();
+    return target;
+  } catch {
+    throw new PathNotAllowedError();
+  }
+}
+
 const CREATABLE_NAMES: ReadonlySet<string> = new Set([".env", ".env.local"]); // nameable without an environment
 
 /**
@@ -262,4 +298,63 @@ export function gitignoreWarnings(project: Project, display: (name: string) => s
   } catch {
     return ["Cannot verify .gitignore coverage of the value files."];
   }
+}
+
+/** At most this many value files are checked for .gitignore coverage per call (a project with more gets a note). */
+export const GITIGNORE_CHECK_CAP = 32;
+export const GITIGNORE_CAPPED_NOTE = `More than ${GITIGNORE_CHECK_CAP} value files: only the first ${GITIGNORE_CHECK_CAP} were checked for .gitignore coverage.`;
+const GITIGNORE_CACHE_TTL_MS = 5_000;
+const ignoreCache = new Map<string, { signature: string; at: number; ignored: Set<string> }>();
+
+/**
+ * ASYNC gitignoreWarnings for servers (never blocks the event loop): one `git check-ignore --stdin -z` for up to
+ * GITIGNORE_CHECK_CAP names, with the same hardening (core.fsmonitor=false, GIT_* repository variables removed,
+ * timeout). Results are cached per root for a few seconds, keyed by the names and their size/mtime. Never rejects.
+ */
+export async function gitignoreWarningsAsync(project: Project, display: (name: string) => string = (n) => n): Promise<string[]> {
+  const names = project.valueFiles.slice(0, GITIGNORE_CHECK_CAP);
+  const capped = project.valueFiles.length > GITIGNORE_CHECK_CAP ? [GITIGNORE_CAPPED_NOTE] : [];
+  if (names.length === 0) return capped;
+  const signature = names
+    .map((n) => {
+      try {
+        const st = lstatSync(join(project.root, n));
+        return `${n}:${st.size}:${st.mtimeMs}`;
+      } catch {
+        return `${n}:?`;
+      }
+    })
+    .join("\0");
+  const hit = ignoreCache.get(project.root);
+  let ignored: Set<string>;
+  if (hit && hit.signature === signature && Date.now() - hit.at < GITIGNORE_CACHE_TTL_MS) {
+    ignored = hit.ignored;
+  } else {
+    const result = await new Promise<Set<string> | string>((resolve) => {
+      try {
+        const child = execFile(
+          "git",
+          ["-c", "core.fsmonitor=false", "check-ignore", "--stdin", "-z"],
+          { cwd: project.root, timeout: GIT_TIMEOUT_MS, env: gitEnv(), encoding: "utf8", maxBuffer: 1024 * 1024 },
+          (err, stdout) => {
+            const code: unknown = err ? (err as { code?: unknown }).code : 0;
+            if (err && (err as { killed?: boolean }).killed) return resolve("Cannot verify .gitignore coverage of the value files (git timed out).");
+            if (err && code !== 1) return resolve("Cannot verify .gitignore coverage of the value files (git unavailable or not a git repository).");
+            resolve(new Set(String(stdout).split("\0").filter((x) => x !== "")));
+          },
+        );
+        child.stdin?.on("error", () => {});
+        child.stdin?.end(names.map((n) => `${n}\0`).join(""));
+      } catch {
+        resolve("Cannot verify .gitignore coverage of the value files.");
+      }
+    });
+    if (typeof result === "string") return [result, ...capped];
+    ignored = result;
+    ignoreCache.set(project.root, { signature, at: Date.now(), ignored });
+  }
+  return [
+    ...names.filter((n) => !ignored.has(n)).map((n) => `${display(n)} is not ignored by git: it may hold secrets and could be committed.`),
+    ...capped,
+  ];
 }

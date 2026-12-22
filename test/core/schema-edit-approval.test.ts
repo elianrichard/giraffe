@@ -1,6 +1,7 @@
 // Task 13: approval bound to what the user saw (changeHash, required expectedHash), the pending list the UI shows,
 // and the non-blocking lock mode used by the UI server.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -64,7 +65,9 @@ describe("listPendingChanges", () => {
     const list = listPendingChanges(project);
     expect(list).toHaveLength(1);
     expect(list[0]).toMatchObject({ id, change: { kind: "set-sensitive", key: "DB_PASS", sensitive: false } });
-    expect(list[0]!.hash).toBe(changeHash({ id, change: list[0]!.change! }));
+    // fix round 1: the subject also carries the SHA-256 of the schema bytes the change is shown against
+    const digest = createHash("sha256").update(fs.readFileSync(p(".env.schema"))).digest("hex");
+    expect(list[0]!.hash).toBe(changeHash({ for: "pending", id, change: list[0]!.change!, schema: digest }));
   });
 });
 
@@ -136,8 +139,8 @@ describe("non-blocking lock mode", () => {
     const before = schema();
     const t0 = Date.now();
     expect(codeOf(() => approvePending(project, id, hash, { wait: false }))).toBe("LOCKED");
-    expect(codeOf(() => rejectPending(project, id, { wait: false }))).toBe("LOCKED");
-    expect(codeOf(() => undoChange(project, id, { wait: false }))).toBe("LOCKED");
+    expect(codeOf(() => rejectPending(project, id, hash, { wait: false }))).toBe("LOCKED");
+    expect(codeOf(() => undoChange(project, id, hash, { wait: false }))).toBe("LOCKED");
     expect(Date.now() - t0).toBeLessThan(300);
     expect(schema()).toBe(before);
     expect(listPendingChanges(project)).toHaveLength(1);
