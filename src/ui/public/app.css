@@ -89,4 +89,5 @@ input:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
 .empty { color: var(--muted); }
 .fatal { color: var(--error); font-weight: 600; }
 .status { position: sticky; bottom: 0; margin-top: 1.5rem; padding: 0.5rem 0; background: var(--bg); font-weight: 600; }
-.status:empty { display: none; }
+/* kept rendered while empty: a live region must exist before its first message to be announced */
+.status:empty { padding: 0; margin: 0; }

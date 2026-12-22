@@ -235,6 +235,31 @@ describe("approve, reject and undo send the hash the user saw", () => {
     expect(JSON.parse(t.fetch.calls.find((x) => x.url === `/api/changes/${ID1}/reject`)!.init.body!)).toEqual({ hash: "h-null" });
   });
 
+  it("the change feed shows only the latest line of each change (the log is append-only)", async () => {
+    const t = setup({
+      answer: (m, p) =>
+        m === "GET" && p === "/api/changes"
+          ? {
+              status: 200,
+              json: {
+                pending: [],
+                log: [
+                  { id: ID1, at: "2026-12-22T10:00:00.000Z", actor: "ai", change: { kind: "set-sensitive", key: "PORT", sensitive: false }, status: "pending" },
+                  { id: ID1, at: "2026-12-22T10:05:00.000Z", actor: "user", change: { kind: "set-sensitive", key: "PORT", sensitive: false }, status: "applied" },
+                ],
+                undoable: [{ id: ID1, hash: "h1" }],
+              },
+            }
+          : undefined,
+    });
+    await t.app.start();
+    await flush();
+    const text = t.doc.text();
+    expect(text).toContain(`${copy.LOG_STATUS.applied}:`);
+    expect(text).not.toContain(`${copy.LOG_STATUS.pending}:`);
+    expect(t.doc.buttons(copy.UNDO)).toHaveLength(1);
+  });
+
   it("the pending change is shown as a diff with the change's key, rendered as text", async () => {
     const t = setup();
     await t.app.start();
@@ -345,6 +370,17 @@ describe("saving values", () => {
     await t.doc.buttons(copy.saveButton(1))[0]!.fire("click");
     await flush();
     expect(t.rowOf(t.inputFor("DB_URL")).textContent).toContain(odd);
+  });
+
+  it("a gate error (413 'payload too large') is shown as fixed copy, never the raw gate string", async () => {
+    const t = setup({ answer: (m, p) => (p === "/api/value" ? { status: 413, json: { error: "payload too large" } } : undefined) });
+    await t.app.start();
+    await flush();
+    await t.type("DB_URL", "v");
+    await t.doc.buttons(copy.saveButton(1))[0]!.fire("click");
+    await flush();
+    expect(t.rowOf(t.inputFor("DB_URL")).textContent).toContain(copy.FAILED);
+    expect(t.doc.text()).not.toContain("payload too large");
   });
 
   it("inline validation while typing: an unsavable value disables Save and shows the reason", async () => {

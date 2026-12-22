@@ -77,17 +77,40 @@ export function maskedText(m) {
 }
 
 const MAX_VALUE_BYTES = 64 * 1024;
+/** The server's JSON-body gate (MAX_BODY_BYTES in src/ui/server.ts, pinned by test): a bigger POST gets 413 and a reset. */
+export const MAX_BODY_BYTES = 64 * 1024;
+/** The generic error strings of the server's gate (ERR in src/ui/server.ts, pinned by test): never shown as copy. */
+export const GATE_ERRORS = Object.freeze([
+  "bad request",
+  "unauthorized",
+  "forbidden",
+  "not found",
+  "method not allowed",
+  "payload too large",
+  "unsupported media type",
+  "expectation failed",
+  "misdirected request",
+  "internal error",
+]);
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?:^|[^\ud800-\udbff])[\udc00-\udfff]/;
 const LINE_BREAK = /[\r\n]/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const REVEAL_MS = 30_000;
-const LOG_LIMIT = 30;
+const LOG_LIMIT = 30; // changes shown (latest line of each)
 
-/** Why a typed value can't be sent, or null. Mirrors the server's limits; it never invents a stricter rule. */
-export function valueProblem(v) {
+/**
+ * Why a typed value can't be sent for `key`, or null. Mirrors the server's limits and never invents a stricter rule:
+ * the value itself (64 KiB, no NUL, well-formed Unicode) AND the whole request body with JSON escaping, which the
+ * server's body gate caps at MAX_BODY_BYTES (a bigger body is answered 413 with the connection reset).
+ */
+export function valueProblem(v, key = "") {
   if (LINE_BREAK.test(v)) return COPY.MULTILINE_INPUT;
   if (v.includes("\u0000") || LONE_SURROGATE.test(v)) return COPY.VALUE_NOT_SAVABLE;
   if (v.length * 3 > MAX_VALUE_BYTES && new TextEncoder().encode(v).length > MAX_VALUE_BYTES) return COPY.VALUE_NOT_SAVABLE;
+  if (v.length > MAX_BODY_BYTES / 8) {
+    const body = JSON.stringify({ key: String(key), value: v, acknowledged: true });
+    if (new TextEncoder().encode(body).length > MAX_BODY_BYTES) return COPY.VALUE_NOT_SAVABLE;
+  }
   return null;
 }
 
@@ -150,7 +173,8 @@ export function createApp(env) {
   const say = (text) => {
     statusEl.textContent = String(text);
   };
-  const errorText = (json) => (json && typeof json.error === "string" ? json.error : COPY.FAILED);
+  // the routes' errors are fixed copy; the gate's generic strings ("payload too large", ...) are not shown as copy
+  const errorText = (json) => (json && typeof json.error === "string" && !GATE_ERRORS.includes(json.error) ? json.error : COPY.FAILED);
 
   /** Before a session exists: a single message, nothing else on the page. */
   function fatal(text) {
@@ -375,7 +399,7 @@ export function createApp(env) {
     row.el.append(row.msg, row.ack);
 
     row.input.addEventListener("input", () => {
-      row.problem = valueProblem(row.input.value);
+      row.problem = valueProblem(row.input.value, row.key);
       row.ack.hidden = true;
       if (row.problem) setRowMsg(row, [row.problem], "error");
       else setRowMsg(row, [], "");
@@ -565,17 +589,15 @@ export function createApp(env) {
     ui.pendingList.replaceChildren(...(items.length ? items : [el("li", { class: "empty" }, COPY.NO_PENDING)]));
 
     const undoHash = new Map((Array.isArray(c.undoable) ? c.undoable : []).map((u) => [u.id, u.hash]));
-    const log = (Array.isArray(c.log) ? c.log : []).slice().reverse().slice(0, LOG_LIMIT);
+    const log = (Array.isArray(c.log) ? c.log : []).slice().reverse();
     const seen = new Set();
-    const lines = log.map((e) => {
+    const lines = log.filter((e) => !seen.has(e.id) && seen.add(e.id)).slice(0, LOG_LIMIT).map((e) => {
       const li = el("li", {});
       const textId = `g${++seq}`;
       const title = e.change ? COPY.CHANGE_TITLE[e.change.kind] ?? "" : "";
       li.appendChild(el("span", { id: textId }, `${COPY.LOG_STATUS[e.status] ?? ""}: ${title} ${keyOf(e.change)}`.trim()));
       li.appendChild(el("span", { class: "meta" }, ` ${COPY.ACTOR[e.actor] ?? ""} · ${when(e.at)}`));
-      const first = !seen.has(e.id);
-      seen.add(e.id);
-      if (first && e.status === "applied" && undoHash.has(e.id)) {
+      if (e.status === "applied" && undoHash.has(e.id)) {
         li.appendChild(actionButton(COPY.UNDO, textId, () => act(e.id, "undo", undoHash.get(e.id), COPY.CHANGE_UNDONE)));
       }
       return li;

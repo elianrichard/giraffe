@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import * as copy from "../../src/ui/copy.js";
 import * as page from "../../src/ui/public/app.js";
+import { MAX_BODY_BYTES } from "../../src/ui/server.js";
 import { boot, closeAll } from "./harness.js";
 
 const PUB = path.resolve("src/ui/public");
@@ -69,6 +70,14 @@ describe("app.js", () => {
 });
 
 describe("app.css", () => {
+  it("never hides the aria-live status region (an absent live region is not announced)", () => {
+    const css = read("app.css").replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const m of css.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+      if (/\.status\b|#status\b/.test(m[1]!)) expect(m[2], m[1]).not.toMatch(/display\s*:\s*none|visibility\s*:\s*hidden|content-visibility/);
+    }
+    expect(read("index.html")).not.toMatch(/id="status"[^>]*hidden|hidden[^>]*id="status"/);
+  });
+
   it("loads nothing (no url(), no @import) and has a visible focus style", () => {
     const css = read("app.css");
     expect(css).not.toMatch(/url\s*\(|@import|https?:|expression\s*\(/i);
@@ -147,5 +156,49 @@ describe("INVALID_VALUE (carry from Task 13 rounds 3-4)", () => {
     expect(copy.INVALID_VALUE).toMatch(/cursor and editing keys other than Backspace and Ctrl-U are not supported/i);
     expect(copy.INVALID_VALUE).toMatch(/Type or paste the value again\./);
     expect(copy.INVALID_VALUE).toMatch(/Nothing was saved\.$/);
+  });
+});
+
+describe("request size: the page refuses only what the server's body gate would refuse", () => {
+  it("the page's body limit is the server's MAX_BODY_BYTES", () => {
+    expect(page.MAX_BODY_BYTES).toBe(MAX_BODY_BYTES);
+  });
+
+  it("the largest value the page accepts (128-character key, worst-case escaping) is not 413; one more is refused by both", async () => {
+    const f = await boot();
+    const token = await f.login();
+    const key = "K".repeat(128);
+    for (const unit of ["x", "\\", '"', "\u0001", "é", "😀"]) {
+      let n = 0;
+      // largest repeat count the page accepts
+      let lo = 0, hi = 70_000;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (page.valueProblem(unit.repeat(mid), key) === null) lo = mid;
+        else hi = mid - 1;
+      }
+      n = lo;
+      expect(page.valueProblem(unit.repeat(n + 1), key), `${JSON.stringify(unit)} n+1`).toBe(page.COPY.VALUE_NOT_SAVABLE);
+      const ok = await f.post("/api/value", { key, value: unit.repeat(n), acknowledged: true }, { "X-Giraffe-Token": token });
+      expect(ok.status, `${JSON.stringify(unit)} x ${n}`).not.toBe(413);
+      // the boundary is tight for plain ASCII: one more character is what the gate refuses
+      if (unit === "x") {
+        const over = await f
+          .post("/api/value", { key, value: unit.repeat(n + 1), acknowledged: true }, { "X-Giraffe-Token": token })
+          .then((r) => r.status)
+          .catch(() => 413);
+        expect(over).toBe(413);
+      }
+    }
+  });
+});
+
+describe("gate errors", () => {
+  it("the page knows every generic error string the server's gate can send (rendered as fixed copy instead)", () => {
+    const src = fs.readFileSync(path.resolve("src/ui/server.ts"), "utf8");
+    const block = /const ERR = \{([\s\S]*?)\n\}/.exec(src)![1]!;
+    const strings = [...block.matchAll(/\[\d{3}, "([^"]+)"\]/g)].map((m) => m[1]);
+    expect(strings.length).toBeGreaterThan(5);
+    expect([...page.GATE_ERRORS].sort()).toEqual(strings.sort());
   });
 });

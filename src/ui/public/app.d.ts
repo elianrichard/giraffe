@@ -10,7 +10,9 @@ export const COPY: Readonly<Record<string, string | Readonly<Record<string, stri
 export function heading(n: number): string;
 export function saveButton(n: number): string;
 export function maskedText(m: MaskedLike): string;
-export function valueProblem(v: string): string | null;
+export function valueProblem(v: string, key?: string): string | null;
+export const MAX_BODY_BYTES: number;
+export const GATE_ERRORS: readonly string[];
 export function diffLines(change: unknown, entry?: unknown): string[];
 export interface AppEnv {
   document: unknown;
