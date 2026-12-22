@@ -1,4 +1,8 @@
-// The API route table (everything behind the session token). Order does not matter: paths are exact or anchored.
+// The API route table (everything behind the session token). Paths are exact strings or anchored regexes.
+import { changeRoutes } from "./changes.js";
+import { revealRoute } from "./reveal.js";
+import { stateRoute } from "./state.js";
 import type { Route } from "./types.js";
+import { valueRoute } from "./value.js";
 
-export const API_ROUTES: readonly Route[] = [];
+export const API_ROUTES: readonly Route[] = [stateRoute, revealRoute, valueRoute, ...changeRoutes];
