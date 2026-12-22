@@ -12,10 +12,10 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnvSpecDotEnvFile } from "@env-spec/parser";
 import { gitignoreWarnings } from "./gitignore-sync.js";
-import { PathNotAllowedError, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
+import { PathNotAllowedError, readSchemaFile, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
 import { encodeValue } from "./quoting.js";
 import { scanCodeForKeys } from "./scan.js";
-import { ITEM_DECORATORS, isPrintableValueFileDecorator, loadSchema, schemaHeaderIssues, stripBom } from "./schema.js";
+import { ITEM_DECORATORS, isPrintableValueFileDecorator, parseSchema, schemaHeaderIssues, stripBom } from "./schema.js";
 import { ValueFileError, caseVariantValueFiles, label, listEnvWithNotes, readValues, valueLayerUnknownDecorators } from "./status.js";
 
 export interface CheckReport {
@@ -163,8 +163,10 @@ export function runCheck(project: Project, options: RunCheckOptions = {}): Check
   };
 
   let items;
+  let schemaBytes: Uint8Array;
   try {
-    items = loadSchema(project.schemaPath);
+    schemaBytes = readSchemaFile(project).bytes; // ONE secure read (Task 14 fix round 2): items and header from these bytes
+    items = parseSchema(schemaBytes);
   } catch {
     r.cannotVerify.push("the schema could not be read or parsed"); // fixed text: nothing from the file
     return r;
@@ -183,7 +185,7 @@ export function runCheck(project: Project, options: RunCheckOptions = {}): Check
   r.unknownDecorators = sorted(r.schemaUnknownDecorators.map((u) => `${u.key} @${printable(u.decorator)}`));
 
   try {
-    r.headerDecoratorIssues = sorted(schemaHeaderIssues(readFileSync(project.schemaPath)).map(printable));
+    r.headerDecoratorIssues = sorted(schemaHeaderIssues(schemaBytes).map(printable));
   } catch {
     r.cannotVerify.push("the schema header could not be checked");
   }
@@ -215,7 +217,7 @@ export function runCheck(project: Project, options: RunCheckOptions = {}): Check
     if (!(e instanceof ValueFileError) && !(e instanceof PathNotAllowedError)) throw e;
     untrusted.push(e.message); // a file label and fixed text only
   }
-  const { entries, notes } = listEnvWithNotes(project);
+  const { entries, notes } = listEnvWithNotes(project, schemaBytes); // the same bytes: one schema read per check
   if (values !== undefined) {
     for (const note of notes) {
       if (HIDDEN_NOTE.test(note)) r.valueFileNotes.push(note);

@@ -49,7 +49,12 @@ function fsyncDir(dir: string): void {
 }
 
 /** Atomically replace `path` with `data`: exclusive temp file, fsync, rename. Never logs contents. */
-export function atomicWriteFile(path: string, data: Uint8Array, mode = 0o600): void {
+/**
+ * `beforeRename`, if given, runs immediately before the rename and can veto it by throwing (nothing is renamed, the
+ * temp file is removed). rename(2) replaces the DIRECTORY ENTRY at `path`: a symlink or a hard link there is replaced,
+ * never followed, so a link swapped in after the check cannot redirect the write into the file it points at.
+ */
+export function atomicWriteFile(path: string, data: Uint8Array, mode = 0o600, beforeRename?: () => void): void {
   const { fd, tmp } = openExclusiveTemp(path, mode);
   let renamed = false;
   try {
@@ -60,6 +65,7 @@ export function atomicWriteFile(path: string, data: Uint8Array, mode = 0o600): v
     } finally {
       fs.closeSync(fd);
     }
+    beforeRename?.();
     fs.renameSync(tmp, path);
     renamed = true;
   } finally {

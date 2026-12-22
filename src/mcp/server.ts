@@ -28,7 +28,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } fr
 import { GITIGNORE_CAPPED_NOTE, gitignoreWarningsAsync, NoSchemaError, projectAtRoot, type Project } from "../core/project.js";
 import { readChangeLog, SchemaChangeError, submitAiChange, type SchemaChange, type SchemaChangeCode } from "../core/schema-edit.js";
 import { maskValue } from "../core/mask.js";
-import { collectSecrets, isWithheldName, label, listEnvWithNotes, type EnvEntry } from "../core/status.js";
+import { collectSecrets, isWithheldName, label, listEnvWithNotes, secretKeyNames, type EnvEntry } from "../core/status.js";
 import { isUnsafeText } from "../core/text-safety.js";
 import type { RequestStore, UiDeps, UiHandle } from "../ui/server.js";
 import type { CheckReport } from "../core/check.js";
@@ -76,7 +76,7 @@ export const MCP_TEXT = {
     "giraffe could not open the browser page. Ask the user to run `giraffe ui` in a terminal and enter the values there (or `giraffe set KEY`), then call await_value. A key that already had a value is reported \"set\" only when it is saved in the page giraffe mcp opens, so for such a key ask the user instead.",
   WITHHELD_TEXT: "(withheld: this line held text giraffe does not show)",
   HELD_SENSITIVE:
-    "These keys were secret (or undeclared) earlier in this session and the schema now says they are not: giraffe mcp keeps this key hidden until you approve the change in the browser or restart giraffe mcp.",
+    "These keys were secret (or undeclared) earlier in this session and the schema now says they are not. giraffe keeps them hidden until the user approves that change in giraffe's browser page.",
   change: {
     INVALID_INPUT:
       "The schema change is malformed. Use one kind (add, remove, rename, set-description, set-sensitive, set-constraint) with exactly the fields that kind takes.",
@@ -189,7 +189,7 @@ export interface GiraffeMcpDeps {
   /** Test seams for the lower layers (a failing or misbehaving core). */
   core?: {
     submitAiChange?: (project: Project, c: SchemaChange) => { status: "applied" | "pending"; id: string };
-    listEnvWithNotes?: (project: Project) => { entries: EnvEntry[]; notes: string[] };
+    listEnvWithNotes?: (project: Project) => { entries: EnvEntry[]; notes: string[]; fromSchema?: string[] };
     runCheck?: (project: Project) => CheckReport;
   };
 }
@@ -275,24 +275,30 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
   interface View {
     entries: EnvEntry[];
     notes: string[];
+    /** Keys whose shown value is the schema's own default (AI_WRITABLE, see entryOut). */
+    fromSchema: ReadonlySet<string>;
     /** Held keys the schema now calls non-sensitive. */
     held: string[];
     guard: SecretGuard;
   }
   /** One fresh listing through the ratchet. Every listing in this file goes through here. */
   const view = (project: Project): View => {
-    const { entries: raw, notes } = listEnvFn(project);
+    const { entries: raw, notes, fromSchema: schemaKeys = [] } = listEnvFn(project);
+    const fromSchema = new Set(schemaKeys);
     const current = new Set(collectSecrets(project));
     for (const e of raw) if (e.sensitive || e.undeclared) heldKeys.add(e.key);
+    // round 2 (I2): also every key that is secret in ANY value file, applied now or not (another environment's file)
+    for (const k of secretKeyNames(project)) heldKeys.add(k);
     const held: string[] = [];
     const entries = raw.map((e) => {
       if (e.sensitive || !heldKeys.has(e.key)) return e;
       held.push(e.key);
-      if (e.masked.full !== undefined && e.masked.full !== "") current.add(e.masked.full);
+      // a schema default is AI-writable text, never a secret source (round 2, I3)
+      if (e.masked.full !== undefined && e.masked.full !== "" && !fromSchema.has(e.key)) current.add(e.masked.full);
       return asSensitive(e);
     });
     for (const x of current) heldSecrets.add(x);
-    return { entries, notes, held, guard: makeSecretGuard(heldSecrets) };
+    return { entries, notes, fromSchema, held, guard: makeSecretGuard(heldSecrets) };
   };
   /** The guard alone (no listing needed): every secret registered now or earlier in this process. */
   const guardOnly = (project: Project): SecretGuard => {
@@ -368,7 +374,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
    * value holding a registered secret is withheld WHOLE (`{state:"set"}` only, no length, valid null); `withheld` is
    * true then so check_env drops the key from value-derived lists too.
    */
-  const entryOut = (e: EnvEntry, guard: SecretGuard) => {
+  const entryOut = (e: EnvEntry, guard: SecretGuard, fromSchema: ReadonlySet<string>) => {
     const m = e.masked;
     const masked: Record<string, unknown> = { state: C(m.state === "set" ? "set" : "unset") };
     let valid = e.sensitive ? null : e.valid;
@@ -379,6 +385,11 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
           masked.length = m.length;
           masked.last4 = new ValueDerived(m.last4);
         } else if (m.lengthRange !== undefined) masked.lengthRange = C(m.lengthRange);
+      } else if (m.full !== undefined && fromSchema.has(e.key)) {
+        // round 2 (I3): the winning value is the SCHEMA's default: AI-writable text, shown verbatim and never checked
+        // (checking it would make schema defaults a group-testing oracle on registered secrets)
+        masked.length = m.length ?? Array.from(m.full).length;
+        masked.full = A(m.full);
       } else if (m.full !== undefined && !guard.leaks(m.full)) {
         masked.length = m.length ?? Array.from(m.full).length;
         masked.full = new ValueDerived(m.full);
@@ -456,7 +467,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     return {
       guard: v.guard,
       result: {
-        keys: v.entries.map((e) => entryOut(e, v.guard).out),
+        keys: v.entries.map((e) => entryOut(e, v.guard, v.fromSchema).out),
         ...heldOut(v.held),
         notes: v.notes.map(line),
         schemaChanges: aiChanges(project),
@@ -482,7 +493,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     const shown = files.filter((f) => !isUnsafeText(f)).slice(0, MAX_USED_IN);
     return {
       guard: v.guard,
-      result: { ...entryOut(entry, v.guard).out, ...heldOut(v.held.filter((k) => k === entry.key)), usedIn: shown.map(A), usedInFiles: files.length },
+      result: { ...entryOut(entry, v.guard, v.fromSchema).out, ...heldOut(v.held.filter((k) => k === entry.key)), usedIn: shown.map(A), usedInFiles: files.length },
     };
   };
 
@@ -500,7 +511,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     }
     const guard = v?.guard ?? guardOnly(project);
     // non-sensitive (after the ratchet) and not withheld: the only keys a value-derived verdict may name
-    const shownPlain = v === null ? null : new Set(v.entries.filter((e) => !e.sensitive && !entryOut(e, guard).withheld).map((e) => e.key));
+    const shownPlain = v === null ? null : new Set(v.entries.filter((e) => !e.sensitive && !entryOut(e, guard, v!.fromSchema).withheld).map((e) => e.key));
     const keys = (xs: string[]) => xs.filter((k) => KEY.test(k)).map(K);
     const plainOnly = (xs: string[]) => (shownPlain === null ? [] : keys(xs.filter((k) => shownPlain.has(k))));
     const listed = new Set(v?.entries.map((e) => e.key) ?? []);

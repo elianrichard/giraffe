@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { NoSchemaError } from "./project.js";
+import { LinkedFileError, readRegularNoFollow } from "./secure-read.js";
 import {
   ParsedEnvSpecArrayLiteral,
   ParsedEnvSpecFunctionArgs,
@@ -455,8 +456,9 @@ export function parseSchema(bytes: Uint8Array): SchemaItem[] {
 export function loadSchema(schemaPath: string): SchemaItem[] {
   let bytes: Uint8Array;
   try {
-    bytes = readFileSync(schemaPath);
+    bytes = readRegularNoFollow(schemaPath).bytes; // Task 14 fix round 2: never through a link swapped in after discovery
   } catch (e) {
+    if (e instanceof LinkedFileError) throw new NoSchemaError(true);
     // Node's message omits the path for some errors (EISDIR); state it, with the error code only.
     const code = (e as NodeJS.ErrnoException).code;
     throw new Error(`Failed to read schema file: ${schemaPath}${code ? ` (${code})` : ""}`);

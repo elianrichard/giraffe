@@ -313,7 +313,8 @@ describe("p11b / C1: sensitivity only ratchets up inside one MCP process", () =>
     const l = (await s.call("list_env")).json;
     expect(entry(l, "STRIPE_KEY").masked).toEqual({ state: "set", length: 30, last4: "5Gc0" });
     expect(l.heldSensitive).toEqual({ keys: ["STRIPE_KEY"], note: MCP_TEXT.HELD_SENSITIVE });
-    expect(MCP_TEXT.HELD_SENSITIVE).toContain("giraffe mcp keeps this key hidden until you approve the change in the browser or restart giraffe mcp");
+    // fix round 2 (I4, deliberate change): no restart hint (an agent can kill the server), addressed to no one in particular
+    expect(MCP_TEXT.HELD_SENSITIVE).toContain("giraffe keeps them hidden until the user approves that change in giraffe's browser page");
     expect(JSON.stringify(l)).not.toContain(SENTINEL.slice(0, 8));
   });
 

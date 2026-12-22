@@ -41,7 +41,7 @@ export const STATE_UNSAFE = "giraffe's state folder (.giraffe) is not a plain fo
 export const FAILED = "giraffe couldn't complete this. Reload and check before you try again.";
 export const NO_VALUE = "This key has no value yet.";
 export const NO_SCHEMA = 'No .env.schema found here or in any parent directory. Run "varlock init" to create one.';
-export const NO_SCHEMA_REFUSED = "The .env.schema here resolves outside the project or is not a regular file, so giraffe will not use it.";
+export const NO_SCHEMA_REFUSED = "The .env.schema here is a link, has more than one hard link, resolves outside the project or is not a regular file, so giraffe will not use it.";
 export const duplicate = (key: string, file: string, first: number, second: number) =>
   `${key} is defined more than once in ${file} (lines ${first} and ${second}). Remove one, then try again.`;
 

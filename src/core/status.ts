@@ -16,8 +16,8 @@ import {
 } from "@env-spec/parser";
 import { maskValue, type MaskedValue } from "./mask.js";
 import { staticText } from "./parse-compare.js";
-import { PathNotAllowedError, resolveAllowedPath, type Project } from "./project.js";
-import { ITEM_DECORATORS, isBuiltinTypeValue, loadSchema, parseSchema, stripBom } from "./schema.js";
+import { NoSchemaError, PathNotAllowedError, readSchemaFile, resolveAllowedPath, type Project } from "./project.js";
+import { ITEM_DECORATORS, isBuiltinTypeValue, parseSchema, stripBom } from "./schema.js";
 
 const SCHEMA_NAME = ".env.schema";
 const ENV_NAME = /^[A-Za-z0-9_-]+$/;
@@ -122,8 +122,14 @@ function typeInfo(node: unknown): TypeInfo | undefined {
 /** Read and parse one allowlisted file. Throws ValueFileError (name only) on any failure. */
 function readLayer(project: Project, name: string, schemaBytes?: Uint8Array): Layer {
   let text: string;
-  if (name === SCHEMA_NAME && schemaBytes !== undefined) {
-    text = stripBom(schemaBytes).text; // a candidate schema (schema-edit.ts compares before/after exposure)
+  if (name === SCHEMA_NAME) {
+    // bytes already read once (a candidate schema from schema-edit.ts, or the one secure read of this listing);
+    // otherwise the ONE secure read (O_NOFOLLOW, one hard link): never the path through resolveAllowedPath
+    try {
+      text = stripBom(schemaBytes ?? readSchemaFile(project).bytes).text;
+    } catch {
+      throw new ValueFileError(name, "read");
+    }
   } else {
     const real = resolveAllowedPath(project, name); // PathNotAllowedError (fixed text) for anything off the allowlist
     try {
@@ -214,7 +220,7 @@ function effectiveLayers(project: Project, schemaBytes?: Uint8Array): Effective 
       return readLayer(project, name, schemaBytes);
     } catch (e) {
       if (e instanceof ValueFileError || e instanceof PathNotAllowedError) {
-        const scan = rawScan(project, name);
+        const scan = name === SCHEMA_NAME ? null : rawScan(project, name); // the schema is only ever read through readSchemaFile
         failed.push({ name, what: e instanceof ValueFileError ? e.what : "read", keys: scan ? scan.keys : null });
         const count = scan ? ` (${scan.keys.size} value-file entries could not be read)` : "";
         notes.push(`${label(name)} could not be read or parsed, so its values are not shown${count}; the values below may be incomplete.`);
@@ -251,6 +257,26 @@ function effectiveLayers(project: Project, schemaBytes?: Uint8Array): Effective 
     }
   }
   return { layers, failed, notes, schema, ...(envOf !== undefined ? { env: envOf } : {}) };
+}
+
+/**
+ * The schema's bytes through the ONE secure read (Task 14 fix round 2). NoSchemaError for a link or a missing file;
+ * any other failure is a path-only error (never content).
+ */
+function schemaBytesOf(project: Project): Uint8Array {
+  try {
+    return readSchemaFile(project).bytes;
+  } catch (e) {
+    if (e instanceof NoSchemaError) throw e;
+    throw new Error(`Failed to read schema file: ${project.schemaPath}`);
+  }
+}
+function parseSchemaBytes(project: Project, bytes: Uint8Array) {
+  try {
+    return parseSchema(bytes);
+  } catch {
+    throw new Error(`Failed to parse schema file: ${project.schemaPath}`); // no parser message: it can quote content
+  }
 }
 
 /** The winning cell per key across the layers, later overriding earlier. */
@@ -333,11 +359,25 @@ function validate(t: TypeInfo | undefined, value: string): boolean | null {
 // Listing
 
 /** `listEnv` plus the notes (environment-specific files not applied, unreadable files). Notes never contain values. */
-export function listEnvWithNotes(project: Project, schemaBytes?: Uint8Array): { entries: EnvEntry[]; notes: string[] } {
-  // throws a path-only (or content-free) error if the schema is unusable
-  const items = schemaBytes !== undefined ? parseSchema(schemaBytes) : loadSchema(project.schemaPath);
-  const { layers, failed, notes, schema } = effectiveLayers(project, schemaBytes);
+export function listEnvWithNotes(
+  project: Project,
+  schemaBytes?: Uint8Array,
+): {
+  entries: EnvEntry[];
+  notes: string[];
+  /**
+   * Keys whose shown value (a non-sensitive `masked.full`) is the SCHEMA's own default: the schema layer won. That text
+   * is schema text, not value-file text (Task 14 fix round 2, I3: the MCP shows it verbatim and never checks it).
+   */
+  fromSchema: string[];
+} {
+  // ONE read of the schema for the whole listing (items and the schema layer); a path-only or fixed error if unusable
+  const bytes = schemaBytes ?? schemaBytesOf(project);
+  const items = schemaBytes !== undefined ? parseSchema(schemaBytes) : parseSchemaBytes(project, bytes);
+  const { layers, failed, notes, schema } = effectiveLayers(project, bytes);
   const effective = merge(layers);
+  const winner = new Map<string, string>();
+  for (const l of layers) for (const k of l.cells.keys()) winner.set(k, l.name);
   // A layer we could not use may override anything: its keys (recovered by a raw scan) are reported as set with
   // no detail, even when a lower layer has them (only keys ALREADY listed are affected). An unreadable file with unknown keys hides every present value.
   const hidden = new Set<string>();
@@ -385,7 +425,8 @@ export function listEnvWithNotes(project: Project, schemaBytes?: Uint8Array): { 
     entries.push(build(key, { description: "", sensitive: true, required: false, managed: false, undeclared: true }));
   }
   if (withheld > 0) notes.push(`${withheld} undeclared entries with unusual names were hidden.`);
-  return { entries, notes };
+  const fromSchema = entries.filter((e) => e.masked.full !== undefined && winner.get(e.key) === SCHEMA_NAME).map((e) => e.key);
+  return { entries, notes, fromSchema };
 }
 
 /**
@@ -554,19 +595,43 @@ function unusualName(name: string, cell?: Cell): boolean {
  * Never throws.
  */
 export function collectSecrets(project: Project): string[] {
+  return scanSecrets(project).values;
+}
+
+/**
+ * The NAMES of every key collectSecrets treats as secret, in the schema and EVERY value file (files not applied now
+ * included), plus every key of a file that cannot be parsed (raw scan; null scan: nothing to name). Names only.
+ * Task 14 fix round 2 (I2): giraffe mcp holds these keys, so selecting another environment later exposes nothing.
+ */
+export function secretKeyNames(project: Project): string[] {
+  return scanSecrets(project).keys;
+}
+
+/**
+ * Task 14 fix round 2 (I3): the SCHEMA layer's own values (defaults written in `.env.schema`) are never registered as
+ * secrets: that text is AI-writable (a shell can plant guesses there), and registering it would make the secret check
+ * an oracle on value files. Its sensitivity still comes from the schema; its values are masked as usual.
+ */
+function scanSecrets(project: Project): { values: string[]; keys: string[] } {
   const out = new Set<string>();
+  const keys = new Set<string>();
   let sensitiveByKey = new Map<string, boolean>();
+  let schemaBytes: Uint8Array | undefined;
   try {
-    sensitiveByKey = new Map(loadSchema(project.schemaPath).map((i) => [i.key, i.sensitive]));
+    schemaBytes = readSchemaFile(project).bytes; // ONE read: the items and the schema layer come from the same bytes
+    sensitiveByKey = new Map(parseSchema(schemaBytes).map((i) => [i.key, i.sensitive]));
   } catch {
     // unusable schema: every key counts as sensitive
   }
   const layers: Layer[] = [];
   for (const name of [SCHEMA_NAME, ...project.valueFiles]) {
     try {
-      layers.push(readLayer(project, name));
+      layers.push(readLayer(project, name, schemaBytes));
     } catch {
-      for (const v of rawScan(project, name)?.values ?? []) out.add(v);
+      if (name === SCHEMA_NAME) continue; // never a secret source (see above)
+      const scan = rawScan(project, name);
+      for (const v of scan?.values ?? []) out.add(v);
+      for (const k of scan?.keys ?? []) keys.add(k);
     }
   }
   const declaredKeys = new Set(sensitiveByKey.keys());
@@ -574,8 +639,11 @@ export function collectSecrets(project: Project): string[] {
   for (const layer of layers) {
     for (const [key, forms] of layer.forms) {
       if (layer.name !== SCHEMA_NAME && !declaredKeys.has(key) && unusualName(key, layer.cells.get(key))) out.add(key); // a pasted token read as a key
-      if ((sensitiveByKey.get(key) ?? true) || marked.has(key)) for (const f of forms) out.add(f);
+      if ((sensitiveByKey.get(key) ?? true) || marked.has(key)) {
+        keys.add(key);
+        if (layer.name !== SCHEMA_NAME) for (const f of forms) out.add(f);
+      }
     }
   }
-  return [...out];
+  return { values: [...out], keys: [...keys] };
 }

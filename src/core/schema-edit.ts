@@ -27,7 +27,7 @@ import {
   parseEnvSpecDotEnvFile,
 } from "@env-spec/parser";
 import { atomicCreateFile, atomicWriteFile } from "./atomic-write.js";
-import { decoratorShape, guardedWrite, parsedMapValidator, UnverifiableFileError, WriteGuardError, type IntendedChange } from "./guarded-write.js";
+import { decoratorShape, guardedWrite, parsedMapValidator, UnverifiableFileError, WriteGuardError, type FileIdentity, type IntendedChange } from "./guarded-write.js";
 import {
   AmbiguousKeyError,
   KeyExistsError,
@@ -40,7 +40,7 @@ import {
   type EditResult,
 } from "./line-editor.js";
 import { valueShape } from "./parse-compare.js";
-import { projectAtRoot, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
+import { projectAtRoot, readSchemaFile, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
 import { BUILTIN_TYPES, NO_SENSITIVE_TYPES, parseSchema, readSchemaDefaults, schemaHeaderIsModelled, stripBom, typeNameOf, type SchemaItem } from "./schema.js";
 import { isWithheldName, listEnvWithNotes, readValues, valueLayerReport } from "./status.js";
 import { isUnsafeText } from "./text-safety.js";
@@ -997,7 +997,7 @@ const sha256Hex = (b: Uint8Array) => crypto.createHash("sha256").update(b).diges
 /** SHA-256 of the schema bytes as they are now ("unreadable" when they cannot be read: such a hash never matches a later good read). */
 function schemaDigest(project: Project): string {
   try {
-    return sha256Hex(fs.readFileSync(resolveAllowedPath(project, ".env.schema")));
+    return sha256Hex(readSchemaFile(project).bytes); // the one secure read: never through a link
   } catch {
     return "unreadable";
   }
@@ -1054,12 +1054,20 @@ export function listUndoable(project: Project): Array<{ id: string; hash: string
 // ---------------------------------------------------------------------------------------------
 // Applying
 
-function readSchemaBytes(project: Project): { path: string; bytes: Uint8Array } {
+/**
+ * The schema for an edit (Task 14 fix round 2): read through the ONE secure open (O_NOFOLLOW, fstat: regular, one hard
+ * link) at `<root>/.env.schema` itself, never a realpath (a link swapped in would otherwise redirect the write into the
+ * file it points at). `id` is the opened file's dev/ino: the write is refused unless the same file is still there.
+ */
+function readSchemaBytes(project: Project): { path: string; bytes: Uint8Array; id: FileIdentity } {
   let path: string;
   let bytes: Buffer;
+  let id: FileIdentity;
   try {
-    path = resolveAllowedPath(project, ".env.schema");
-    bytes = fs.readFileSync(path);
+    path = join(project.root, ".env.schema");
+    const r = readSchemaFile(project);
+    bytes = r.bytes;
+    id = { dev: r.dev, ino: r.ino };
   } catch {
     return fail("GUARD");
   }
@@ -1068,7 +1076,7 @@ function readSchemaBytes(project: Project): { path: string; bytes: Uint8Array } 
   } catch {
     fail("UNVERIFIABLE");
   }
-  return { path, bytes: new Uint8Array(bytes) };
+  return { path, bytes: new Uint8Array(bytes), id };
 }
 
 /** Map any guard / I/O error to a typed error. Never the original message. */
@@ -1162,14 +1170,14 @@ function snapshotPaths(dir: string, id: string): { before: string; after: string
 }
 
 /** Write `next` over the schema through the guard, requiring that it still holds `expected`. */
-function writeSchema(path: string, expected: Uint8Array, plan: Plan): boolean {
+function writeSchema(path: string, id: FileIdentity, expected: Uint8Array, plan: Plan): boolean {
   return guardedWrite(
     path,
     (o) => {
       if (!Buffer.from(o).equals(Buffer.from(expected))) throw new SchemaChangeError("CONCURRENT");
       return plan.edit;
     },
-    { validate: parsedMapValidator(expected, plan.intent) },
+    { validate: parsedMapValidator(expected, plan.intent), identity: id }, // the same file that was read, until the rename
   ).durable;
 }
 
@@ -1187,7 +1195,8 @@ function removeQuietly(...paths: string[]): void {
  * Apply a planned change (already classified or approved). Snapshots of the schema before/after are written first so the
  * change can be undone; the log entry is appended only after every write returned, with the real outcome.
  */
-function apply(project: Project, dir: string, id: string, actor: "ai" | "user", c: SchemaChange, schemaPath: string, before: Uint8Array, plan: Plan): void {
+function apply(project: Project, dir: string, id: string, actor: "ai" | "user", c: SchemaChange, schema: { path: string; id: FileIdentity }, before: Uint8Array, plan: Plan): void {
+  const schemaPath = schema.path;
   const snaps = snapshotPaths(dir, id);
   try {
     atomicCreateFile(snaps.before, before, 0o600);
@@ -1200,9 +1209,9 @@ function apply(project: Project, dir: string, id: string, actor: "ai" | "user", 
   try {
     if (c.kind === "rename") {
       const paths = planValueRenames(project, c.from, c.to);
-      durable = renameTransaction(paths, c.from, c.to, () => writeSchema(schemaPath, before, plan));
+      durable = renameTransaction(paths, c.from, c.to, () => writeSchema(schemaPath, schema.id, before, plan));
     } else {
-      durable = writeSchema(schemaPath, before, plan);
+      durable = writeSchema(schemaPath, schema.id, before, plan);
     }
   } catch (e) {
     removeQuietly(snaps.before, snaps.after);
@@ -1377,7 +1386,7 @@ function allowlistHolds(project: Project, before: Uint8Array, after: Uint8Array,
  * reveal names the AI cannot see); for the user it is refused (KEY_EXISTS → STALE).
  */
 function prepare(project: Project, c: SchemaChange, actor: "ai" | "user") {
-  const { path, bytes } = readSchemaBytes(project);
+  const { path, bytes, id } = readSchemaBytes(project);
   const items = parseSchema(bytes);
   const plan = planChange(bytes, c);
   let hold = false;
@@ -1423,7 +1432,7 @@ function prepare(project: Project, c: SchemaChange, actor: "ai" | "user") {
       before: secret,
       after: secretOf(layeredAfter),
     }) === "widening";
-  return { path, bytes, plan, widening };
+  return { path, id, bytes, plan, widening };
 }
 
 /**
@@ -1466,7 +1475,7 @@ function submitUnsafe(project: Project, c: SchemaChange): { status: "applied" | 
       appendLog(project, { id, at: new Date().toISOString(), actor: "ai", change, status: "pending" });
       return { status: "pending" as const, id };
     }
-    apply(live, dir, id, "ai", change, prepared.path, prepared.bytes, prepared.plan);
+    apply(live, dir, id, "ai", change, { path: prepared.path, id: prepared.id }, prepared.bytes, prepared.plan);
     return { status: "applied" as const, id };
   });
 }
@@ -1510,7 +1519,7 @@ export function approvePending(project: Project, id: string, expectedHash: strin
       appendLog(project, { id, at: new Date().toISOString(), actor: "user", change: logged, status: "rejected", reason: "STALE" });
       return fail("STALE");
     }
-    apply(live, dir, id, "user", change, prepared.path, prepared.bytes, prepared.plan);
+    apply(live, dir, id, "user", change, { path: prepared.path, id: prepared.id }, prepared.bytes, prepared.plan);
     drop();
   }, opts);
 }
@@ -1556,7 +1565,7 @@ export function undoChange(project: Project, id: string, expectedHash: string, o
     const after = readState(snaps.after);
     if (!before || !after) return fail("NOT_UNDOABLE");
     const live = rediscover(project);
-    const { path, bytes } = readSchemaBytes(live);
+    const { path, bytes, id: schemaId } = readSchemaBytes(live);
     if (!Buffer.from(bytes).equals(after)) return fail("CONCURRENT");
     const lines = rawLines(bytes).lines.length;
     const restoreLines = rawLines(before).lines.length;
@@ -1574,6 +1583,7 @@ export function undoChange(project: Project, id: string, expectedHash: string, o
             if (!Buffer.from(b).equals(before)) throw new Error("not the snapshot");
             parseSchema(b);
           },
+          identity: schemaId,
         },
       ).durable;
     let durable: boolean;

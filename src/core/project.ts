@@ -7,6 +7,7 @@
 import { execFile } from "node:child_process";
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { LinkedFileError, readRegularNoFollow, type SecureRead } from "./secure-read.js";
 
 /**
  * varlock's value files, lowest to highest precedence (the schema, `.env.schema`, is below all of these).
@@ -33,7 +34,7 @@ export class NoSchemaError extends Error {
   constructor(readonly refused = false) {
     super(
       refused
-        ? "The .env.schema here resolves outside the project or is not a regular file, so giraffe will not use it."
+        ? "The .env.schema here is a link, has more than one hard link, resolves outside the project or is not a regular file, so giraffe will not use it."
         : 'No .env.schema found here or in any parent directory. Run "varlock init" to create one.',
     );
     this.name = "NoSchemaError";
@@ -89,6 +90,22 @@ function schemaMarkerPath(realRoot: string): string | undefined {
     return undefined;
   }
   return allowedRealPath(realRoot, SCHEMA_NAME);
+}
+
+/**
+ * THE way to read the schema (Task 14 fix round 2): one O_NOFOLLOW open of `<root>/.env.schema`, fstat of that fd
+ * (regular, one hard link), bytes read from the same fd. A schema swapped for a link after discovery is refused with
+ * NoSchemaError(true); a missing one with NoSchemaError(). Other I/O errors propagate (callers map them to fixed text).
+ * Never re-read the path after this: pass the bytes on.
+ */
+export function readSchemaFile(project: Project): SecureRead {
+  try {
+    return readRegularNoFollow(join(project.root, SCHEMA_NAME));
+  } catch (e) {
+    if (e instanceof LinkedFileError) throw new NoSchemaError(true);
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new NoSchemaError();
+    throw e;
+  }
 }
 
 /**
@@ -189,7 +206,9 @@ export function resolveAllowedPath(project: Project, requested: string): string 
   const allowed = new Set([...project.valueFiles, SCHEMA_NAME]);
   if (allowed.has(name)) {
     try {
-      const real = allowedRealPath(realpathSync.native(project.root), name);
+      // the schema keeps the marker rule (no symlink, one hard link); value files keep theirs
+      const realRoot = realpathSync.native(project.root);
+      const real = name === SCHEMA_NAME ? schemaMarkerPath(realRoot) : allowedRealPath(realRoot, name);
       if (real !== undefined) return real;
     } catch {
       // fall through

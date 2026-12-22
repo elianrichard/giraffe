@@ -103,7 +103,7 @@ describe("findProject: schema marker", () => {
     const err = thrown(() => findProject(path.join(dir, "p2")));
     expect(err).toBeInstanceOf(NoSchemaError);
     expect(err.message).not.toContain("varlock init"); // a schema IS present: do not claim none was found
-    expect(err.message).toMatch(/resolves outside the project or is not a regular file/);
+    expect(err.message).toMatch(/is a link, has more than one hard link, resolves outside the project or is not a regular file/);
     expect(err.message).not.toContain(outside);
     expect(err.stack ?? "").not.toMatch(/\n\s+at /);
   });

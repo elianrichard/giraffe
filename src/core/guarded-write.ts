@@ -16,6 +16,7 @@ import {
   type ParsedEnvSpecDecorator,
 } from "@env-spec/parser";
 import { atomicCreateFile, atomicWriteFile } from "./atomic-write.js";
+import { assertSameFile, readRegularNoFollow } from "./secure-read.js";
 import type { EditResult } from "./line-editor.js";
 import { staticText, valueShape, type Shape } from "./parse-compare.js";
 
@@ -50,6 +51,12 @@ export class UnverifiableFileError extends Error {
     super(`giraffe can't safely edit this file: ${path} (it does not parse, so changes cannot be verified; nothing was changed)`);
     this.name = "UnverifiableFileError";
   }
+}
+
+/** A file's identity as read through readRegularNoFollow (Task 14 fix round 2: the schema). */
+export interface FileIdentity {
+  dev: number;
+  ino: number;
 }
 
 export interface GuardedWriteResult {
@@ -106,8 +113,30 @@ function spanIsHonest(original: Buffer, result: Buffer, span: EditResult["span"]
 export function guardedWrite(
   path: string,
   edit: (original: Uint8Array) => EditResult,
-  opts: { validate?: (bytes: Uint8Array) => void; createIfMissing?: boolean } = {},
+  opts: {
+    validate?: (bytes: Uint8Array) => void;
+    createIfMissing?: boolean;
+    /**
+     * The file must be exactly this one (dev/ino), a regular file with one hard link and never a symlink: every read
+     * goes through readRegularNoFollow, and the identity is checked again immediately before the rename.
+     */
+    identity?: FileIdentity;
+  } = {},
 ): GuardedWriteResult {
+  const identity = opts.identity;
+  /** Bytes at `path` now, or a refusal when the file there is not `identity`. */
+  const readSame = (): Buffer => {
+    let r;
+    try {
+      r = readRegularNoFollow(path);
+    } catch {
+      throw new WriteGuardError(path, "the file changed while it was being edited", "CONCURRENT_MODIFICATION");
+    }
+    if (r.dev !== identity!.dev || r.ino !== identity!.ino) {
+      throw new WriteGuardError(path, "the file changed while it was being edited", "CONCURRENT_MODIFICATION");
+    }
+    return r.bytes;
+  };
   // A symlink target would be REPLACED by the atomic rename, leaving the real file stale: refuse.
   let kind: "file" | "missing" | "symlink";
   try {
@@ -123,7 +152,9 @@ export function guardedWrite(
   const existed = kind === "file";
 
   let original: Buffer;
-  if (existed) {
+  if (existed && identity) {
+    original = readSame();
+  } else if (existed) {
     try {
       original = readFileSync(path);
     } catch {
@@ -163,7 +194,7 @@ export function guardedWrite(
     if (lstatSync(path).isSymbolicLink()) {
       throw new WriteGuardError(path, "the target is a symbolic link", "SYMLINK_TARGET");
     }
-    current = readFileSync(path);
+    current = identity ? readSame() : readFileSync(path);
   } catch (e) {
     if (e instanceof WriteGuardError) throw e;
     unreadable = (e as NodeJS.ErrnoException).code !== "ENOENT";
@@ -175,10 +206,22 @@ export function guardedWrite(
 
   if (!existed) return createExclusively(path, intended);
 
+  // the same file, still regular and single-link, right before the rename (the rename itself replaces a link swapped
+  // in after this check: it never writes through it; see atomicWriteFile)
+  const beforeRename = identity
+    ? () => {
+        try {
+          assertSameFile(path, identity);
+        } catch {
+          throw new WriteGuardError(path, "the file changed while it was being edited", "CONCURRENT_MODIFICATION");
+        }
+      }
+    : undefined;
   try {
-    atomicWriteFile(path, new Uint8Array(intended));
+    atomicWriteFile(path, new Uint8Array(intended), 0o600, beforeRename);
     return { durable: true };
   } catch (writeError) {
+    if (writeError instanceof WriteGuardError) throw writeError; // vetoed before the rename: nothing was written
     let now: Buffer | undefined;
     try {
       now = readFileSync(path);

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as parser from "@env-spec/parser";
+import { NoSchemaError } from "../../src/core/project.js";
 import { SUPPORTED_VARLOCK, loadSchema, parseSchema, readSchemaDefaults, stripBom, type SchemaItem } from "../../src/core/schema.js";
 
 const FIXTURE = join(import.meta.dirname, "..", "fixtures", "sample.env.schema");
@@ -331,11 +332,13 @@ describe("loadSchema", () => {
       const p = join(dir, "does-not-exist.env.schema");
       expect(() => loadSchema(p)).toThrowError(p);
     });
-    it("directory path throws an error naming the path", () => {
+    // Task 14 fix round 2 (deliberate change): the schema is read through one O_NOFOLLOW open + fstat; anything that is
+    // not a single-link regular file (a directory included) is refused with the fixed NoSchemaError(true) text.
+    it("directory path is refused with the fixed text (not a regular file)", () => {
       const p = join(dir, "a-directory");
       mkdirSync(p);
       writeFileSync(join(dir, "a-directory", "secret.txt"), "sup3r-s3cret");
-      expect(() => loadSchema(p)).toThrowError(p);
+      expect(() => loadSchema(p)).toThrowError(new NoSchemaError(true).message);
       expect(() => loadSchema(p)).not.toThrowError(/sup3r-s3cret/);
     });
   });
