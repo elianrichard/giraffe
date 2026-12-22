@@ -238,7 +238,6 @@ Log lives in `.giraffe/changes.jsonl` (mode 0600, structure only, never values);
 - [ ] **Step 4: Run** — expect PASS.
 - [ ] **Step 5: Commit:** `feat: hardened local ui server`.
 
-- **Carry (binding, after the Task 11 reviews):** `src/core/schema-edit.ts` takes `.giraffe/lock` with a blocking `Atomics.wait` (up to 1.5 s). Server code must not block the event loop: either add a non-blocking acquire, or fail fast with a fixed `busy, retry` response (HTTP 503) when the lock is held. Add a test that a held lock yields the fixed 503 text without stalling other requests. Pass `label` to `gitignoreWarnings` in every UI response (it prints raw env-specific value file names by default).
 
 ### Task 13: Browser form and `giraffe set`
 
@@ -253,6 +252,8 @@ Log lives in `.giraffe/changes.jsonl` (mode 0600, structure only, never values);
 - [ ] **Step 5: Commit:** `feat: browser value form`.
 
 - **Carry (binding, after the Task 11 reviews):** (1) approval is bound to what the user saw: `GET /api/changes` returns a `hash` (SHA-256 of the canonical JSON of the pending change) with each entry; `POST /api/changes/:id/approve` requires the same `hash` and `approvePending(project, id, expectedHash)` (extend Task 11's function) refuses a mismatch with a fixed error, so a pending entry swapped between display and click is never applied; test it. (2) Value writes (`POST /api/value`, `giraffe set`) take `.giraffe/lock` around classification-sensitive read/write so a value cannot appear between an AI edit's classification and its write; test with an interleaving. (3) Approve/reject/undo are USER-ONLY and exist only behind the session token. (4) Use `resolveCreatablePath` for the first save (see ledger) and map guard error codes to fixed copy, never `err.message`.
+
+- **Carry (binding, after the Task 11 reviews):** `src/core/schema-edit.ts` takes `.giraffe/lock` with a blocking `Atomics.wait` (up to 1.5 s). Routes that call Task 11 functions (submit/approve/reject/undo) or value writes that take the lock (Task 12 has no such routes yet, so the 503 test lives here) must not block the event loop: either add a non-blocking acquire, or fail fast with a fixed `busy, retry` response (HTTP 503) when the lock is held. Add a test that a held lock yields the fixed 503 text without stalling other requests. Pass `label` to `gitignoreWarnings` in every UI response (it prints raw env-specific value file names by default).
 
 ### Task 14: MCP server
 
