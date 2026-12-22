@@ -2,6 +2,7 @@
 // GIT_TIMEOUT_MS per file, so nothing a server route reaches may import this module (test/ui/api-fix2.test.ts scans
 // the import closure of src/ui). Servers use gitignoreWarningsAsync in project.ts.
 import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { GIT_TIMEOUT_MS, gitEnv, type Project } from "./project.js";
 
 /**
@@ -49,11 +50,24 @@ function gitSync(cwd: string, args: string[]): string {
   });
 }
 
-/** The work tree root of the git repository holding `cwd` (`git rev-parse --show-toplevel`), or null. Never throws. */
-export function gitTopLevel(cwd: string): string | null {
+/**
+ * The git work tree holding `cwd`: its root, and whether it is a LINKED worktree (`git worktree add`), i.e. its git dir
+ * differs from the common git dir. Null when `cwd` is not in a work tree or git fails. Never throws.
+ */
+export function gitLayout(cwd: string): { top: string; linkedWorktree: boolean } | null {
   try {
-    const out = gitSync(cwd, ["rev-parse", "--show-toplevel"]).replace(/\r?\n$/, "");
-    return out === "" ? null : out;
+    const [top, gitDir, commonDir] = gitSync(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])
+      .split(/\r?\n/)
+      .filter((l) => l !== "");
+    if (!top || !gitDir || !commonDir) return null;
+    const real = (p: string) => {
+      try {
+        return realpathSync.native(p);
+      } catch {
+        return p;
+      }
+    };
+    return { top, linkedWorktree: real(gitDir) !== real(commonDir) };
   } catch {
     return null;
   }

@@ -184,9 +184,9 @@ describe("I3: verify does not report success while required entries are missing 
     expect(verifyClaudeSetup(findProject(dir), env).sandboxReadDeny).toBe("not-configured");
   });
 
-  it("(c) sandbox.filesystem.disabled: true is not configured", () => {
+  it("(c) sandbox.filesystem.disabled: true is not configured (set in user settings: its Scope is User or managed)", () => {
     planClaudeSetup(project(BASIC), { env, enableSandbox: true }).apply();
-    edit((s) => (s.sandbox.filesystem.disabled = true), p(".claude", "settings.local.json"));
+    fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ sandbox: { filesystem: { disabled: true } } }));
     const st = verifyClaudeSetup(findProject(dir), env);
     expect(st.sandboxReadDeny).toBe("not-configured");
     expect(st.sandboxWriteDeny).toBe("not-configured");

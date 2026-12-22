@@ -10,6 +10,7 @@ import {
   planClaudeSetup,
   setupIncomplete,
   verifyClaudeSetup,
+  WORKTREE_NOTE,
   type SetupEnv,
 } from "../agent/claude-setup.js";
 import { LIMITS_DETAILS, LIMITS_STATEMENT } from "../agent/limits.js";
@@ -103,6 +104,7 @@ export async function runInitCommand(cwd: string, args: string[], io: Io, term: 
         if (sb.changed) {
           io.out(sb.diff);
           sb.apply();
+          if (sb.worktree) io.out(WORKTREE_NOTE);
           io.out(
             "Sandbox settings written. Restart Claude Code so it picks them up (on Linux and WSL2 a sandbox path must exist when Claude Code starts, and bubblewrap and socat must be installed).",
           );
