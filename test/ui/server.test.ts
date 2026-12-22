@@ -363,9 +363,14 @@ describe("no path or filename from a request is used", () => {
     const src = stripComments(fs.readFileSync(path.resolve("src/ui/server.ts"), "utf8"));
     const imports = [...src.matchAll(/from "([^"]+)"/g)].map((m) => m[1]!);
     expect(imports.filter((i) => i.startsWith(".")).sort()).toEqual(
-      ["../core/project.js", "./launch-file.js", "./requests.js", "./routes/index.js", "./routes/types.js"],
+      ["../core/project.js", "./assets.js", "./launch-file.js", "./requests.js", "./routes/index.js", "./routes/types.js"],
     );
     expect(fs.readFileSync(path.resolve("src/ui/server.ts"), "utf8")).toMatch(/import type \{ Project \} from "\.\.\/core\/project\.js"/);
+    // Task 13b: ./assets.js reads ONLY the three page files from src/ui/public (fixed names, read-only, no request input)
+    const assets = stripComments(fs.readFileSync(path.resolve("src/ui/assets.ts"), "utf8"));
+    expect(assets).not.toMatch(/writeFile|appendFile|createWriteStream|mkdir|rename\(|unlink|from "\.\.?\//);
+    expect([...assets.matchAll(/readFileSync\(/g)]).toHaveLength(1);
+    expect(assets).toMatch(/new URL\(`\.\/public\/\$\{file\}`, import\.meta\.url\)/);
     const launch = stripComments(fs.readFileSync(path.resolve("src/ui/launch-file.ts"), "utf8"));
     expect(launch).not.toMatch(/from "\.\.?\//); // the page writer imports nothing from the project
   });

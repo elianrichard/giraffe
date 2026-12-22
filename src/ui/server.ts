@@ -31,6 +31,7 @@ import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import type { Project } from "../core/project.js";
+import { pageAssets } from "./assets.js";
 import { writeLaunchFile, type LaunchFile } from "./launch-file.js";
 import { RequestStore } from "./requests.js";
 import { API_ROUTES } from "./routes/index.js";
@@ -111,35 +112,8 @@ const SECURITY_HEADERS: Record<string, string> = {
   "Cross-Origin-Resource-Policy": "same-origin",
 };
 
-// Placeholder page (Task 13b replaces it). app.js only exchanges the launch code, drops it from the address bar
-// and shows "ok", so the launch path can be checked end to end in a real browser.
-const PLACEHOLDER_JS = `const p = new URLSearchParams(location.search);
-const code = p.get("code");
-const out = document.getElementById("app");
-history.replaceState(null, "", "/");
-if (code) {
-  fetch("/api/session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) })
-    .then((r) => { out.textContent = r.ok ? "ok" : "not signed in"; })
-    .catch(() => { out.textContent = "not signed in"; });
-}
-`;
-
-// Fixed in-memory static files; the keys are the only static paths served.
-const STATIC_FILES: ReadonlyMap<string, { type: string; body: Buffer }> = new Map([
-  [
-    "/",
-    {
-      type: "text/html; charset=utf-8",
-      body: Buffer.from(
-        '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>giraffe</title>' +
-          '<link rel="stylesheet" href="/app.css"></head><body><div id="app"></div>' +
-          '<script type="module" src="/app.js"></script></body></html>',
-      ),
-    },
-  ],
-  ["/app.js", { type: "text/javascript; charset=utf-8", body: Buffer.from(PLACEHOLDER_JS) }],
-  ["/app.css", { type: "text/css; charset=utf-8", body: Buffer.from("/* placeholder: replaced by the form (Task 13b) */\n") }],
-]);
+// The page (src/ui/public: index.html, app.js, app.css) is read into memory by ./assets.js when startUi runs; the
+// map's keys are the only static paths served. No request value is ever used as a file path.
 
 const ERR = {
   badRequest: [400, "bad request"],
@@ -370,7 +344,7 @@ export async function startUi(project: Project, deps: UiDeps = {}): Promise<UiHa
       return { status: 200, json: { token: issueSession() } };
     },
   };
-  const staticRoutes: Route[] = [...STATIC_FILES].map(([p, f]) => ({
+  const staticRoutes: Route[] = [...pageAssets()].map(([p, f]) => ({
     method: "GET",
     path: p,
     auth: false,

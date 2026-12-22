@@ -1,0 +1,92 @@
+/* giraffe value form. Every text/background pair below has a contrast ratio of at least 4.5:1 (checked in a real
+   browser, see the Task 13b report). Loads nothing: no fonts, images or imports. */
+:root {
+  color-scheme: light;
+  --text: #1b1b1f;
+  --muted: #4a4a55;
+  --bg: #ffffff;
+  --panel: #f6f6f8;
+  --line: #8a8a96;
+  --accent: #0b57d0;
+  --accent-text: #ffffff;
+  --error: #a3221a;
+  --warn-text: #6b4100;
+  --warn-bg: #fff6e0;
+  --ok: #17602f;
+  --add-text: #0f5a29;
+  --add-bg: #e9f8ee;
+  --del-text: #8f1d16;
+  --del-bg: #fdeceb;
+  --focus: #0b57d0;
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); color: var(--text); }
+body {
+  margin: 0 auto;
+  max-width: 46rem;
+  padding: 2rem 1rem 4rem;
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+h1 { font-size: 1.6rem; margin: 0 0 0.25rem; }
+h2 { font-size: 1.2rem; margin: 0 0 0.25rem; }
+h3 { font-size: 1rem; margin: 0; }
+.helper, .meta, .desc, .current { color: var(--muted); }
+.helper { margin: 0 0 1.25rem; }
+.notes { background: var(--warn-bg); color: var(--warn-text); padding: 0.75rem 1rem 0.75rem 2rem; border-radius: 6px; }
+.rows { display: grid; gap: 1rem; }
+.row { border: 1px solid var(--line); border-radius: 8px; padding: 0.9rem 1rem; }
+.row-head { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: baseline; }
+.key { font: 600 1rem ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.badges { display: inline-flex; flex-wrap: wrap; gap: 0.35rem; }
+.badge { font-size: 0.8rem; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 0.5rem; }
+.badge.requested { color: var(--accent); border-color: var(--accent); }
+.desc, .current { margin: 0.25rem 0 0; overflow-wrap: anywhere; }
+.invalid { color: var(--error); }
+.managed { margin: 0.5rem 0 0; }
+.field { display: flex; gap: 0.5rem; margin-top: 0.5rem; }
+input {
+  flex: 1;
+  min-width: 0;
+  font: 1rem ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.45rem 0.6rem;
+}
+input[aria-invalid="true"] { border-color: var(--error); }
+button {
+  font: inherit;
+  border-radius: 6px;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--accent);
+  background: var(--bg);
+  color: var(--accent);
+  cursor: pointer;
+}
+button.primary { background: var(--accent); color: var(--accent-text); }
+button:disabled { border-color: var(--line); background: var(--panel); color: var(--muted); cursor: not-allowed; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+input:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
+[hidden] { display: none !important; }
+.revealed { margin: 0.5rem 0 0; display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.revealed-label { color: var(--muted); }
+.revealed-value { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.msg p { margin: 0.4rem 0 0; }
+.msg.error { color: var(--error); }
+.msg.warn { color: var(--warn-text); }
+.msg.ok { color: var(--ok); }
+.actions { margin-top: 1.25rem; }
+.panel { margin-top: 2.5rem; }
+.changes, .log { list-style: none; padding: 0; margin: 0.5rem 0 0; display: grid; gap: 0.75rem; }
+.change { border: 1px solid var(--line); border-radius: 8px; padding: 0.75rem 1rem; }
+.diff { font: 0.9rem ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0.5rem 0; }
+.diff p { margin: 0; padding: 0.1rem 0.5rem; overflow-wrap: anywhere; }
+.diff .add { color: var(--add-text); background: var(--add-bg); }
+.diff .del { color: var(--del-text); background: var(--del-bg); }
+.buttons { display: flex; gap: 0.5rem; }
+.log li { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: baseline; }
+.empty { color: var(--muted); }
+.fatal { color: var(--error); font-weight: 600; }
+.status { position: sticky; bottom: 0; margin-top: 1.5rem; padding: 0.5rem 0; background: var(--bg); font-weight: 600; }
+.status:empty { display: none; }

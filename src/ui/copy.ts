@@ -31,7 +31,7 @@ export const NOT_REPRESENTABLE =
 export const UNKNOWN_KEY = "giraffe doesn't know this key. Add it to your .env.schema first.";
 export const INVALID_KEY = "That is not a valid key name. Use letters, digits and _, not starting with a digit.";
 export const INVALID_VALUE =
-  "This value can't be saved: it is longer than 64 KiB, or it contains a control character (such as a tab) or broken Unicode text. Nothing was saved.";
+  "This value can't be saved: it is longer than 64 KiB, or it contains a control character (such as a tab) or broken Unicode text. In giraffe set, cursor and editing keys other than Backspace and Ctrl-U are not supported. Type or paste the value again. Nothing was saved.";
 export const MULTILINE_INPUT = "The value had a line break, so giraffe did not save it. A value must be a single line. Nothing was saved.";
 export const PASTE_INCOMPLETE = "The paste did not finish, so giraffe did not save it. Nothing was saved.";
 export const LAUNCH_FAILED = "giraffe ui could not prepare the browser launch page safely, so it did not open your browser.";
@@ -103,3 +103,61 @@ export const CHANGE_COPY: Readonly<Record<SchemaChangeCode, string>> = Object.fr
   RESTORE_FAILED: "A write failed and the original couldn't be restored. Check your schema and value files.",
   LOG_FAILED: "The change log couldn't be written. The change itself may have been made. Check your schema.",
 });
+
+// ---- The browser page (src/ui/public/app.js carries a copy of each of these; test/ui/page.test.ts pins equality) ----
+export const NO_REQUEST_HEADING = "Your project's values";
+export const LINK_USED = 'This link was already used or has expired. Run "giraffe ui" again to get a new one.';
+export const SESSION_NEEDED = 'This page needs a fresh link. Run "giraffe ui" again to get a new one.';
+export const RELAUNCH =
+  'This page lost its connection to giraffe. Run "giraffe ui" again to get a new link. Anything not marked Saved was not saved.';
+export const LOADING = "Loading…";
+export const SHOW = "Show";
+export const HIDE = "Hide";
+export const SAVED_VALUE_LABEL = "Saved value:";
+export const SAVE_ANYWAY = "Save anyway";
+/** The save button when nothing has been typed yet (never "Save 0 values"). */
+export const SAVE_IDLE = "Save values";
+export const APPROVE = "Approve";
+export const REJECT = "Reject";
+export const UNDO = "Undo";
+export const PENDING_HEADING = "Schema changes waiting for you";
+export const PENDING_HELP = "Claude proposed these changes. They widen what Claude can see, so nothing changes until you approve.";
+export const NO_PENDING = "No changes are waiting.";
+export const LOG_HEADING = "Recent schema changes";
+export const NO_LOG = "No schema changes yet.";
+export const CHANGE_APPROVED = "Approved. The change is applied.";
+export const CHANGE_REJECTED = "Rejected. Nothing was changed.";
+export const CHANGE_UNDONE = "Undone. The schema is back as it was before this change.";
+export const CHANGE_UNREADABLE = "giraffe can't read this held change any more. You can reject it.";
+/** Shown while typing, before anything is sent: the same limits the server applies (64 KiB, no NUL, well-formed Unicode). */
+export const VALUE_NOT_SAVABLE = "This value can't be saved: it is longer than 64 KiB, or it contains a NUL character or broken Unicode text.";
+export const SECRET_BADGE = "Secret";
+export const REQUESTED_BADGE = "Claude asked for this";
+export const UNDECLARED_BADGE = "Not in .env.schema";
+export const INVALID_TYPE = "The saved value doesn't match this key's type.";
+export const CHANGE_TITLE: Readonly<Record<string, string>> = Object.freeze({
+  add: "Add a key",
+  remove: "Remove a key",
+  rename: "Rename a key",
+  "set-description": "Change a description",
+  "set-sensitive": "Change whether a key is secret",
+  "set-constraint": "Change a key's validation",
+});
+export const LOG_STATUS: Readonly<Record<string, string>> = Object.freeze({
+  applied: "Applied",
+  pending: "Waiting for you",
+  rejected: "Rejected",
+  undone: "Undone",
+});
+export const ACTOR: Readonly<Record<string, string>> = Object.freeze({ ai: "Claude", user: "You" });
+
+/** What the form says about a stored value: only the masked facts /api/state already carries. */
+export function maskedText(m: { state: string; length?: number; lengthRange?: string; last4?: string; full?: string }): string {
+  if (m.state !== "set") return "Not set";
+  if (m.full !== undefined) return "Set";
+  if (m.last4 !== undefined && m.length !== undefined) return `Set, ${m.length} characters, ends in ${m.last4}`;
+  if (m.lengthRange === "<8") return "Set, fewer than 8 characters";
+  if (m.lengthRange === "8-15") return "Set, 8 to 15 characters";
+  if (m.lengthRange === "16-19") return "Set, 16 to 19 characters";
+  return "Set";
+}
