@@ -106,11 +106,11 @@ describe("copy: the page renders the strings in src/ui/copy.ts", () => {
     }
     // the page carries every page-facing constant
     for (const k of [
-      "HELPER", "SAVED", "QUOTING_WARNING", "EMPTY_VALUE_WARNING", "MANAGED", "MULTILINE_INPUT", "FAILED", "LINK_USED", "SESSION_NEEDED",
+      "HELPER", "SAVED", "QUOTING_WARNING", "EMPTY_VALUE_WARNING", "MANAGED", "MULTILINE_INPUT", "LINK_USED", "SESSION_NEEDED",
       "RELAUNCH", "LOADING", "SHOW", "HIDE", "SAVE_ANYWAY", "APPROVE", "REJECT", "UNDO", "PENDING_HEADING", "PENDING_HELP", "NO_PENDING",
       "LOG_HEADING", "NO_LOG", "CHANGE_APPROVED", "CHANGE_REJECTED", "CHANGE_UNDONE", "CHANGE_UNREADABLE", "VALUE_NOT_SAVABLE",
       "NO_REQUEST_HEADING", "SAVED_VALUE_LABEL", "SECRET_BADGE", "REQUESTED_BADGE", "UNDECLARED_BADGE", "INVALID_TYPE", "CHANGE_TITLE",
-      "LOG_STATUS", "ACTOR",
+      "LOG_STATUS", "ACTOR", "PAGE_FAILED", "PAGE_CONCURRENT", "PAGE_CHANGE_NOT_FOUND", "PAGE_SCHEMA_CONCURRENT",
     ]) {
       expect(Object.hasOwn(page.COPY, k), `page carries ${k}`).toBe(true);
     }
@@ -156,6 +156,33 @@ describe("INVALID_VALUE (carry from Task 13 rounds 3-4)", () => {
     expect(copy.INVALID_VALUE).toMatch(/cursor and editing keys other than Backspace and Ctrl-U are not supported/i);
     expect(copy.INVALID_VALUE).toMatch(/Type or paste the value again\./);
     expect(copy.INVALID_VALUE).toMatch(/Nothing was saved\.$/);
+  });
+});
+
+describe("diff lines (fix round 1, I4)", () => {
+  it("set-constraint: a non-type decorator is additive (no before-line); a @type replacement shows the current type", () => {
+    const entry = { key: "API_KEY", type: "string", sensitive: true };
+    expect(page.diffLines({ kind: "set-constraint", key: "API_KEY", decorator: "@required" }, entry)).toEqual(["+ API_KEY @required"]);
+    expect(page.diffLines({ kind: "set-constraint", key: "API_KEY", decorator: "@type=url" }, entry)).toEqual(["- API_KEY @type=string", "+ API_KEY @type=url"]);
+    expect(page.diffLines({ kind: "set-constraint", key: "API_KEY", decorator: "@type=url" }, undefined)).toEqual(["+ API_KEY @type=url"]);
+  });
+
+  it("set-sensitive: the before-line is the entry's real sensitivity, absent when unknown or unchanged", () => {
+    const c = { kind: "set-sensitive", key: "K", sensitive: false };
+    expect(page.diffLines(c, { key: "K", sensitive: true })).toEqual(["- K @sensitive=true", "+ K @sensitive=false"]);
+    expect(page.diffLines(c, { key: "K", sensitive: false })).toEqual(["+ K @sensitive=false"]);
+    expect(page.diffLines(c, undefined)).toEqual(["+ K @sensitive=false"]);
+  });
+});
+
+describe("password managers (fix round 1, I2)", () => {
+  it("app.js creates no <form>, no submit button, no autocomplete=new-password, and pins the opt-out attributes", () => {
+    const js = stripJsComments(read("app.js"));
+    expect(js).not.toMatch(/el\(\s*"form"|createElement\(\s*"form"|"submit"|new-password/);
+    for (const a of ['"data-1p-ignore": "true"', '"data-lpignore": "true"', '"data-bwignore": "true"', '"data-form-type": "other"', 'autocomplete: "off"']) {
+      expect(js).toContain(a);
+    }
+    expect(js).not.toMatch(/el\(\s*"output"/);
   });
 });
 

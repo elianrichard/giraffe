@@ -261,13 +261,28 @@ describe("approve, reject and undo send the hash the user saw", () => {
   });
 
   it("the pending change is shown as a diff with the change's key, rendered as text", async () => {
+    // Fix round 1 (I4): the before-line comes from the key's real state. PORT is already non-secret in STATE, so a
+    // set-sensitive=false shows no invented "- PORT @sensitive=true" line.
     const t = setup();
     await t.app.start();
     await flush();
     const text = t.doc.text();
     expect(text).toContain(copy.CHANGE_TITLE["set-sensitive"]);
-    expect(text).toContain("- PORT @sensitive=true");
     expect(text).toContain("+ PORT @sensitive=false");
+    expect(text).not.toContain("- PORT @sensitive");
+  });
+
+  it("set-sensitive shows the key's actual sensitivity as the before-line", async () => {
+    const t = setup({
+      answer: (m, p) =>
+        m === "GET" && p === "/api/changes"
+          ? { status: 200, json: { pending: [{ id: ID1, at: "", change: { kind: "set-sensitive", key: "API_KEY", sensitive: false }, hash: "h" }], log: [], undoable: [] } }
+          : undefined,
+    });
+    await t.app.start();
+    await flush();
+    const lines = t.doc.root.all().filter((e) => (e.getAttribute("class") ?? "") === "del" || (e.getAttribute("class") ?? "") === "add").map((e) => e.textContent);
+    expect(lines).toEqual(["- API_KEY @sensitive=true", "+ API_KEY @sensitive=false"]);
   });
 });
 
@@ -379,7 +394,7 @@ describe("saving values", () => {
     await t.type("DB_URL", "v");
     await t.doc.buttons(copy.saveButton(1))[0]!.fire("click");
     await flush();
-    expect(t.rowOf(t.inputFor("DB_URL")).textContent).toContain(copy.FAILED);
+    expect(t.rowOf(t.inputFor("DB_URL")).textContent).toContain(copy.PAGE_FAILED);
     expect(t.doc.text()).not.toContain("payload too large");
   });
 
@@ -389,7 +404,7 @@ describe("saving values", () => {
     await flush();
     await t.type("DB_URL", "a\u0000b");
     expect(t.rowOf(t.inputFor("DB_URL")).textContent).toContain(copy.VALUE_NOT_SAVABLE);
-    const save = t.doc.byTag("button").find((b) => b.getAttribute("type") === "submit")!;
+    const save = t.doc.byTag("button").find((b) => (b.getAttribute("class") ?? "").includes("primary"))!;
     expect(save.disabled).toBe(true);
     await t.type("DB_URL", "fine");
     expect(t.rowOf(t.inputFor("DB_URL")).textContent).not.toContain(copy.VALUE_NOT_SAVABLE);
@@ -417,13 +432,46 @@ describe("saving values", () => {
     expect(drop.defaultPrevented).toBe(true);
   });
 
-  it("submit always prevents the default form action (CSP form-action 'none')", async () => {
+  it("no <form> (a password-only form submission looks like a login to password managers); Enter in a field saves", async () => {
     const t = setup();
     await t.app.start();
     await flush();
-    const form = t.doc.byTag("form")[0]!;
-    const ev = await form.fire("submit");
+    expect(t.doc.byTag("form")).toHaveLength(0);
+    for (const b of t.doc.byTag("button")) expect(b.getAttribute("type")).toBe("button");
+    await t.type("DB_URL", "typed-value");
+    const ev = await t.inputFor("DB_URL").fire("keydown", { key: "Enter" });
     expect(ev.defaultPrevented).toBe(true);
+    await flush();
+    expect(JSON.parse(t.fetch.calls.find((c) => c.url === "/api/value")!.init.body!)).toEqual({ key: "DB_URL", value: "typed-value" });
+    // other keys do nothing, even with an unsaved value in the field
+    await t.type("DB_URL", "another-value");
+    const before = t.fetch.calls.length;
+    const other = await t.inputFor("DB_URL").fire("keydown", { key: "a" });
+    await flush();
+    expect(other.defaultPrevented).toBe(false);
+    expect(t.fetch.calls.length).toBe(before);
+  });
+
+  it("Refresh re-reads state and changes in place and keeps typed values (a browser reload would end the session)", async () => {
+    const t = setup();
+    await t.app.start();
+    await flush();
+    await t.type("DB_URL", "typed");
+    const before = t.paths().filter((x) => x.startsWith("GET ")).length;
+    await t.doc.buttons(copy.REFRESH)[0]!.fire("click");
+    await flush();
+    expect(t.paths().filter((x) => x.startsWith("GET ")).length).toBe(before + 2);
+    expect(t.inputFor("DB_URL").value).toBe("typed");
+  });
+
+  it("the Save button saves on click", async () => {
+    const t = setup();
+    await t.app.start();
+    await flush();
+    await t.type("DB_URL", "v");
+    await t.doc.buttons(copy.saveButton(1))[0]!.fire("click");
+    await flush();
+    expect(t.paths()).toContain("POST /api/value");
   });
 });
 
@@ -443,6 +491,14 @@ describe("reveal", () => {
     expect(JSON.parse(reveals[0]!.init.body!)).toEqual({ key: "API_KEY" });
     expect(row.textContent).toContain("sk_live_SENTINEL_wxyz");
     expect(t.inputFor("API_KEY").value).toBe(""); // never put into the input
+    // Fix round 1 (I1): the revealed secret sits in a NON-live element (an <output> is an implicit polite live region,
+    // so a screen reader would announce the secret aloud)
+    const holder = row.all().find((e) => e.children.length === 0 && e.textContent === "sk_live_SENTINEL_wxyz")!;
+    for (let e: typeof holder | null = holder; e && e !== row.parentNode; e = e.parentNode) {
+      expect(e.tagName, "no <output> around the secret").not.toBe("OUTPUT");
+      expect(["status", "alert", "log", "marquee", "timer"]).not.toContain(e.getAttribute("role") ?? "");
+      expect(e.getAttribute("aria-live") ?? "off").toBe("off");
+    }
     expect(show.textContent).toBe(copy.HIDE);
     expect(show.getAttribute("aria-pressed")).toBe("true");
     await show.fire("click");
@@ -500,7 +556,11 @@ describe("form structure and accessibility", () => {
     for (const i of inputs) {
       expect(i.id).not.toBe("");
       expect(labels.filter((l) => l.getAttribute("for") === i.id)).toHaveLength(1);
-      expect(i.getAttribute("autocomplete")).toMatch(/^(off|new-password)$/);
+      // Fix round 1 (I2): no password-manager generation or capture of a secret
+      expect(i.getAttribute("autocomplete")).toBe("off");
+      for (const [a, v] of [["data-1p-ignore", "true"], ["data-lpignore", "true"], ["data-bwignore", "true"], ["data-form-type", "other"], ["autocapitalize", "off"], ["autocorrect", "off"]]) {
+        expect(i.getAttribute(a!), a).toBe(v);
+      }
       expect(i.getAttribute("spellcheck")).toBe("false");
       for (const id of (i.getAttribute("aria-describedby") ?? "").split(" ").filter(Boolean)) expect(t.doc.getElementById(id), id).not.toBeNull();
     }
@@ -534,5 +594,57 @@ describe("form structure and accessibility", () => {
     await flush();
     expect(t.doc.text()).toContain("<i>note</i>");
     expect(t.doc.text()).toContain(copy.oddValueFile("an unusually named value file"));
+  });
+});
+
+describe("copy the page renders never says Reload (a reload ends the session: the token is in memory only)", () => {
+  it("every server error the page can receive is mapped to reload-free text", async () => {
+    const { pageText } = await import("../../src/ui/public/app.js");
+    const server: string[] = [];
+    for (const v of Object.values(copy)) {
+      if (typeof v === "string") server.push(v);
+      else if (v && typeof v === "object") server.push(...Object.values(v as Record<string, string>));
+    }
+    server.push(copy.duplicate("K", ".env", 1, 2), copy.oddValueFile(copy.VALUE_REFUSAL_COPY.FAILED), "payload too large", "forbidden", "something unknown with Reload");
+    expect(server.some((x) => /reload/i.test(x))).toBe(true); // the test is not vacuous
+    for (const e of server) expect(pageText(e), e).not.toMatch(/reload/i);
+    expect(pageText(copy.CONCURRENT)).toBe(copy.PAGE_CONCURRENT);
+    expect(pageText(copy.FAILED)).toBe(copy.PAGE_FAILED);
+    expect(pageText(copy.CHANGE_NOT_FOUND)).toBe(copy.PAGE_CHANGE_NOT_FOUND);
+    expect(pageText(copy.CHANGE_COPY.CONCURRENT)).toBe(copy.PAGE_SCHEMA_CONCURRENT);
+    expect(pageText(copy.BUSY)).toBe(copy.BUSY); // reload-free server copy passes through unchanged
+    expect(pageText(undefined)).toBe(copy.PAGE_FAILED);
+  });
+
+  it("no fixed page string says Reload, and a CONCURRENT refusal on save is shown as the page variant", async () => {
+    const { COPY } = await import("../../src/ui/public/app.js");
+    for (const [k, v] of Object.entries(COPY)) {
+      for (const s of typeof v === "string" ? [v] : Object.values(v)) expect(s, k).not.toMatch(/reload/i);
+    }
+    const t = setup({ answer: (m, p) => (p === "/api/value" ? { status: 409, json: { saved: false, misreadBy: [], representable: true, error: copy.CONCURRENT } } : undefined) });
+    await t.app.start();
+    await flush();
+    await t.type("DB_URL", "v");
+    await t.doc.buttons(copy.saveButton(1))[0]!.fire("click");
+    await flush();
+    expect(t.doc.text()).toContain(copy.PAGE_CONCURRENT);
+    expect(t.doc.text()).not.toMatch(/reload/i);
+    // the page re-fetched state in place (what PAGE_CONCURRENT promises)
+    expect(t.paths().filter((x) => x === "GET /api/state").length).toBe(2);
+    // a needs-ack or saved reply's message goes through the same mapping
+    const w = setup({ answer: (m, p) => (p === "/api/value" ? { status: 200, json: { saved: false, misreadBy: [], representable: true, message: copy.CONCURRENT } } : undefined) });
+    await w.app.start();
+    await flush();
+    await w.type("DB_URL", "v");
+    await w.doc.buttons(copy.saveButton(1))[0]!.fire("click");
+    await flush();
+    expect(w.doc.text()).toContain(copy.PAGE_CONCURRENT);
+    expect(w.doc.text()).not.toMatch(/reload/i);
+    // a failed state load says no Reload either
+    const u = setup({ answer: (m, p) => (m === "GET" && p === "/api/state" ? { status: 500, json: { error: copy.FAILED } } : undefined) });
+    await u.app.start();
+    await flush();
+    expect(u.doc.text()).toContain(copy.PAGE_FAILED);
+    expect(u.doc.text()).not.toMatch(/reload/i);
   });
 });

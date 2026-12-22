@@ -22,7 +22,12 @@ export const COPY = Object.freeze({
   EMPTY_VALUE_WARNING: 'An empty value will be saved as "" so it overrides lower files. Save anyway?',
   MANAGED: "Managed by varlock. Change it in your .env.schema.",
   MULTILINE_INPUT: "The value had a line break, so giraffe did not save it. A value must be a single line. Nothing was saved.",
-  FAILED: "giraffe couldn't complete this. Reload and check before you try again.",
+  // page variants of server copy that says "Reload": a reload ends this page's session (the token is in memory only)
+  PAGE_FAILED: "giraffe couldn't complete this. Check your files, then try again.",
+  PAGE_CONCURRENT: "The file changed while saving. This page now shows the current state. Try again.",
+  PAGE_CHANGE_NOT_FOUND: "That change is no longer waiting for you. This page now shows the current list.",
+  PAGE_SCHEMA_CONCURRENT: "The schema changed since this page showed it. Nothing was changed. This page now shows the current list: review it and try again.",
+  REFRESH: "Refresh",
   NO_REQUEST_HEADING: "Your project's values",
   LINK_USED: 'This link was already used or has expired. Run "giraffe ui" again to get a new one.',
   SESSION_NEEDED: 'This page needs a fresh link. Run "giraffe ui" again to get a new one.',
@@ -98,6 +103,26 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const REVEAL_MS = 30_000;
 const LOG_LIMIT = 30; // changes shown (latest line of each)
 
+/** Server copy that says "Reload", mapped to the page variant (exact strings of src/ui/copy.ts; pinned by test). */
+const PAGE_VARIANT = new Map([
+  ["giraffe couldn't complete this. Reload and check before you try again.", "PAGE_FAILED"],
+  ["The file changed while saving. Reload and try again.", "PAGE_CONCURRENT"],
+  ["That change is no longer waiting for you. Reload to see the current list.", "PAGE_CHANGE_NOT_FOUND"],
+  ["The schema changed since you loaded this page. Nothing was changed. Reload and try again.", "PAGE_SCHEMA_CONCURRENT"],
+]);
+
+/**
+ * The text the page shows for a server error string: fixed route copy as is; the gate's generic strings and anything
+ * missing become PAGE_FAILED; copy that tells the user to reload gets the page variant (never "Reload": a reload ends
+ * the session, because ?code= is gone and the token lives in memory only).
+ */
+export function pageText(error) {
+  if (typeof error !== "string" || error === "" || GATE_ERRORS.includes(error)) return COPY.PAGE_FAILED;
+  const variant = PAGE_VARIANT.get(error);
+  if (variant) return COPY[variant];
+  return /reload/i.test(error) ? COPY.PAGE_FAILED : error;
+}
+
 /**
  * Why a typed value can't be sent for `key`, or null. Mirrors the server's limits and never invents a stricter rule:
  * the value itself (64 KiB, no NUL, well-formed Unicode) AND the whole request body with JSON escaping, which the
@@ -130,10 +155,16 @@ export function diffLines(change, entry) {
       return [`- ${change.from}`, `+ ${change.to}`];
     case "set-description":
       return [...(entry && entry.description ? [`- # ${entry.description}`] : []), `+ # ${change.description}`];
-    case "set-sensitive":
-      return [`- ${change.key} @sensitive=${!change.sensitive}`, `+ ${change.key} @sensitive=${change.sensitive}`];
-    case "set-constraint":
-      return [...(entry && entry.type ? [`- ${change.key} @type=${entry.type}`] : []), `+ ${change.key} ${change.decorator}`];
+    case "set-sensitive": {
+      // the before-line is the key's real sensitivity, shown only when known and different
+      const before = entry && typeof entry.sensitive === "boolean" && entry.sensitive !== change.sensitive;
+      return [...(before ? [`- ${change.key} @sensitive=${entry.sensitive}`] : []), `+ ${change.key} @sensitive=${change.sensitive}`];
+    }
+    case "set-constraint": {
+      // only a @type decorator replaces something; any other decorator (@required, ...) is added
+      const replacesType = /^@type\b/.test(String(change.decorator)) && entry && entry.type;
+      return [...(replacesType ? [`- ${change.key} @type=${entry.type}`] : []), `+ ${change.key} ${change.decorator}`];
+    }
     default:
       return [];
   }
@@ -174,7 +205,7 @@ export function createApp(env) {
     statusEl.textContent = String(text);
   };
   // the routes' errors are fixed copy; the gate's generic strings ("payload too large", ...) are not shown as copy
-  const errorText = (json) => (json && typeof json.error === "string" && !GATE_ERRORS.includes(json.error) ? json.error : COPY.FAILED);
+  const errorText = (json) => pageText(json ? json.error : undefined);
 
   /** Before a session exists: a single message, nothing else on the page. */
   function fatal(text) {
@@ -247,16 +278,17 @@ export function createApp(env) {
     const notes = el("ul", { class: "notes" });
     notes.hidden = true;
     const rowsBox = el("div", { class: "rows" });
-    const saveBtn = el("button", { type: "submit", class: "primary" }, COPY.SAVE_IDLE);
+    // No <form>: a form whose only fields are passwords, submitted and then cleared, is what password managers treat
+    // as a login ("Save password?" for a real API key). Saving is a plain button click or Enter in a field.
+    const saveBtn = el("button", { type: "button", class: "primary" }, COPY.SAVE_IDLE);
     saveBtn.disabled = true;
-    const form = el("form", { id: "values", novalidate: "", "aria-labelledby": "heading" });
+    saveBtn.addEventListener("click", () => saveAll());
+    const refreshBtn = el("button", { type: "button", class: "secondary" }, COPY.REFRESH);
+    refreshBtn.addEventListener("click", () => refresh());
+    const form = el("section", { id: "values", "aria-labelledby": "heading" });
     const actions = el("div", { class: "actions" });
-    actions.appendChild(saveBtn);
+    actions.append(saveBtn, refreshBtn);
     form.append(rowsBox, actions);
-    form.addEventListener("submit", (e) => {
-      e.preventDefault();
-      return saveAll();
-    });
 
     const pendingSec = el("section", { class: "panel", "aria-labelledby": "pending-h" });
     const pendingList = el("ul", { class: "changes" });
@@ -371,8 +403,12 @@ export function createApp(env) {
     row.input = el("input", {
       id: `v${n}`,
       type: row.sensitive ? "password" : "text",
-      // Chrome ignores autocomplete=off on password fields and may fill a saved site password; new-password stops that
-      autocomplete: row.sensitive ? "new-password" : "off",
+      // keep password managers out: no autofill, no "suggest strong password", no capture of the secret
+      autocomplete: "off",
+      "data-1p-ignore": "true",
+      "data-lpignore": "true",
+      "data-bwignore": "true",
+      "data-form-type": "other",
       spellcheck: "false",
       autocapitalize: "off",
       autocorrect: "off",
@@ -386,7 +422,8 @@ export function createApp(env) {
     }
     row.el.appendChild(field);
     if (row.sensitive) {
-      row.out = el("output", { id: `o${n}`, class: "revealed-value" });
+      // a plain span: an <output> is an implicit polite live region, and a screen reader would read the secret aloud
+      row.out = el("span", { id: `o${n}`, class: "revealed-value" });
       row.revealBox = el("p", { class: "revealed" });
       row.revealBox.append(el("span", { class: "revealed-label" }, COPY.SAVED_VALUE_LABEL), row.out);
       row.revealBox.hidden = true;
@@ -404,6 +441,12 @@ export function createApp(env) {
       if (row.problem) setRowMsg(row, [row.problem], "error");
       else setRowMsg(row, [], "");
       updateSave();
+    });
+    row.input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        return saveAll();
+      }
     });
     row.input.addEventListener("paste", (e) => refusePaste(row, e, e.clipboardData));
     row.input.addEventListener("drop", (e) => refusePaste(row, e, e.dataTransfer));
@@ -476,6 +519,12 @@ export function createApp(env) {
     renderState(r.json);
   }
 
+  /** In-page refresh: re-reads state and changes; typed values stay (a browser reload would end the session). */
+  async function refresh() {
+    if (busy || dead) return;
+    await Promise.all([loadState(), loadChanges()]);
+  }
+
   /** One POST; returns "saved" | "ack" | "refused" | "busy" | "dead", and the row's message. */
   async function saveRow(row, acknowledged) {
     const value = row.input.value;
@@ -495,7 +544,7 @@ export function createApp(env) {
       return { kind: "saved", message };
     }
     if (r.status === 200 && j.saved === false) {
-      const message = typeof j.message === "string" ? j.message : COPY.FAILED;
+      const message = typeof j.message === "string" ? pageText(j.message) : COPY.PAGE_FAILED;
       setRowMsg(row, [message], "warn");
       row.ack.hidden = false;
       row.ack.disabled = false;
@@ -551,7 +600,7 @@ export function createApp(env) {
   async function act(id, action, hash, okText) {
     if (busy || dead) return;
     if (typeof id !== "string" || !UUID.test(id) || typeof hash !== "string") {
-      say(COPY.FAILED);
+      say(COPY.PAGE_FAILED);
       return;
     }
     setBusy(true);

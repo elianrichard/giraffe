@@ -115,6 +115,14 @@ export const SHOW = "Show";
 export const HIDE = "Hide";
 export const SAVED_VALUE_LABEL = "Saved value:";
 export const SAVE_ANYWAY = "Save anyway";
+// Page variants of copy that says "Reload": on the page a reload ends the session (?code= is gone, the token is in
+// memory only), so the page re-reads its data itself and says so. The CLI keeps the originals (rerunning is fine).
+export const PAGE_FAILED = "giraffe couldn't complete this. Check your files, then try again.";
+export const PAGE_CONCURRENT = "The file changed while saving. This page now shows the current state. Try again.";
+export const PAGE_CHANGE_NOT_FOUND = "That change is no longer waiting for you. This page now shows the current list.";
+export const PAGE_SCHEMA_CONCURRENT =
+  "The schema changed since this page showed it. Nothing was changed. This page now shows the current list: review it and try again.";
+export const REFRESH = "Refresh";
 /** The save button when nothing has been typed yet (never "Save 0 values"). */
 export const SAVE_IDLE = "Save values";
 export const APPROVE = "Approve";
