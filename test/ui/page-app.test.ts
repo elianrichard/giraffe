@@ -464,6 +464,83 @@ describe("saving values", () => {
     expect(t.inputFor("DB_URL").value).toBe("typed");
   });
 
+  // Fix round 2: Enter (or any other entry point) must not save while Save is disabled, and never announce SAVED when
+  // a changed row was skipped because of an inline problem.
+  it("Enter with one valid and one invalid changed row sends no POST and does not announce SAVED", async () => {
+    const t = setup();
+    await t.app.start();
+    await flush();
+    await t.type("API_KEY", "valid-value");
+    await t.type("DB_URL", "bad\u0000value");
+    const save = t.doc.byTag("button").find((b) => (b.getAttribute("class") ?? "").includes("primary"))!;
+    expect(save.disabled).toBe(true);
+    const ev = await t.inputFor("API_KEY").fire("keydown", { key: "Enter" });
+    await flush();
+    expect(ev.defaultPrevented).toBe(true);
+    expect(t.paths()).not.toContain("POST /api/value");
+    expect(t.status()).not.toBe(copy.SAVED);
+    expect(t.rowOf(t.inputFor("DB_URL")).textContent).toContain(copy.VALUE_NOT_SAVABLE);
+    // clicking the disabled Save does nothing either
+    await save.fire("click");
+    await flush();
+    expect(t.paths()).not.toContain("POST /api/value");
+  });
+
+  it("saveAll itself refuses while a changed row has a problem (no POST, no SAVED), and focuses that row", async () => {
+    const t = setup();
+    await t.app.start();
+    await flush();
+    await t.type("API_KEY", "valid-value");
+    await t.type("DB_URL", "bad\u0000value");
+    await t.app.saveAll();
+    await flush();
+    expect(t.paths()).not.toContain("POST /api/value");
+    expect(t.status()).not.toBe(copy.SAVED);
+    expect(t.doc.activeElement).toBe(t.inputFor("DB_URL"));
+  });
+
+  it("Enter while a save is in flight (Save disabled, busy) sends nothing more", async () => {
+    let release: (() => void) | undefined;
+    const t = setup({
+      answer: (m, p) =>
+        p === "/api/value"
+          ? new Promise<FakeReply>((res) => {
+              release = () => res({ status: 200, json: { saved: true, misreadBy: [], representable: true, durable: true, effective: true, message: copy.SAVED, warnings: [] } });
+            })
+          : undefined,
+    });
+    await t.app.start();
+    await flush();
+    await t.type("DB_URL", "first");
+    void t.inputFor("DB_URL").fire("keydown", { key: "Enter" });
+    await flush();
+    expect(t.paths().filter((x) => x === "POST /api/value")).toHaveLength(1);
+    await t.type("API_KEY", "second");
+    const ev = await t.inputFor("API_KEY").fire("keydown", { key: "Enter" });
+    await flush();
+    expect(ev.defaultPrevented).toBe(true);
+    expect(t.paths().filter((x) => x === "POST /api/value")).toHaveLength(1);
+    // and saveAll called directly while busy sends nothing either (no entry point bypasses the busy state)
+    await t.app.saveAll();
+    await flush();
+    expect(t.paths().filter((x) => x === "POST /api/value")).toHaveLength(1);
+    release!();
+    await flush();
+  });
+
+  it("Enter with all changed rows valid saves exactly once and announces SAVED", async () => {
+    const t = setup();
+    await t.app.start();
+    await flush();
+    await t.type("API_KEY", "valid-1");
+    await t.type("DB_URL", "valid-2");
+    await t.inputFor("DB_URL").fire("keydown", { key: "Enter" });
+    await flush();
+    const bodies = t.fetch.calls.filter((c) => c.url === "/api/value").map((c) => JSON.parse(c.init.body!));
+    expect(bodies).toEqual([{ key: "DB_URL", value: "valid-2" }, { key: "API_KEY", value: "valid-1" }]);
+    expect(t.status()).toBe(copy.SAVED);
+  });
+
   it("the Save button saves on click", async () => {
     const t = setup();
     await t.app.start();

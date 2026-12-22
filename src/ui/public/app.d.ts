@@ -24,4 +24,4 @@ export interface AppEnv {
   setTimeout: (fn: () => void, ms: number) => number;
   clearTimeout: (id: number) => void;
 }
-export function createApp(env: AppEnv): { start(): Promise<void> };
+export function createApp(env: AppEnv): { start(): Promise<void>; saveAll(): Promise<void> };

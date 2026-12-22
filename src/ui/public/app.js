@@ -445,6 +445,8 @@ export function createApp(env) {
     row.input.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
+        // Enter does exactly what the Save button would: nothing while it is disabled (busy, nothing typed, a problem)
+        if (!ui || ui.saveBtn.disabled) return;
         return saveAll();
       }
     });
@@ -557,7 +559,15 @@ export function createApp(env) {
 
   async function saveAll() {
     if (busy || dead || !ui) return;
-    const list = order.map((k) => rows.get(k)).filter((r) => r && isDirty(r) && !r.problem);
+    const changed = order.map((k) => rows.get(k)).filter((r) => r && isDirty(r));
+    // refuse the whole save while any changed row has a problem: never save part of it and then announce success;
+    // the row's inline error stays the only message, and focus goes to it
+    const bad = changed.find((r) => r.problem);
+    if (bad) {
+      bad.input.focus();
+      return;
+    }
+    const list = changed;
     if (list.length === 0) return;
     setBusy(true);
     const results = [];
@@ -704,7 +714,7 @@ export function createApp(env) {
     await Promise.all([loadState(), loadChanges()]);
   }
 
-  return { start };
+  return { start, saveAll };
 }
 
 if (typeof document !== "undefined" && typeof window !== "undefined" && document.getElementById("app")) {
