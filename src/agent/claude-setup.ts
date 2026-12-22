@@ -97,6 +97,13 @@ const MAX_CONFIG_BYTES = 2 * 1024 * 1024;
 /** A name a rule can carry literally: no glob, escape, comment or negation character, ASCII only. */
 const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
 const STATE_EDIT_TARGETS = [".env.schema", ".giraffe/pending.json", ".giraffe/changes.jsonl", ".giraffe/snapshots/**"] as const;
+/**
+ * Claude Code's own config files that hold this setup (controller ruling on Task 15): the agent's file tools must not
+ * remove the deny rules, sandbox settings or MCP registration. The user edits them by hand or with `giraffe init` from a
+ * terminal, which these rules do not affect.
+ */
+const CONFIG_EDIT_TARGETS = [SETTINGS_REL, LOCAL_REL, MCP_REL] as const;
+const WRITE_DENY_FIXED: readonly string[] = [...STATE_EDIT_TARGETS, ...CONFIG_EDIT_TARGETS];
 const TEMP_READ = "./..env*"; // atomicWriteFile temp files: `.<name>.<hex>.tmp` next to the target
 const STATE_DIR = "./.giraffe/**";
 const NEW_ENV_EDIT = "Edit(./.env.*)"; // creating a new .env.<name> with the file tools (not `.env*`: .envrc is not ours)...
@@ -245,6 +252,7 @@ function wanted(project: Project, env: Required<SetupEnv>): Wanted {
     lit(`Read(${TEMP_READ})`),
     lit(`Read(${STATE_DIR})`),
     ...STATE_EDIT_TARGETS.map((t) => lit(`Edit(./${t})`)),
+    ...CONFIG_EDIT_TARGETS.map((t) => lit(`Edit(./${t})`)),
     ...safe.map((n) => ({ value: `Edit(./${n})`, display: shown(`Edit(./${n})`, n, "Edit rule") })),
     lit(NEW_ENV_EDIT),
     lit(NEW_ENV_EDIT_CARVE),
@@ -258,6 +266,7 @@ function wanted(project: Project, env: Required<SetupEnv>): Wanted {
   const denyWrite: Entry[] = [
     lit("./.env.schema"),
     lit(STATE_DIR),
+    ...CONFIG_EDIT_TARGETS.map((t) => lit(`./${t}`)),
     ...safe.map((n) => ({ value: `./${n}`, display: shown(`./${n}`, n, "entry") })),
     { value: NEW_ENV_WRITE, display: `${NEW_ENV_WRITE}  (new .env files, and .env.example too; a wildcard works here on macOS only)` },
   ];
@@ -543,7 +552,7 @@ export function verifyClaudeSetup(project: Project, envIn?: SetupEnv): SetupStat
   const readDenyMissing = names.filter((n) => !covers("Read", n));
   const snapProbe = ".giraffe/snapshots/\u0001probe";
   const writeDenyMissing = [
-    ...STATE_EDIT_TARGETS.filter((t) => !covers("Edit", t === ".giraffe/snapshots/**" ? snapProbe : t)),
+    ...WRITE_DENY_FIXED.filter((t) => !covers("Edit", t === ".giraffe/snapshots/**" ? snapProbe : t)),
     ...names.filter((n) => !covers("Edit", n)),
   ];
 
@@ -583,7 +592,7 @@ export function verifyClaudeSetup(project: Project, envIn?: SetupEnv): SetupStat
   };
   const launch = launchDirs(env);
   const sandboxReadDeny = state("denyRead", [...safe.map((n) => `./${n}`), STATE_DIR], launch.length ? [launch] : []);
-  const sandboxWriteDeny = state("denyWrite", ["./.env.schema", STATE_DIR, ...safe.map((n) => `./${n}`)]);
+  const sandboxWriteDeny = state("denyWrite", ["./.env.schema", STATE_DIR, ...CONFIG_EDIT_TARGETS.map((t) => `./${t}`), ...safe.map((n) => `./${n}`)]);
 
   const mcp = readForVerify(join(root, MCP_REL), MCP_REL, checkMcpShape);
   if (mcp.state === "bad") problems.push(`${MCP_REL} cannot be read or is not valid JSON.`);
@@ -625,12 +634,12 @@ export function formatSetupStatus(s: SetupStatus): string {
       : "- Read deny rules: every value file has one.",
   );
   if (s.writeDenyMissing.length) {
-    const fixed = s.writeDenyMissing.filter((x) => (STATE_EDIT_TARGETS as readonly string[]).includes(x));
+    const fixed = s.writeDenyMissing.filter((x) => WRITE_DENY_FIXED.includes(x));
     const files = s.writeDenyMissing.filter((x) => !fixed.includes(x));
     const parts = [...fixed, ...(files.length ? [describeNames(files)] : [])];
     out.push(`- Edit deny rules (they also cover Write and NotebookEdit): MISSING for ${parts.join(", ")}. Run \`giraffe init\` to add them.`);
   } else {
-    out.push("- Edit deny rules (they also cover Write and NotebookEdit): in place for .env.schema, giraffe's state files and every value file.");
+    out.push("- Edit deny rules (they also cover Write and NotebookEdit): in place for .env.schema, giraffe's state files, the Claude Code config files that hold this setup and every value file.");
   }
   if (s.uncoverable.length) out.push(`- No rule can name ${describeNames(s.uncoverable)} exactly (its name has pattern characters); rename it.`);
   out.push(`- Sandbox read deny: ${SANDBOX_TEXT[s.sandboxReadDeny]}`);

@@ -86,6 +86,49 @@ describe("deny rules", () => {
     expect(d.indexOf("Edit(!.env.example)")).toBeGreaterThan(d.indexOf("Edit(./.env.*)"));
   });
 
+  describe("Claude Code config files that hold this setup (controller ruling)", () => {
+    const CONFIG = [".claude/settings.json", ".claude/settings.local.json", ".mcp.json"];
+
+    it("the generated settings deny the file tools (Edit) and sandboxed writes (denyWrite) on them", () => {
+      const proj = project(BASIC);
+      planClaudeSetup(proj, { env }).apply();
+      for (const t of CONFIG) {
+        expect(deny(), t).toContain(`Edit(./${t})`);
+        expect(settings().sandbox.filesystem.denyWrite, t).toContain(`./${t}`);
+      }
+      expect(verifyClaudeSetup(findProject(dir), env).writeDenyMissing).toEqual([]);
+    });
+
+    it("merge keeps existing entries and does not duplicate them on a re-run", () => {
+      const proj = project({ ...BASIC, ".claude/settings.json": JSON.stringify({ permissions: { deny: ["Edit(./.mcp.json)"] }, sandbox: { filesystem: { denyWrite: ["./.mcp.json"] } } }) });
+      planClaudeSetup(proj, { env }).apply();
+      planClaudeSetup(findProject(dir), { env }).apply();
+      const d = deny();
+      const fw = settings().sandbox.filesystem.denyWrite as string[];
+      expect(d[0]).toBe("Edit(./.mcp.json)");
+      expect(fw[0]).toBe("./.mcp.json");
+      for (const t of CONFIG) {
+        expect(d.filter((r) => r === `Edit(./${t})`), t).toHaveLength(1);
+        expect(fw.filter((e) => e === `./${t}`), t).toHaveLength(1);
+      }
+      expect(d.length).toBe(new Set(d).size);
+    });
+
+    it("verify reports them missing (writeDenyMissing) and the sandbox write deny as not configured", () => {
+      const proj = project(BASIC);
+      planClaudeSetup(proj, { env, enableSandbox: true }).apply();
+      expect(verifyClaudeSetup(findProject(dir), env).sandboxWriteDeny).toBe("configured");
+      const s = settings();
+      s.permissions.deny = s.permissions.deny.filter((r: string) => !CONFIG.some((t) => r === `Edit(./${t})`));
+      s.sandbox.filesystem.denyWrite = s.sandbox.filesystem.denyWrite.filter((e: string) => e !== "./.claude/settings.local.json");
+      fs.writeFileSync(settingsPath(), JSON.stringify(s));
+      const st = verifyClaudeSetup(findProject(dir), env);
+      expect(st.writeDenyMissing).toEqual(CONFIG);
+      expect(st.sandboxWriteDeny).toBe("not-configured");
+      expect(formatSetupStatus(st)).toContain(".claude/settings.local.json");
+    });
+  });
+
   it("covers a .env* name giraffe refuses to use (a link leaving the project)", () => {
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-setup-out-"));
     try {
@@ -372,7 +415,7 @@ describe("limits text", () => {
 
   it("LIMITS_DETAILS states the documented gaps and claims nothing more", () => {
     const all = LIMITS_DETAILS.join("\n");
-    for (const m of [/case/i, /rename|move/i, /script/i, /MCP server/i, /outside the sandbox/i, /re-run `giraffe init`/i, /Linux/]) expect(all).toMatch(m);
+    for (const m of [/file tools edits to \.claude\/settings\.json, \.claude\/settings\.local\.json and \.mcp\.json/, /case/i, /rename|move/i, /script/i, /MCP server/i, /outside the sandbox/i, /re-run `giraffe init`/i, /Linux/]) expect(all).toMatch(m);
     expect(all).not.toMatch(/\bguarantee|\bblind\b|\bcannot read\b/i);
   });
 });
