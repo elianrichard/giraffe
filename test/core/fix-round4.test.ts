@@ -17,6 +17,7 @@ import { writeExampleReport } from "../../src/core/example.js";
 import { findProject, NoSchemaError, PathNotAllowedError, projectAtRoot, projectHooks, resolveAllowedPath, type Project } from "../../src/core/project.js";
 import { loadSchema } from "../../src/core/schema.js";
 import {
+  listPendingChanges,
   listUndoable,
   readChangeLog,
   SchemaChangeError,
@@ -277,7 +278,7 @@ describe("2. Undo writes exactly the snapshot bytes it verified", () => {
       fs.renameSync(p("tmp_s"), log);
     };
     expect(codeOf(() => readChangeLog(project))).toBe("STATE_UNSAFE");
-    expect(fired).toBe(1);
+    expect(fired).toBe(3); // raced on every one of the bounded verified reads
   });
 });
 
@@ -410,5 +411,55 @@ describe("round 4: lock and log details", () => {
 
   it("the test seams have no prototype (an inherited property can never act as a hook)", () => {
     for (const o of [secureReadHooks, projectHooks, stateHooks]) expect(Object.getPrototypeOf(o)).toBeNull();
+  });
+});
+
+describe("round 4: lock-free readers and an ordinary concurrent rename of a state file", () => {
+  /** Replace `file` by rename with `text` (what writePending and appendLog do under the lock in another process). */
+  const renameOver = (file: string, text: string) => {
+    fs.writeFileSync(p("tmp_c"), text);
+    fs.renameSync(p("tmp_c"), file);
+  };
+
+  it("readChangeLog: the log replaced by an append between the read and the post-check is read again, not STATE_UNSAFE", () => {
+    const project = findProject(dir);
+    submitAiChange(project, { kind: "add", key: "FIRST_KEY", description: "x", sensitive: true });
+    const log = p(".giraffe/changes.jsonl");
+    const text = fs.readFileSync(log, "utf8");
+    const extra = text.replace(/"FIRST_KEY"/, '"OTHER_KEY"');
+    let fired = 0;
+    secureReadHooks.afterRead = (f) => {
+      if (f === log && fired++ === 0) renameOver(log, text + extra);
+    };
+    expect(readChangeLog(project).map((e) => (e.change as { key: string }).key)).toEqual(["FIRST_KEY", "OTHER_KEY"]);
+    expect(fired).toBe(2);
+  });
+
+  it("listPendingChanges: pending.json replaced by rename between the read and the post-check is read again", () => {
+    const project = findProject(dir);
+    expect(submitAiChange(project, { kind: "set-sensitive", key: "STRIPE_KEY", sensitive: false }).status).toBe("pending");
+    const pending = p(".giraffe/pending.json");
+    const text = fs.readFileSync(pending, "utf8");
+    let fired = 0;
+    secureReadHooks.afterRead = (f) => {
+      if (f === pending && fired++ === 0) renameOver(pending, text);
+    };
+    expect(listPendingChanges(project)).toHaveLength(1);
+    expect(fired).toBe(2);
+  });
+
+  it("a name that keeps changing under every read is refused after a bounded number of attempts", () => {
+    const project = findProject(dir);
+    submitAiChange(project, { kind: "add", key: "FIRST_KEY", description: "x", sensitive: true });
+    const log = p(".giraffe/changes.jsonl");
+    const text = fs.readFileSync(log, "utf8");
+    let fired = 0;
+    secureReadHooks.afterRead = (f) => {
+      if (f !== log) return;
+      fired++;
+      renameOver(log, text);
+    };
+    expect(codeOf(() => readChangeLog(project))).toBe("STATE_UNSAFE");
+    expect(fired).toBe(3);
   });
 });

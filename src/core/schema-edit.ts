@@ -791,24 +791,39 @@ export const stateHooks: StateHooks = Object.create(null) as StateHooks;
  * name, a replaced name or any other failure. So a value file's inode, linked over a state name at any point of the
  * read, is never returned.
  *
- * `lock: true` (the lock file only): a lock removed or replaced by a regular single-link file between the read and the
- * post-check is an ordinary unlock or takeover by another process, so it reads as "not known" (undefined) instead of
- * STATE_UNSAFE. The bytes are never returned in that case.
+ * A name replaced by a regular single-link file between the read and the post-check (an ordinary rename by a locked
+ * writer) is read again, up to STATE_READ_ATTEMPTS verified reads in all; bytes are only ever returned from a read that
+ * passed every check. `lock: true` (the lock file only): if the lock is still being replaced, or was removed, after the
+ * last attempt, that is an ordinary unlock or takeover by another process, so it reads as "not known" (undefined)
+ * instead of STATE_UNSAFE.
  */
 function readState(path: string, opts: { lock?: boolean } = {}): Buffer | undefined {
-  try {
-    return readRegularNoFollow(path).bytes;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    if (opts.lock && e instanceof LinkedFileError) {
-      try {
-        const st = fs.lstatSync(path);
-        if (!st.isSymbolicLink() && st.isFile() && st.nlink === 1) return undefined;
-      } catch (le) {
-        if ((le as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      }
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return readRegularNoFollow(path).bytes;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      if (!(e instanceof LinkedFileError)) return fail("STATE_UNSAFE");
+      const now = plainOrAbsent(path);
+      // A state file replaced by rename (appendLog, writePending: locked writers) under a lock-free reader such as
+      // listUndoable or listPendingChanges: read again, through every check again. Bounded.
+      if (now === "plain" && attempt < STATE_READ_ATTEMPTS) continue;
+      if (opts.lock && now !== "other") return undefined;
+      return fail("STATE_UNSAFE");
     }
-    return fail("STATE_UNSAFE");
+  }
+}
+
+/** Verified reads of one state file before STATE_UNSAFE when its name keeps being replaced (Task 14 fix round 4). */
+const STATE_READ_ATTEMPTS = 3;
+
+/** What is at `path` now: a regular single-link file (not a link), nothing, or anything else. */
+function plainOrAbsent(path: string): "plain" | "absent" | "other" {
+  try {
+    const st = fs.lstatSync(path);
+    return !st.isSymbolicLink() && st.isFile() && st.nlink === 1 ? "plain" : "other";
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "other";
   }
 }
 
