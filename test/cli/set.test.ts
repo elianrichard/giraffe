@@ -93,6 +93,7 @@ describe("giraffe set", () => {
       ["SPAN_DISHONEST", copy.CANT_SAFELY_EDIT],
       ["RESTORE_FAILED", copy.RESTORE_FAILED],
       ["SYMLINK_TARGET", copy.SYMLINK_TARGET],
+      ["VALIDATION_FAILED", copy.CANT_SAFELY_EDIT],
     ] as const) {
       hook.guard = () => {
         throw new WriteGuardError(`/x/${SENTINEL}`, SENTINEL, code);
@@ -102,6 +103,14 @@ describe("giraffe set", () => {
       expect(o.err).toEqual([text]);
       expect(o.err.join("")).not.toMatch(/save failed/i);
     }
+    const { UnverifiableFileError } = await vi.importActual<typeof import("../../src/core/guarded-write.js")>("../../src/core/guarded-write.js");
+    hook.guard = () => {
+      throw new UnverifiableFileError(`/x/${SENTINEL}`); // ORIGINAL_UNPARSEABLE
+    };
+    const o = io();
+    expect(await runSetCommand(dir, ["API_KEY"], o.io, term([SENTINEL]))).toBe(1);
+    expect(o.err).toEqual([copy.CANT_SAFELY_EDIT]);
+    expect(o.err.join("")).not.toContain(SENTINEL);
     expect(read(".env")).toBe("API_KEY=old\n");
   });
 
