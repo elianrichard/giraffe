@@ -9,6 +9,7 @@ const lazy =
     (await load())[name](args, io);
 
 registerCommand('check', lazy(() => import('./check.js'), 'checkCommand'));
+registerCommand('init', lazy(() => import('./init.js'), 'initCommand'));
 registerCommand('example', lazy(() => import('./example.js'), 'exampleCommand'));
 registerCommand('mcp', lazy(() => import('./mcp.js'), 'mcpCommand'));
 registerCommand('set', lazy(() => import('./set.js'), 'setCommand'));

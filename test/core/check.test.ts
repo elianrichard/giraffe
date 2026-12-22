@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runCheckCommand } from "../../src/cli/check.js";
+import { LIMITS_STATEMENT } from "../../src/agent/limits.js";
 import { formatCheck, runCheck, startsWithExport, type CheckReport } from "../../src/core/check.js";
 import { findProject, type Project } from "../../src/core/project.js";
 import { scanCodeForKeys } from "../../src/core/scan.js";
@@ -348,7 +349,7 @@ describe("giraffe check command", () => {
 
   it("exits 0 and prints the clean message when nothing is wrong", async () => {
     project({ ".env.schema": "# @sensitive=false\nA=\n", ".env": "A=1\n", "src/a.ts": "process.env.A\n", ".env.example": "A=\n" });
-    expect(await run()).toEqual({ code: 0, out: "giraffe check: no problems found", err: "" });
+    expect(await run()).toEqual({ code: 0, out: `giraffe check: no problems found\n\n${LIMITS_STATEMENT}`, err: "" }); // Task 15: check also prints the limits statement
   });
 
   it("exits 1 and prints the report when a list is non-empty", async () => {
@@ -356,7 +357,7 @@ describe("giraffe check command", () => {
     const r = await run();
     expect(r.code).toBe(1);
     expect(r.out).toContain("missing value: A (required)");
-    expect(r.out.endsWith("Run giraffe ui to fix values.")).toBe(true);
+    expect(r.out.endsWith(`Run giraffe ui to fix values.\n\n${LIMITS_STATEMENT}`)).toBe(true); // Task 15: then the limits statement
   });
 
   it("exits 1 with a message when there is no project, and 2 for unexpected arguments", async () => {
