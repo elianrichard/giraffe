@@ -68,6 +68,7 @@ button.primary { background: var(--accent); color: var(--accent-text); }
 button:disabled { border-color: var(--line); background: var(--panel); color: var(--muted); cursor: not-allowed; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 input:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
+/* biome-ignore lint/complexity/noImportantStyles: the hidden attribute must win over every display rule. */
 [hidden] { display: none !important; }
 .revealed { margin: 0.5rem 0 0; display: flex; gap: 0.5rem; flex-wrap: wrap; }
 .revealed-label { color: var(--muted); }

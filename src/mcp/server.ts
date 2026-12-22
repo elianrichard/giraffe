@@ -424,7 +424,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
    * can depend on value-file content) is one status, so the log is no oracle on value files (Task 11 carry 4).
    */
   const aiChanges = (project: Project): Array<{ id: ValueDerived; kind: Constant; status: Constant }> | null => {
-    let log;
+    let log: ReturnType<typeof readChangeLog>;
     try {
       log = readChangeLog(project);
     } catch {
@@ -576,7 +576,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
   };
 
   const ensureUi = async (mod: UiModule, project: Project, requests: RequestStore): Promise<UiState> => {
-    if (ui && ui.handle.isOpen()) return ui;
+    if (ui?.handle.isOpen()) return ui;
     ui = null;
     if (uiStarting) return uiStarting;
     const starting = (async () => {

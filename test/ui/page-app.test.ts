@@ -98,7 +98,7 @@ describe("launch-code exchange", () => {
   });
 
   it("a refused exchange says the link was already used, drops ?code=, and makes no further call", async () => {
-    const t = setup({ answer: (m, p) => (p === "/api/session" ? { status: 401, json: { error: "unauthorized" } } : undefined) });
+    const t = setup({ answer: (_m, p) => (p === "/api/session" ? { status: 401, json: { error: "unauthorized" } } : undefined) });
     await t.app.start();
     await flush();
     expect(t.doc.text()).toContain(copy.LINK_USED);
@@ -108,7 +108,7 @@ describe("launch-code exchange", () => {
   });
 
   it("a network error during the exchange asks for a relaunch and drops ?code=", async () => {
-    const t = setup({ answer: (m, p) => (p === "/api/session" ? "reject" : undefined) });
+    const t = setup({ answer: (_m, p) => (p === "/api/session" ? "reject" : undefined) });
     await t.app.start();
     await flush();
     expect(t.doc.text()).toContain(copy.RELAUNCH);
@@ -127,7 +127,7 @@ describe("launch-code exchange", () => {
 
 describe("stop on an unexpected 401 or a network error (no retry loops)", () => {
   it("401 on state: relaunch copy, everything disabled, no further calls even when clicked", async () => {
-    const t = setup({ answer: (m, p) => (p === "/api/state" ? { status: 401, json: { error: "unauthorized" } } : undefined) });
+    const t = setup({ answer: (_m, p) => (p === "/api/state" ? { status: 401, json: { error: "unauthorized" } } : undefined) });
     await t.app.start();
     await flush();
     expect(t.doc.text()).toContain(copy.RELAUNCH);
@@ -139,7 +139,7 @@ describe("stop on an unexpected 401 or a network error (no retry loops)", () => 
   });
 
   it("a 401 on save stops: no retry, the typed values are cleared, relaunch copy shown", async () => {
-    const t = setup({ answer: (m, p) => (p === "/api/value" ? { status: 401, json: { error: "unauthorized" } } : undefined) });
+    const t = setup({ answer: (_m, p) => (p === "/api/value" ? { status: 401, json: { error: "unauthorized" } } : undefined) });
     await t.app.start();
     await flush();
     await t.type("DB_URL", "postgres://SENTINEL");
@@ -155,7 +155,7 @@ describe("stop on an unexpected 401 or a network error (no retry loops)", () => 
   });
 
   it("a network error on changes stops the page too", async () => {
-    const t = setup({ answer: (m, p) => (p === "/api/changes" ? "reject" : undefined) });
+    const t = setup({ answer: (_m, p) => (p === "/api/changes" ? "reject" : undefined) });
     await t.app.start();
     await flush();
     expect(t.doc.text()).toContain(copy.RELAUNCH);
@@ -209,7 +209,7 @@ describe("approve, reject and undo send the hash the user saw", () => {
 
   it("a refused approve shows the server's fixed copy and reloads the list", async () => {
     const changed = copy.CHANGE_COPY.CHANGED;
-    const t = setup({ answer: (m, p) => (p.endsWith("/approve") ? { status: 409, json: { error: changed } } : undefined) });
+    const t = setup({ answer: (_m, p) => (p.endsWith("/approve") ? { status: 409, json: { error: changed } } : undefined) });
     await t.app.start();
     await flush();
     const before = t.paths().filter((p) => p === "GET /api/changes").length;
@@ -290,7 +290,7 @@ describe("saving values", () => {
   it("needs-ack: the warning is shown with Save anyway, which re-sends with acknowledged:true", async () => {
     let n = 0;
     const t = setup({
-      answer: (m, p, b) => {
+      answer: (_m, p, b) => {
         if (p !== "/api/value") return undefined;
         n++;
         const body = b as { acknowledged?: boolean };
@@ -317,7 +317,7 @@ describe("saving values", () => {
 
   it("the empty-value acknowledgement works the same way (clearing a non-secret value)", async () => {
     const t = setup({
-      answer: (m, p, b) =>
+      answer: (_m, p, b) =>
         p === "/api/value" && !(b as { acknowledged?: boolean }).acknowledged
           ? { status: 200, json: { saved: false, misreadBy: ["docker-run"], representable: true, message: copy.EMPTY_VALUE_WARNING } }
           : undefined,
@@ -337,7 +337,7 @@ describe("saving values", () => {
   it("saves one value at a time (the lock is non-blocking): the second POST waits for the first reply", async () => {
     let release: (() => void) | undefined;
     const t = setup({
-      answer: (m, p) => {
+      answer: (_m, p) => {
         if (p !== "/api/value") return undefined;
         return new Promise<FakeReply>((res) => {
           release = () => res({ status: 200, json: { saved: true, misreadBy: [], representable: true, durable: true, effective: true, message: copy.SAVED, warnings: [] } });
@@ -361,7 +361,7 @@ describe("saving values", () => {
 
   it("SAVED_NOT_EFFECTIVE and warnings from the reply are shown as text", async () => {
     const t = setup({
-      answer: (m, p) =>
+      answer: (_m, p) =>
         p === "/api/value"
           ? { status: 200, json: { saved: true, misreadBy: [], representable: true, durable: true, effective: false, message: copy.SAVED_NOT_EFFECTIVE, warnings: [".env is not covered by .gitignore"] } }
           : undefined,
@@ -378,7 +378,7 @@ describe("saving values", () => {
 
   it("an odd value file refusal is rendered as the API's fixed copy", async () => {
     const odd = copy.oddValueFile("an unusually named value file");
-    const t = setup({ answer: (m, p) => (p === "/api/value" ? { status: 409, json: { saved: false, misreadBy: [], representable: true, error: odd } } : undefined) });
+    const t = setup({ answer: (_m, p) => (p === "/api/value" ? { status: 409, json: { saved: false, misreadBy: [], representable: true, error: odd } } : undefined) });
     await t.app.start();
     await flush();
     await t.type("DB_URL", "v");
@@ -388,7 +388,7 @@ describe("saving values", () => {
   });
 
   it("a gate error (413 'payload too large') is shown as fixed copy, never the raw gate string", async () => {
-    const t = setup({ answer: (m, p) => (p === "/api/value" ? { status: 413, json: { error: "payload too large" } } : undefined) });
+    const t = setup({ answer: (_m, p) => (p === "/api/value" ? { status: 413, json: { error: "payload too large" } } : undefined) });
     await t.app.start();
     await flush();
     await t.type("DB_URL", "v");
@@ -502,7 +502,7 @@ describe("saving values", () => {
   it("Enter while a save is in flight (Save disabled, busy) sends nothing more", async () => {
     let release: (() => void) | undefined;
     const t = setup({
-      answer: (m, p) =>
+      answer: (_m, p) =>
         p === "/api/value"
           ? new Promise<FakeReply>((res) => {
               release = () => res({ status: 200, json: { saved: true, misreadBy: [], representable: true, durable: true, effective: true, message: copy.SAVED, warnings: [] } });
@@ -698,7 +698,7 @@ describe("copy the page renders never says Reload (a reload ends the session: th
     for (const [k, v] of Object.entries(COPY)) {
       for (const s of typeof v === "string" ? [v] : Object.values(v)) expect(s, k).not.toMatch(/reload/i);
     }
-    const t = setup({ answer: (m, p) => (p === "/api/value" ? { status: 409, json: { saved: false, misreadBy: [], representable: true, error: copy.CONCURRENT } } : undefined) });
+    const t = setup({ answer: (_m, p) => (p === "/api/value" ? { status: 409, json: { saved: false, misreadBy: [], representable: true, error: copy.CONCURRENT } } : undefined) });
     await t.app.start();
     await flush();
     await t.type("DB_URL", "v");
@@ -709,7 +709,7 @@ describe("copy the page renders never says Reload (a reload ends the session: th
     // the page re-fetched state in place (what PAGE_CONCURRENT promises)
     expect(t.paths().filter((x) => x === "GET /api/state").length).toBe(2);
     // a needs-ack or saved reply's message goes through the same mapping
-    const w = setup({ answer: (m, p) => (p === "/api/value" ? { status: 200, json: { saved: false, misreadBy: [], representable: true, message: copy.CONCURRENT } } : undefined) });
+    const w = setup({ answer: (_m, p) => (p === "/api/value" ? { status: 200, json: { saved: false, misreadBy: [], representable: true, message: copy.CONCURRENT } } : undefined) });
     await w.app.start();
     await flush();
     await w.type("DB_URL", "v");

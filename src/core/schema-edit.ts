@@ -254,9 +254,9 @@ function parseChangeUnsafe(input: unknown): SchemaChange {
     if (!d || !("value" in d)) return fail("INVALID_INPUT");
     o[n] = d.value;
   }
-  const own = (k: string) => Object.prototype.hasOwnProperty.call(o, k);
+  const own = (k: string) => Object.hasOwn(o, k);
   const kind = own("kind") ? o.kind : undefined;
-  if (typeof kind !== "string" || !Object.prototype.hasOwnProperty.call(FIELDS, kind)) return fail("INVALID_INPUT");
+  if (typeof kind !== "string" || !Object.hasOwn(FIELDS, kind)) return fail("INVALID_INPUT");
   const spec = FIELDS[kind as SchemaChange["kind"]];
   const names = Object.keys(o);
   if (names.some((n) => n !== "kind" && !spec.required.includes(n) && !spec.optional.includes(n))) return fail("INVALID_INPUT");
@@ -1237,7 +1237,8 @@ function apply(project: Project, dir: string, id: string, actor: "ai" | "user", 
   try {
     assertSameFile(schemaPath, schema.id);
   } catch {
-    return fail("CONCURRENT");
+    fail("CONCURRENT"); // throws
+    return;
   }
   const snaps = snapshotPaths(dir, id);
   try {
@@ -1292,7 +1293,7 @@ function snapshotInput(input: unknown): InputSnapshot {
 /** A rejected AI proposal, logged with a fixed reason code. Text fields are blanked and invalid keys dropped: unsafe text never enters the log. */
 function logRejectedInput(project: Project, o: InputSnapshot, code: SchemaChangeCode | "REJECTED_LOG_CAP"): void {
   const kind = o.kind;
-  if (typeof kind !== "string" || !Object.prototype.hasOwnProperty.call(FIELDS, kind)) return; // nothing describable
+  if (typeof kind !== "string" || !Object.hasOwn(FIELDS, kind)) return; // nothing describable
   const key = (v: unknown) => (typeof v === "string" && v.length <= MAX_KEY && KEY.test(v) ? v : "");
   const change = ((): SchemaChange => {
     switch (kind as SchemaChange["kind"]) {
@@ -1305,7 +1306,7 @@ function logRejectedInput(project: Project, o: InputSnapshot, code: SchemaChange
       case "set-description":
         return { kind: "set-description", key: key(o.key), description: "" };
       case "set-sensitive":
-        return { kind: "set-sensitive", key: key(o.key), sensitive: o.sensitive === false ? false : true };
+        return { kind: "set-sensitive", key: key(o.key), sensitive: o.sensitive !== false };
       case "set-constraint":
         return { kind: "set-constraint", key: key(o.key), decorator: "" };
     }

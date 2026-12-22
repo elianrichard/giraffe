@@ -72,7 +72,7 @@ export const saveButton = (n) => (n === 1 ? "Save 1 value" : `Save ${n} values`)
 
 /** Same text as maskedText in src/ui/copy.ts: only the masked facts /api/state carries. */
 export function maskedText(m) {
-  if (!m || m.state !== "set") return "Not set";
+  if (m?.state !== "set") return "Not set";
   if (m.full !== undefined) return "Set";
   if (m.last4 !== undefined && m.length !== undefined) return `Set, ${m.length} characters, ends in ${m.last4}`;
   if (m.lengthRange === "<8") return "Set, fewer than 8 characters";
@@ -154,7 +154,7 @@ export function diffLines(change, entry) {
     case "rename":
       return [`- ${change.from}`, `+ ${change.to}`];
     case "set-description":
-      return [...(entry && entry.description ? [`- # ${entry.description}`] : []), `+ # ${change.description}`];
+      return [...(entry?.description ? [`- # ${entry.description}`] : []), `+ # ${change.description}`];
     case "set-sensitive": {
       // the before-line is the key's real sensitivity, shown only when known and different
       const before = entry && typeof entry.sensitive === "boolean" && entry.sensitive !== change.sensitive;
@@ -162,7 +162,7 @@ export function diffLines(change, entry) {
     }
     case "set-constraint": {
       // only a @type decorator replaces something; any other decorator (@required, ...) is added
-      const replacesType = /^@type\b/.test(String(change.decorator)) && entry && entry.type;
+      const replacesType = /^@type\b/.test(String(change.decorator)) && entry?.type;
       return [...(replacesType ? [`- ${change.key} @type=${entry.type}`] : []), `+ ${change.key} ${change.decorator}`];
     }
     default:
@@ -626,7 +626,7 @@ export function createApp(env) {
     const keep = new Set([...rows.values()].map((r) => r.ack));
     actionButtons = actionButtons.filter((b) => keep.has(b));
     const pending = Array.isArray(c.pending) ? c.pending : [];
-    const items = pending.map((p, i) => {
+    const items = pending.map((p) => {
       const li = el("li", { class: "change" });
       const titleId = `p${++seq}`;
       const title = p.change ? COPY.CHANGE_TITLE[p.change.kind] ?? COPY.CHANGE_UNREADABLE : COPY.CHANGE_UNREADABLE;

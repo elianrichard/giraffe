@@ -173,7 +173,7 @@ function assertSafeEntries(project: Project): void {
 
 /** giraffe's own reading: key -> static text, or null for a computed value. Later lines win, as in every consumer. */
 function baselineOf(bytes: Buffer): Map<string, string | null> {
-  let items;
+  let items: ReturnType<typeof parseEnvSpecDotEnvFile>["configItems"];
   try {
     items = parseEnvSpecDotEnvFile(stripBom(bytes).text).configItems;
   } catch {
@@ -215,7 +215,9 @@ function composeStatuses(valuePath: string, keys: string[], baseline: Map<string
     chmodSync(tmp, 0o700);
     const file = join(tmp, "compose.yaml");
     const lines = ["services:", "  p:", "    image: giraffe-parity-unused", "    environment:"];
-    checkable.forEach((k, i) => lines.push(`      "G${i}": "\${${k}}"`, `      "S${i}": "\${${k}+1}"`));
+    checkable.forEach((k, i) => {
+      lines.push(`      "G${i}": "\${${k}}"`, `      "S${i}": "\${${k}+1}"`);
+    });
     writeFileSync(file, `${lines.join("\n")}\n`, { mode: 0o600, flag: "wx" });
     const r = runTool("docker", ["compose", "-p", "giraffe-parity", "-f", file, "--project-directory", tmp, "--env-file", valuePath, "config", "--format", "json"], tmp, TIMEOUT.compose);
     const doc = r.ok ? parseJson(r.stdout) : undefined;
@@ -227,6 +229,7 @@ function composeStatuses(valuePath: string, keys: string[], baseline: Map<string
       for (const k of checkable) out.set(k, "error");
       return out;
     }
+    // biome-ignore lint/suspicious/useIterableCallbackReturn: `return void ...` is an early exit; the callback returns undefined.
     checkable.forEach((k, i) => {
       const v = env[`G${i}`];
       const set = env[`S${i}`];
@@ -278,8 +281,9 @@ function dockerRunStatuses(valuePath: string, image: string, keys: string[], bas
 /**
  * True only when the docker CLI, under the minimal environment, would talk to a local socket. `docker context inspect`
  * with no name inspects the CURRENT context, which reflects DOCKER_HOST and DOCKER_CONTEXT. Fails closed.
+ * Exported so the real-docker tests gate on exactly this check.
  */
-function endpointIsLocal(cwd: string): boolean {
+export function endpointIsLocal(cwd: string): boolean {
   const r = runTool("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], cwd, TIMEOUT.probe);
   if (!r.ok) return false;
   const host = r.stdout.trim();
@@ -328,7 +332,7 @@ function varlockStatuses(project: Project, valueFile: string, keys: string[], ba
       skipped = true;
       continue; // stays unavailable: varlock's value for k does not come from this file
     }
-    const v = Object.prototype.hasOwnProperty.call(doc, k) ? doc[k] : undefined;
+    const v = Object.hasOwn(doc, k) ? doc[k] : undefined;
     if (v === undefined || v === null) out.set(k, "missing");
     else if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") out.set(k, String(v) === want ? "same" : "differs");
     else out.set(k, "error");

@@ -201,7 +201,7 @@ export function runCheck(project: Project, options: RunCheckOptions = {}): Check
     cannotVerify: [],
   };
 
-  let items;
+  let items: ReturnType<typeof parseSchema>;
   let schemaBytes: Uint8Array;
   try {
     schemaBytes = readSchemaFile(project).bytes; // ONE secure read (Task 14 fix round 2): items and header from these bytes

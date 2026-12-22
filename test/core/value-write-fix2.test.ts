@@ -72,11 +72,16 @@ describe("(c) every symlinked .env* entry is a symlink refusal", () => {
 describe("(d) case-variant value files fail closed", () => {
   const variants = [".ENV.LOCAL", ".env.LOCAL", ".Env", ".env.Development", ".env.development.Local", ".ENV.production"];
   for (const name of variants) {
-    it(`${name}: write refused with ODD_VALUE_FILE and its label; nothing written`, () => {
+    it(`${name}: write refused with ODD_VALUE_FILE and its label; nothing written`, (ctx) => {
       fs.writeFileSync(p(".env"), "API_KEY=base\n", { mode: 0o600 });
       fs.writeFileSync(p(name), "API_KEY=upper\n", { mode: 0o600 });
       const names = fs.readdirSync(dir);
-      if (!names.includes(name)) return; // the volume folded it onto .env (case-insensitive): nothing to test
+      if (!names.includes(name)) {
+        // a case-insensitive volume (APFS, NTFS) folded the name onto .env: there is no second file to refuse
+        const reason = `${name} is the same file as .env on this case-insensitive filesystem`;
+        console.warn(`[value-write-fix2] skipped: ${reason}`);
+        ctx.skip(reason);
+      }
       expect(caseVariantValueFiles(findProject(dir))).toEqual([name]);
       const r = write();
       expect(r).toMatchObject({ status: "refused", code: "ODD_VALUE_FILE", file: "an unusually named value file" }); // round 3: neutral label

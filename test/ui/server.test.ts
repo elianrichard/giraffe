@@ -1,18 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import { execFileSync } from "node:child_process";
-import * as http from "node:http";
 import * as os from "node:os";
 import * as net from "node:net";
 import * as path from "node:path";
-import type { Project } from "../../src/core/project.js";
 import { CSP, LAUNCH_CODE_TTL_MS, MAX_BODY_BYTES, SERVER_IDLE_MS, SESSION_IDLE_MS, startUi } from "../../src/ui/server.js";
-import type { UiHandle, UiLimits } from "../../src/ui/server.js";
-import { RequestStore } from "../../src/ui/requests.js";
+import type { UiHandle } from "../../src/ui/server.js";
 import { DUMMY_PROJECT, boot, closeAll, handles, type Fixture, type Resp } from "./harness.js";
 
 const project = DUMMY_PROJECT;
-const MIN = 60_000;
 const open = handles;
 afterEach(closeAll);
 
@@ -74,6 +70,11 @@ describe("network binding and Host", () => {
       listing = execFileSync("lsof", ["-nP", `-iTCP:${f.port}`, "-sTCP:LISTEN"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     } catch {
       // lsof missing or no permission: the LAN-refusal check above still ran
+    }
+    if (listing && !/^COMMAND\s/.test(listing)) {
+      // BusyBox lsof (Alpine) ignores its arguments and lists every open file: no socket address to check
+      console.warn("[ui/server] lsof cross-check skipped: this lsof does not filter by port (BusyBox)");
+      listing = "";
     }
     if (listing) {
       expect(listing).toContain(`127.0.0.1:${f.port}`);

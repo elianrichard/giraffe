@@ -1,0 +1,40 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  // Lint only. The formatter is off: the codebase predates Biome and mixes quote styles, and a mass reformat would
+  // bury real changes in review.
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "files": {
+    "includes": ["src/**", "test/**", "*.ts", "!.claude", "!.superpowers", "!dist", "!test/fixtures"]
+  },
+  "formatter": { "enabled": false },
+  "assist": { "enabled": false },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "style": {
+        // tsconfig sets noUncheckedIndexedAccess; `!` after a checked index is the project's deliberate idiom.
+        "noNonNullAssertion": "off",
+        // String concatenation vs template literals is a formatting preference, not a defect.
+        "useTemplate": "off"
+      },
+      "complexity": {
+        // `return void send(res, err), false` and `(chunks.push(c), true)` are deliberate one-line idioms here
+        // (the UI request gate in src/ui/server.ts uses them); rewriting them would only churn reviewed code.
+        "noCommaOperator": "off"
+      },
+      "suspicious": {
+        // `${VAR}` inside plain strings is the subject matter of an env tool (env-spec and Compose interpolation),
+        // used on purpose in source and test data. A real template literal is never intended there.
+        "noTemplateCurlyInString": "off"
+      }
+    }
+  },
+  "overrides": [
+    {
+      // Tests poke at arbitrary parsed JSON (settings files, MCP replies); `any` there is test scaffolding.
+      "includes": ["test/**"],
+      "linter": { "rules": { "suspicious": { "noExplicitAny": "off" } } }
+    }
+  ]
+}

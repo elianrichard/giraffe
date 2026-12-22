@@ -224,7 +224,7 @@ describe("p11a / I7: schema unknown decorators are shown verbatim and structured
     fs.writeFileSync(p(".env"), `LONG=${SENTINEL}\nPORT=1\n`);
     const s = await connect({
       core: {
-        runCheck: (project: Project) => ({ ...emptyReport(), valueFileUnknownDecorators: [{ key: "PORT", decorator: `x${SENTINEL}` }], hiddenUnknownDecorators: 0 }),
+        runCheck: (_project: Project) => ({ ...emptyReport(), valueFileUnknownDecorators: [{ key: "PORT", decorator: `x${SENTINEL}` }], hiddenUnknownDecorators: 0 }),
       },
     });
     const c = (await s.call("check_env")).json;
@@ -433,7 +433,9 @@ describe("I5: await_value for a key that already had a value", () => {
       startUi: async (_p: Project, d: UiDeps) => {
         store = d.requests as never;
         let closed = false;
-        return { open: () => true, printableUrl: () => null, close: async () => void (closed = true), isOpen: () => !closed };
+        return { open: () => true, printableUrl: () => null, close: async () => {
+            closed = true;
+          }, isOpen: () => !closed };
       },
     });
     const { requestId } = (await s.call("request_value", { keys: ["A", "B"] })).json;

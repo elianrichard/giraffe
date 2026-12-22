@@ -102,7 +102,7 @@ export interface ClaudeSetupPlan {
 
 /** What giraffe says about a linked git worktree (docs/settings.md: "In a worktree, it uses the file at the main checkout's root"). */
 export const WORKTREE_NOTE =
-  "This project is in a linked git worktree. Claude Code uses the main checkout's .claude/settings.local.json and also reads this project's own copy; a value set in the main checkout's file wins. giraffe writes only this project's copy and reports the sandbox as unverified.";
+  "This project is in a linked git worktree. Claude Code uses the main checkout's .claude/settings.local.json; its docs say it also reads a copy left in the starting folder and that a value in the main checkout's file wins, which giraffe has not confirmed in a real session. giraffe writes only this project's copy and reports the sandbox as unverified.";
 
 /** A refusal with fixed text only (never file content, never a value). */
 export class ClaudeSetupError extends Error {
@@ -183,7 +183,7 @@ const wrongShape = (rel: string, what: string) =>
   new ClaudeSetupError(`giraffe init: ${rel} has an unexpected shape (${what}), so it was left alone. Fix it and run giraffe init again.`);
 
 function readConfig(path: string, rel: string): Loaded {
-  let r;
+  let r: ReturnType<typeof readRegularNoFollow>;
   try {
     r = readRegularNoFollow(path);
   } catch (e) {
@@ -423,9 +423,13 @@ function loadSettings(dir: string, file: string, rel: string): Loaded {
 function pushList(obj: Json, path: string[], entries: Entry[]): void {
   if (!entries.length) return;
   let o = obj;
-  for (const k of path.slice(0, -1)) o = isObj(o[k]) ? (o[k] as Json) : (o[k] = {} as Json);
+  for (const k of path.slice(0, -1)) {
+    if (!isObj(o[k])) o[k] = {} as Json;
+    o = o[k] as Json;
+  }
   const last = path[path.length - 1]!;
-  (isStrArr(o[last]) ? (o[last] as string[]) : (o[last] = [] as string[])).push(...entries.map((e) => e.value));
+  if (!isStrArr(o[last])) o[last] = [] as string[];
+  (o[last] as string[]).push(...entries.map((e) => e.value));
 }
 
 const listAt = (obj: Json, path: string[]): string[] => {
@@ -470,7 +474,8 @@ export function planClaudeSetup(project: Project, opts: { enableSandbox?: boolea
   const servers = isObj(mcp.json.mcpServers) ? mcp.json.mcpServers : undefined;
   const hasGiraffe = servers !== undefined && own(servers, MCP_SERVER_NAME);
   if (!hasGiraffe) {
-    const sv = isObj(mcp.json.mcpServers) ? mcp.json.mcpServers : (mcp.json.mcpServers = {} as Json);
+    if (!isObj(mcp.json.mcpServers)) mcp.json.mcpServers = {} as Json;
+    const sv = mcp.json.mcpServers as Json;
     sv[MCP_SERVER_NAME] = { type: MCP_SERVER_ENTRY.type, command: MCP_SERVER_ENTRY.command, args: [...MCP_SERVER_ENTRY.args] };
   }
   const mcpChanged = !hasGiraffe;
@@ -511,7 +516,8 @@ export function planClaudeSetup(project: Project, opts: { enableSandbox?: boolea
   if (opts.enableSandbox && local) {
     const lo = local.json;
     if (keys.length) {
-      const box = isObj(lo.sandbox) ? lo.sandbox : (lo.sandbox = {} as Json);
+      if (!isObj(lo.sandbox)) lo.sandbox = {} as Json;
+      const box = lo.sandbox as Json;
       for (const k of keys) box[k.value] = k.value === "enabled";
     }
     pushList(lo, ["permissions", "deny"], localDeny);

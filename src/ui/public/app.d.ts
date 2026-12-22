@@ -20,7 +20,7 @@ export interface AppEnv {
   window: unknown;
   location: { search: string };
   history: { replaceState(state: unknown, title: string, url: string): void };
-  fetch: (url: string, init: any) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+  fetch: (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
   setTimeout: (fn: () => void, ms: number) => number;
   clearTimeout: (id: number) => void;
 }

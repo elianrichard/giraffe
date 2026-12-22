@@ -104,5 +104,7 @@ export async function boot(extra: Partial<UiDeps> & { project?: Project } = {}):
     expect(r.status).toBe(200);
     return (JSON.parse(r.body) as { token: string }).token;
   };
-  return { handle, port, clock, urls, fileUrls, tick: () => ticks.forEach((f) => f()), tty, requests, origin, call, post, login, codeFromLastUrl };
+  return { handle, port, clock, urls, fileUrls, tick: () => {
+      for (const f of ticks) f();
+    }, tty, requests, origin, call, post, login, codeFromLastUrl };
 }

@@ -83,7 +83,7 @@ describe("RequestStore", () => {
   });
 
   it("expires after the lifetime cap and caps await timeouts to it", async () => {
-    let t = 0;
+    const t = 0;
     const s = new RequestStore({ now: () => t, ttlMs: 50 });
     const id = s.create(["A"]);
     const t0 = Date.now();

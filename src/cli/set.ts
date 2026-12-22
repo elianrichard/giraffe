@@ -95,7 +95,7 @@ export function readHidden(
   const echo = opts.echo === true;
   return new Promise((resolve) => {
     let chars: string[] = [];
-    let escape: string | null = null; // the escape sequence being read, after ESC ("" right after ESC)
+    let escSeq: string | null = null; // the escape sequence being read, after ESC ("" right after ESC)
     let pasting = false;
     let pasted = false;
     let ended: "line" | "cancel" | null = null;
@@ -147,7 +147,7 @@ export function readHidden(
       } catch {
         control = true;
       }
-      if (escape !== null) control = true; // an escape still open at the end (ESC or a partial CSI): never dropped
+      if (escSeq !== null) control = true; // an escape still open at the end (ESC or a partial CSI): never dropped
       try {
         input.setRawMode(false);
       } finally {
@@ -174,38 +174,38 @@ export function readHidden(
         // cut short (a lone ESC, a partial CSI, then a control byte or another ESC): refused, never dropped. The control
         // byte is then handled as itself (CR still ends the line, Ctrl-C still cancels, ESC starts a new escape).
         control = true;
-        escape = null;
+        escSeq = null;
         return false;
       }
-      if (escape === "") {
-        if (ch === "[") escape = "[";
+      if (escSeq === "") {
+        if (ch === "[") escSeq = "[";
         else {
           control = true; // SS3, Meta (Alt-x), anything but CSI: refused, never dropped
-          escape = null;
+          escSeq = null;
         }
         return true;
       }
-      const seq: string = escape!;
+      const seq: string = escSeq!;
       const c = ch.charCodeAt(0);
       const hasIntermediate = /[\x20-\x2f]/.test(seq.slice(1));
       if (c >= 0x40 && c <= 0x7e) {
         const full = seq + ch;
-        escape = null;
+        escSeq = null;
         if (!pasting && full === "[200~") pasting = pasted = true;
         else if (pasting && full === "[201~") pasting = false;
         else control = true; // arrows, Delete, Home/End, a stray 201~, any escape inside a paste: refused
         return true;
       }
       if ((c >= 0x30 && c <= 0x3f && !hasIntermediate) || (c >= 0x20 && c <= 0x2f)) {
-        escape = seq + ch;
-        if (escape.length > MAX_ESCAPE) {
+        escSeq = seq + ch;
+        if (escSeq.length > MAX_ESCAPE) {
           control = true;
-          escape = null;
+          escSeq = null;
         }
         return true;
       }
       control = true; // a byte outside the CSI grammar
-      escape = null;
+      escSeq = null;
       return true;
     };
     const schedule = () => {
@@ -231,9 +231,9 @@ export function readHidden(
     const onData = (chunk: Buffer | string) => {
       if (done) return;
       for (const ch of decode(chunk)) {
-        if (escape !== null && escapeByte(ch)) continue;
+        if (escSeq !== null && escapeByte(ch)) continue;
         if (ch === "\x1b") {
-          escape = "";
+          escSeq = "";
           continue;
         }
         if (ch === "\x03") {

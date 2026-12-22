@@ -6,7 +6,7 @@
 
 import { execFile } from "node:child_process";
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { LinkedFileError, readRegularNoFollow, type SecureRead } from "./secure-read.js";
 
 /**

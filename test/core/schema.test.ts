@@ -30,7 +30,7 @@ function projectOf(file: string): Project {
   const root = mkdtempSync(join(dir ?? collectDir, "p-")); // describe-level calls run before beforeAll
   if (!dir) roots.push(root);
   const schemaPath = join(root, ".env.schema");
-  let st;
+  let st: ReturnType<typeof statSync> | undefined;
   try {
     st = statSync(file);
   } catch {

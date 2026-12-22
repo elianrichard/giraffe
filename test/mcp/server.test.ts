@@ -12,7 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { findProject } from "../../src/core/project.js";
 import { approvePending, listPendingChanges, rejectPending, type SchemaChange } from "../../src/core/schema-edit.js";
-import { collectSecrets, listEnv } from "../../src/core/status.js";
+import { collectSecrets } from "../../src/core/status.js";
 import {
   KeyName,
   MCP_TEXT,
@@ -171,7 +171,10 @@ describe("tool list", () => {
     expect([...TOOL_NAMES].sort()).toEqual(tools.map((t) => t.name).sort());
     const props: string[] = [];
     const walk = (node: unknown): void => {
-      if (Array.isArray(node)) return node.forEach(walk);
+      if (Array.isArray(node)) {
+        for (const n of node) walk(n);
+        return;
+      }
       if (!node || typeof node !== "object") return;
       for (const [k, v] of Object.entries(node)) {
         if (k === "properties" && v && typeof v === "object") props.push(...Object.keys(v));
@@ -606,7 +609,7 @@ describe("no writes, no leaks", () => {
     for (const change of changes) await s.call("propose_schema_change", { change });
     const { requestId } = (await s.call("request_value", { keys: ["MISSING_KEY"] })).json as { requestId: string };
     await s.call("await_value", { requestId, timeoutSeconds: 0.05 });
-    files.forEach((f, i) => expect(fs.readFileSync(p(f)).equals(before[i]!), f).toBe(true));
+    for (const [i, f] of files.entries()) expect(fs.readFileSync(p(f)).equals(before[i]!), f).toBe(true);
     expect(fs.readdirSync(dir).filter((n) => n.startsWith(".env") && n !== ".env.schema").sort()).toEqual([".env", ".env.local"]);
     expectTranscriptBlind(s);
   });

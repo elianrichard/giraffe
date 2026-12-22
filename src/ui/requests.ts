@@ -103,7 +103,7 @@ export class RequestStore {
   /** Marks a key as set. Keys that are not part of this request, and unknown ids, are ignored. */
   markSet(id: string, key: string): void {
     const entry = this.#live(id);
-    if (!entry || !entry.keys.includes(key)) return;
+    if (!entry?.keys.includes(key)) return;
     entry.set.add(key);
     if (entry.set.size === entry.keys.length) entry.completedAt ??= this.#now();
     if (entry.set.size === entry.keys.length) for (const wake of [...entry.waiters]) wake();
@@ -148,7 +148,7 @@ export class RequestStore {
     let n = 0;
     for (const id of [...this.#entries.keys()]) {
       const e = this.#entries.get(id);
-      if (!e || !e.keys.includes(key)) continue;
+      if (!e?.keys.includes(key)) continue;
       this.markSet(id, key);
       n++;
     }

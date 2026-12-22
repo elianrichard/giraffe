@@ -26,8 +26,6 @@ export function makeEvent(type: string, extra: Partial<FakeEvent> = {}): FakeEve
   return ev;
 }
 
-const REFLECTED = ["id", "type", "class"] as const;
-
 export class FakeElement {
   readonly tagName: string;
   readonly attrs = new Map<string, string>();

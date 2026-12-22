@@ -1,12 +1,20 @@
 // Real-terminal integration for `giraffe set` (fix round 1, I1): a multi-line paste is refused and its remainder never
-// reaches the parent shell. Uses python3's pty module (no new dependency); skipped only when python3 is unavailable.
+// reaches the parent shell. Uses python3's pty module and bash's `read -t` (no new dependency). Skipped, with the reason
+// printed, on Windows (no pty) and where python3 with pty or bash is missing (node:24-alpine has neither).
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-const hasPython = spawnSync("python3", ["-c", "import pty"], { stdio: "ignore" }).status === 0;
+function ptyUnavailable(): string | null {
+  if (process.platform === "win32") return "Windows has no pty";
+  if (spawnSync("python3", ["-c", "import pty"], { stdio: "ignore" }).status !== 0) return "python3 with the pty module is not available";
+  if (spawnSync("bash", ["--norc", "--noprofile", "-c", 'read -t 1 X <<< "y"'], { stdio: "ignore" }).status !== 0) return "bash with `read -t` is not available";
+  return null;
+}
+const PTY_SKIP = ptyUnavailable();
+if (PTY_SKIP !== null) console.warn(`[set-pty] real-terminal tests skipped: ${PTY_SKIP}`);
 let build: string;
 let proj: string;
 
@@ -55,7 +63,7 @@ function drive(chunks: string[], delay = 0.05): string {
   });
 }
 
-describe.skipIf(!hasPython)("giraffe set in a real pty", () => {
+describe.skipIf(PTY_SKIP !== null)("giraffe set in a real pty", () => {
   beforeAll(() => {
     build = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-ptybuild-"));
     execFileSync("npx", ["tsc", "-p", "tsconfig.build.json", "--outDir", path.join(build, "dist")], { stdio: "ignore" });

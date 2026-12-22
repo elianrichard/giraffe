@@ -338,6 +338,7 @@ describe("gitignoreWarnings", () => {
     process.env.XDG_CONFIG_HOME = outside;
     delete process.env.GIT_DIR;
     delete process.env.GIT_WORK_TREE;
+    delete process.env.GIT_INDEX_FILE;
   });
   afterEach(() => {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];

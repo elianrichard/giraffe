@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PARITY_NOTES, ParityRefusedError, runParity, runParityReport, type ParityResult } from "../../src/core/docker-parity.js";
+import { PARITY_NOTES, ParityRefusedError, endpointIsLocal, runParity, runParityReport, type ParityResult } from "../../src/core/docker-parity.js";
 import { findProject, type Project } from "../../src/core/project.js";
 import { encodeValue } from "../../src/core/quoting.js";
 import { Shim } from "./docker-shim.js";
@@ -19,12 +19,20 @@ const SENTINEL = "s3ntinel_Zq9vX2_DO_NOT_LEAK";
 let dir: string;
 let shim: Shim | undefined;
 const savedPath = process.env.PATH;
+// The shim tests are hermetic: a DOCKER_HOST / DOCKER_CONTEXT from the developer's shell (or CI) must not change them.
+const savedDockerEnv = { DOCKER_HOST: process.env.DOCKER_HOST, DOCKER_CONTEXT: process.env.DOCKER_CONTEXT };
 
 beforeEach(() => {
   dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-parity-proj-")));
+  delete process.env.DOCKER_HOST;
+  delete process.env.DOCKER_CONTEXT;
 });
 afterEach(() => {
   process.env.PATH = savedPath;
+  for (const [k, v] of Object.entries(savedDockerEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   delete process.env.GIRAFFE_PARITY_CANARY;
   shim?.cleanup();
   shim = undefined;
@@ -476,8 +484,11 @@ describe("runParity with a fake docker on PATH", () => {
 
 // ---------------------------------------------------------------------------------------------------
 // The real docker. Never pulls: the image must already be local (GIRAFFE_TEST_IMAGE, or the first local candidate).
+// The endpoint is checked by production's own endpointIsLocal (the same minimal environment): on a remote or unknown
+// endpoint these tests SKIP with the reason, as `giraffe check --docker` would skip compose and docker run there.
 function realDocker(): { ok: true; image: string } | { ok: false; reason: string } {
-  const env = { PATH: savedPath ?? "", HOME: os.homedir() };
+  const env: NodeJS.ProcessEnv = { PATH: savedPath ?? "", HOME: os.homedir() };
+  for (const name of ["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"]) if (process.env[name] !== undefined) env[name] = process.env[name];
   const ok = (args: string[]) => {
     try {
       execFileSync("docker", args, { stdio: "ignore", env, timeout: 15_000 });
@@ -487,6 +498,7 @@ function realDocker(): { ok: true; image: string } | { ok: false; reason: string
     }
   };
   if (!ok(["--version"])) return { ok: false, reason: "docker is not installed" };
+  if (!endpointIsLocal(os.tmpdir())) return { ok: false, reason: "the docker endpoint is not a local socket (giraffe skips compose and docker run there too)" };
   if (!ok(["compose", "version"])) return { ok: false, reason: "docker compose is not available" };
   const candidates = [process.env.GIRAFFE_TEST_IMAGE, "alpine:latest", "busybox:latest", "node:24-alpine", "node:22-alpine", "python:3.12-slim", "debian:stable-slim"].filter(
     (x): x is string => Boolean(x),
@@ -498,6 +510,10 @@ const REAL = realDocker();
 if (!REAL.ok) console.warn(`[docker-parity] real docker tests skipped: ${REAL.reason}`);
 
 describe.skipIf(!REAL.ok)("runParity against the real docker", () => {
+  beforeEach(() => {
+    // the real docker uses the same endpoint the preflight checked
+    for (const [k, v] of Object.entries(savedDockerEnv)) if (v !== undefined) process.env[k] = v;
+  });
   const image = REAL.ok ? REAL.image : "";
   const statuses = (file: string, values: string) => {
     const p = project({ [file]: values });

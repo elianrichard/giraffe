@@ -1,7 +1,7 @@
 // Code scan: which environment variable names does the source use? Plain regex scanning (no AST): dynamic
 // access such as `process.env[name]` is a documented miss. Reads source files only, never value files.
 
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { type Dirent, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const SKIP_DIRS: ReadonlySet<string> = new Set(["node_modules", ".git", "dist", ".venv", "__pycache__", ".next", "coverage"]);
@@ -38,7 +38,7 @@ export function scanCodeForKeys(root: string): Map<string, string[]> {
   const found = new Map<string, Set<string>>();
   const walk = (abs: string, rel: string, depth: number): void => {
     if (depth > MAX_DEPTH) return;
-    let entries;
+    let entries: Dirent[];
     try {
       entries = readdirSync(abs, { withFileTypes: true });
     } catch {

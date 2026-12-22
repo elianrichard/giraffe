@@ -613,7 +613,10 @@ describe("token-like undeclared names (best effort)", () => {
   it("500 random 16-31 char mixed-case alnum tokens pasted as tok== never appear in the listing", () => {
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let seed = 12345;
-    const rnd = () => (seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296;
+    const rnd = () => {
+      seed = (seed * 1664525 + 1013904223) % 4294967296;
+      return seed / 4294967296;
+    };
     const toks: string[] = [];
     for (let i = 0; i < 500; i++) {
       const len = 16 + Math.floor(rnd() * 16);

@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { gitLayout, parseGitLayout } from "../../src/core/gitignore-sync.js";
+import { isolateGit } from "../git-env.js";
 
 describe("parseGitLayout (pure)", () => {
   it("old git output with the unknown flag echoed first is rejected (null), never a linked worktree", () => {
@@ -43,10 +44,17 @@ describe("gitLayout (real git)", () => {
       cwd,
       stdio: "pipe",
     }).toString();
+  let gitHome: string;
+  let restoreGit: () => void;
   beforeEach(() => {
     base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-layout-")));
+    gitHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-layout-git-")));
+    restoreGit = isolateGit(gitHome); // no global config, hooks or inherited GIT_DIR / GIT_INDEX_FILE
   });
-  afterEach(() => fs.rmSync(base, { recursive: true, force: true }));
+  afterEach(() => {
+    restoreGit();
+    for (const d of [base, gitHome]) fs.rmSync(d, { recursive: true, force: true });
+  });
 
   it("a normal repository, from a subfolder: not a linked worktree", () => {
     const main = path.join(base, "main");

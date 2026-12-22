@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { formatSetupStatus, planClaudeSetup, verifyClaudeSetup, type SetupEnv } from "../../src/agent/claude-setup.js";
 import { LIMITS_DETAILS } from "../../src/agent/limits.js";
 import { findProject } from "../../src/core/project.js";
+import { isolateGit } from "../git-env.js";
 
 let base: string;
 let dir: string;
@@ -66,7 +67,10 @@ describe("sandbox.filesystem.disabled is read from user settings only (Scope: Us
 
   it("a project-file or local-file true alone has no effect there: still configured, and noted as ignored", () => {
     editJson(p(".claude", "settings.json"), (s) => (s.sandbox.filesystem.disabled = true));
-    editJson(p(".claude", "settings.local.json"), (s) => ((s.sandbox.filesystem ??= {}).disabled = true));
+    editJson(p(".claude", "settings.local.json"), (s) => {
+      s.sandbox.filesystem ??= {};
+      s.sandbox.filesystem.disabled = true;
+    });
     const st = verifyClaudeSetup(findProject(dir), env);
     expect(st.sandboxReadDeny).toBe("configured");
     expect(st.sandboxWriteDeny).toBe("configured");
@@ -86,12 +90,20 @@ describe("sandbox.filesystem.disabled is read from user settings only (Scope: Us
 describe("a project inside a linked git worktree", () => {
   let main: string;
   let wt: string;
+  let gitHome: string;
+  let restoreGit: () => void;
   beforeEach(() => {
+    gitHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-fix2-git-")));
+    restoreGit = isolateGit(gitHome); // no global config, hooks or inherited GIT_DIR / GIT_INDEX_FILE
     main = base;
     git(main, "init", "-q");
     git(main, "commit", "-q", "--allow-empty", "-m", "init");
     wt = path.join(main, ".claude", "worktrees", "x");
     git(main, "worktree", "add", "-q", wt);
+  });
+  afterEach(() => {
+    restoreGit();
+    fs.rmSync(gitHome, { recursive: true, force: true });
   });
 
   for (const where of ["at the worktree root", "nested in the worktree"] as const) {

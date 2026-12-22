@@ -19,8 +19,10 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').cpSync('src/ui/public', 'dist/ui/public', { recursive: true, filter: (f) => !f.endsWith('.d.ts') })\"",
+    "lint": "biome lint",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "version-packages": "changeset version && npm install --package-lock-only --ignore-scripts"
   },
   "dependencies": {
     "@env-spec/parser": "0.6.4",
@@ -28,6 +30,8 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@changesets/cli": "3.2.0",
     "@types/node": "^22.20.8",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"

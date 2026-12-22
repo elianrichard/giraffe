@@ -11,7 +11,13 @@ import { writeValue, type ValueWriteResult } from "../../src/core/value-write.js
 const hook = vi.hoisted(() => ({ overrideAfterWrite: null as string | null, written: false }));
 vi.mock("../../src/core/guarded-write.js", async (orig) => {
   const actual = await orig<typeof import("../../src/core/guarded-write.js")>();
-  return { ...actual, guardedWrite: (...a: Parameters<typeof actual.guardedWrite>) => ((hook.written = true), actual.guardedWrite(...a)) };
+  return {
+    ...actual,
+    guardedWrite: (...a: Parameters<typeof actual.guardedWrite>) => {
+      hook.written = true;
+      return actual.guardedWrite(...a);
+    },
+  };
 });
 vi.mock("../../src/core/status.js", async (orig) => {
   const actual = await orig<typeof import("../../src/core/status.js")>();

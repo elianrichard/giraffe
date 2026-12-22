@@ -577,7 +577,7 @@ describe("parsedMapValidator", () => {
       expect(() => run("A", "'abc\\'", "abc'")).toThrow(WriteGuardError);
     } finally {
       const called = spies.filter((s) => s.spy.mock.calls.length > 0).map((s) => s.name);
-      spies.forEach((s) => s.spy.mockRestore());
+      for (const s of spies) s.spy.mockRestore();
       expect(called).toEqual([]);
     }
   });

@@ -16,8 +16,12 @@ const SENTINEL = "s3ntinel_cli_Kp4Wd7_DO_NOT_LEAK";
 let dir: string;
 let shim: Shim | undefined;
 const savedPath = process.env.PATH;
+// Hermetic: a DOCKER_HOST / DOCKER_CONTEXT from the developer's shell (or CI) must not change the shim tests.
+const savedDockerEnv = { DOCKER_HOST: process.env.DOCKER_HOST, DOCKER_CONTEXT: process.env.DOCKER_CONTEXT };
 
 beforeEach(() => {
+  delete process.env.DOCKER_HOST;
+  delete process.env.DOCKER_CONTEXT;
   dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-checkdocker-")));
   fs.writeFileSync(path.join(dir, ".env.schema"), "# @defaultSensitive=false\n# ---\nA=\n");
   fs.writeFileSync(path.join(dir, ".env"), `A=${SENTINEL}\n`);
@@ -25,6 +29,10 @@ beforeEach(() => {
 });
 afterEach(() => {
   process.env.PATH = savedPath;
+  for (const [k, v] of Object.entries(savedDockerEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   shim?.cleanup();
   shim = undefined;
   fs.rmSync(dir, { recursive: true, force: true });

@@ -222,7 +222,8 @@ function unsafeEntries(project: Project): void {
   try {
     odd = caseVariantValueFiles(project);
   } catch {
-    return refuse("SCHEMA_UNREADABLE");
+    refuse("SCHEMA_UNREADABLE"); // throws
+    return;
   }
   if (odd.length > 0) refuse("ODD_VALUE_FILE", { file: ODD_FILE_LABEL });
 }

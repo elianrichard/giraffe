@@ -126,7 +126,7 @@ export function guardedWrite(
   const identity = opts.identity;
   /** Bytes at `path` now, or a refusal when the file there is not `identity`. */
   const readSame = (): Buffer => {
-    let r;
+    let r: ReturnType<typeof readRegularNoFollow>;
     try {
       r = readRegularNoFollow(path);
     } catch {
@@ -450,6 +450,7 @@ export function parsedMapValidator(
     if (expected === null) return mismatch();
     if (expected.length !== after.entries.length) return mismatch();
     if (!same(before.fileDecorators, after.fileDecorators)) return mismatch();
+    // biome-ignore lint/suspicious/useIterableCallbackReturn: `return mismatch()` throws; nothing is ever returned.
     expected.forEach((e, i) => {
       const a = after.entries[i]!;
       if (e.key !== a.key) return mismatch();
