@@ -82,14 +82,14 @@ describe("runParity with a fake docker on PATH", () => {
     const s = useShim();
     s.configure({ composeConfig: { values: { A: "hello" } }, run: { env: { A: "hello" } }, varlock: { json: { A: "hello" } } });
     const p = project({ ".env": "A=hello\n" });
-    expect(runParity(p, ".env", { image: "local/image:1" })).toEqual([{ key: "A", varlock: "same", compose: "same", dockerRun: "same", agree: true }]);
+    expect(runParity(p, ".env", { image: "local/image:1", varlock: true })).toEqual([{ key: "A", varlock: "same", compose: "same", dockerRun: "same", agree: true }]);
   });
 
   it("each result has exactly key, the three statuses and agree, and no consumer's value", () => {
     const s = useShim();
     s.configure({ composeConfig: { values: { A: `x${SENTINEL}` } }, run: { env: { A: `y${SENTINEL}` } }, varlock: { json: { A: `z${SENTINEL}` } } });
     const p = project({ ".env": `A=${SENTINEL}\n` });
-    const { results, notes } = runParityReport(p, ".env", { image: "local/image:1" });
+    const { results, notes } = runParityReport(p, ".env", { image: "local/image:1", varlock: true });
     expect(results).toEqual([{ key: "A", varlock: "differs", compose: "differs", dockerRun: "differs", agree: false }]);
     for (const r of results) expect(Object.keys(r).sort()).toEqual(["agree", "compose", "dockerRun", "key", "varlock"]);
     expect(JSON.stringify({ results, notes })).not.toContain(SENTINEL);
@@ -100,14 +100,14 @@ describe("runParity with a fake docker on PATH", () => {
     const s = useShim();
     s.configure({ composeConfig: { values: { A: v } }, run: { env: { A: `'${v}'` } }, varlock: { json: { A: v } } });
     const p = project({ ".env": `A='${v}'\n` });
-    expect(runParity(p, ".env", { image: "img" })).toEqual([{ key: "A", varlock: "same", compose: "same", dockerRun: "differs", agree: false }]);
+    expect(runParity(p, ".env", { image: "img", varlock: true })).toEqual([{ key: "A", varlock: "same", compose: "same", dockerRun: "differs", agree: false }]);
   });
 
   it("a key a consumer does not see is missing", () => {
     const s = useShim();
     s.configure({ composeConfig: { values: { A: "1" } }, run: { env: { A: "1" } }, varlock: { json: { A: "1" } } });
     const p = project({ ".env": "A=1\nB=2\n" });
-    const b = runParity(p, ".env", { image: "img" }).find((r) => r.key === "B");
+    const b = runParity(p, ".env", { image: "img", varlock: true }).find((r) => r.key === "B");
     expect(b).toEqual({ key: "B", varlock: "missing", compose: "missing", dockerRun: "missing", agree: false });
   });
 
@@ -115,14 +115,14 @@ describe("runParity with a fake docker on PATH", () => {
     const s = useShim();
     s.configure({ composeConfig: { values: { A: "" } }, run: { env: { A: "" } }, varlock: { json: { A: "" } } });
     const p = project({ ".env": "A=\n" });
-    expect(runParity(p, ".env", { image: "img" })).toEqual([{ key: "A", varlock: "same", compose: "same", dockerRun: "same", agree: true }]);
+    expect(runParity(p, ".env", { image: "img", varlock: true })).toEqual([{ key: "A", varlock: "same", compose: "same", dockerRun: "same", agree: true }]);
   });
 
   it("docker run gets --rm --pull never --network none, the value file path unchanged, the image after --, and env as the entrypoint", () => {
     const s = useShim();
     s.configure({ composeConfig: { values: { A: "1" } }, run: { env: { A: "1" } } });
     const p = project({ ".env": "A=1\n" });
-    runParity(p, ".env", { image: "local/image:1" });
+    runParity(p, ".env", { image: "local/image:1", varlock: true });
     const runs = s.log().filter((e) => e.name === "docker" && e.argv[0] === "run");
     expect(runs).toHaveLength(1);
     const argv = runs[0]!.argv;
@@ -143,7 +143,7 @@ describe("runParity with a fake docker on PATH", () => {
     const s = useShim();
     s.configure({ composeConfig: { values: { A: SENTINEL, B_2: "x" } } });
     const p = project({ ".env": `A=${SENTINEL}\nB_2=x\n` });
-    runParity(p, ".env", { image: "img" });
+    runParity(p, ".env", { image: "img", varlock: true });
     const calls = s.log().filter((e) => e.argv.includes("config"));
     expect(calls).toHaveLength(1);
     const c = calls[0]!;
@@ -164,19 +164,21 @@ describe("runParity with a fake docker on PATH", () => {
     const s = useShim();
     s.configure({ composeConfig: { exit: 1, stderr: "boom" }, run: { exit: 125 } });
     const p = project({ ".env": "A=1\n" });
-    runParity(p, ".env", { image: "img" });
+    runParity(p, ".env", { image: "img", varlock: true });
     const c = s.log().find((e) => e.argv.includes("config"))!;
     expect(fs.existsSync(c.composeDir!)).toBe(false);
   });
 
   it("children get a minimal environment (no canary from the parent)", () => {
     process.env.GIRAFFE_PARITY_CANARY = SENTINEL;
+    process.env.DOCKER_CERT_PATH = "/x";
+    process.env.DOCKER_TLS_VERIFY = "1";
     const s = useShim();
     s.configure({ composeConfig: { values: { A: "1" } }, run: { env: { A: "1" } }, varlock: { json: { A: "1" } } });
     const p = project({ ".env": "A=1\n" });
-    runParity(p, ".env", { image: "img" });
+    runParity(p, ".env", { image: "img", varlock: true });
     // __CF_USER_TEXT_ENCODING: macOS adds it to every process itself
-    const allowed = new Set(["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "__CF_USER_TEXT_ENCODING"]);
+    const allowed = new Set(["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "__CF_USER_TEXT_ENCODING"]);
     expect(s.log().length).toBeGreaterThan(3);
     for (const e of s.log()) for (const n of e.env) expect(allowed.has(n), `${e.argv.join(" ")}: ${n}`).toBe(true);
   });
@@ -185,7 +187,7 @@ describe("runParity with a fake docker on PATH", () => {
     const s = useShim();
     s.configure({ composeConfig: { values: { HOME: "/h", A: "1" } }, run: { env: { HOME: "/h", A: "1" } }, varlock: { json: { HOME: "/h", A: "1" } } });
     const p = project({ ".env": "HOME=/h\nA=1\n" });
-    const { results, notes } = runParityReport(p, ".env", { image: "img" });
+    const { results, notes } = runParityReport(p, ".env", { image: "img", varlock: true });
     expect(results.find((r) => r.key === "HOME")).toEqual({ key: "HOME", varlock: "same", compose: "unavailable", dockerRun: "same", agree: false });
     expect(notes).toContain(PARITY_NOTES.shadowed(1));
   });
@@ -194,7 +196,7 @@ describe("runParity with a fake docker on PATH", () => {
     const s = useShim();
     s.configure({ composeConfig: { values: { A: "1" } }, run: { env: { A: "1" } }, varlock: { json: { A: "1" } } });
     const p = project({ ".env": 'A=1\nB=exec("echo hi")\n' });
-    const { results, notes } = runParityReport(p, ".env", { image: "img" });
+    const { results, notes } = runParityReport(p, ".env", { image: "img", varlock: true });
     expect(results.find((r) => r.key === "B")).toEqual({ key: "B", varlock: "unavailable", compose: "unavailable", dockerRun: "unavailable", agree: false });
     expect(notes).toContain(PARITY_NOTES.computed(1));
   });
@@ -207,7 +209,7 @@ describe("runParity with a fake docker on PATH", () => {
       varlock: { json: { A: "1", B: "2" } },
     });
     const p = project({ ".env": "export A=1\nB=2\n" });
-    const { results, notes } = runParityReport(p, ".env", { image: "img" });
+    const { results, notes } = runParityReport(p, ".env", { image: "img", varlock: true });
     expect(results.map((r) => r.dockerRun)).toEqual(["error", "error"]);
     expect(results.map((r) => r.compose)).toEqual(["same", "same"]);
     expect(notes).toContain(PARITY_NOTES.runFailed);
@@ -218,7 +220,7 @@ describe("runParity with a fake docker on PATH", () => {
       const s = useShim({ docker: false });
       s.configure({ varlock: { json: { A: "1" } } });
       const p = project({ ".env": "A=1\n" });
-      const { results, notes } = runParityReport(p, ".env", { image: "img" });
+      const { results, notes } = runParityReport(p, ".env", { image: "img", varlock: true });
       expect(results).toEqual([{ key: "A", varlock: "same", compose: "unavailable", dockerRun: "unavailable", agree: false }]);
       expect(notes).toContain(PARITY_NOTES.noDocker);
     });
@@ -247,7 +249,7 @@ describe("runParity with a fake docker on PATH", () => {
       const s = useShim();
       s.configure({ composeVersion: { exit: 1 }, run: { env: { A: "1" } } });
       const p = project({ ".env": "A=1\n" });
-      const { results, notes } = runParityReport(p, ".env", { image: "img" });
+      const { results, notes } = runParityReport(p, ".env", { image: "img", varlock: true });
       expect(results[0]!.compose).toBe("unavailable");
       expect(notes).toContain(PARITY_NOTES.noCompose);
       expect(s.log().some((e) => e.argv.includes("config"))).toBe(false);
@@ -257,7 +259,7 @@ describe("runParity with a fake docker on PATH", () => {
       const s = useShim({ varlock: false });
       s.configure({ composeConfig: { values: { A: "1" } }, run: { env: { A: "1" } } });
       const p = project({ ".env": "A=1\n" });
-      const { results, notes } = runParityReport(p, ".env", { image: "img" });
+      const { results, notes } = runParityReport(p, ".env", { image: "img", varlock: true });
       expect(results[0]!.varlock).toBe("unavailable");
       expect(notes).toContain(PARITY_NOTES.noVarlock);
     });
@@ -276,7 +278,7 @@ describe("runParity with a fake docker on PATH", () => {
     const s = useShim();
     s.configure({ composeConfig: { values: { A: "1", B: "2" } }, run: { env: { A: "1", B: "2" } }, varlock: { json: { A: "1", B: "local" } } });
     const p = project({ ".env": "A=1\nB=2\n", ".env.local": "B=local\n" });
-    const r = runParity(p, ".env", { image: "img" });
+    const r = runParity(p, ".env", { image: "img", varlock: true });
     expect(r.find((x) => x.key === "A")!.varlock).toBe("same");
     expect(r.find((x) => x.key === "B")!.varlock).toBe("unavailable");
   });
@@ -285,7 +287,7 @@ describe("runParity with a fake docker on PATH", () => {
     const s = useShim();
     s.configure({ composeConfig: { values: { A: "1" } }, varlock: { json: { A: "1" } } });
     const p = project({ ".env": "A=1\n" });
-    runParity(p, ".env", {});
+    runParity(p, ".env", { varlock: true });
     const v = s.log().filter((e) => e.name === "varlock");
     expect(v.map((e) => e.argv)).toEqual([["load", "--format", "json"]]);
     expect(v[0]!.cwd).toBe(dir);
@@ -297,7 +299,7 @@ describe("runParity with a fake docker on PATH", () => {
       fs.writeFileSync(path.join(dir, "real.txt"), "A=1\n");
       fs.symlinkSync(path.join(dir, "real.txt"), path.join(dir, ".env"));
       const p = project({});
-      expect(() => runParity(p, ".env", { image: "img" })).toThrow(ParityRefusedError);
+      expect(() => runParity(p, ".env", { image: "img", varlock: true })).toThrow(ParityRefusedError);
       expect(s.log()).toEqual([]);
     });
 
@@ -305,14 +307,14 @@ describe("runParity with a fake docker on PATH", () => {
       const s = useShim();
       const p0 = project({ ".env": "A=1\n" });
       fs.linkSync(path.join(dir, ".env"), path.join(dir, "other.txt"));
-      expect(() => runParity(p0, ".env", { image: "img" })).toThrow(ParityRefusedError);
+      expect(() => runParity(p0, ".env", { image: "img", varlock: true })).toThrow(ParityRefusedError);
       expect(s.log()).toEqual([]);
     });
 
     it("a value file with an unusual name anywhere in the project (as Task 13 refuses)", () => {
       const s = useShim();
       const p = project({ ".env": "A=1\n", ".ENV.LOCAL": "A=2\n" });
-      expect(() => runParity(p, ".env", { image: "img" })).toThrow(ParityRefusedError);
+      expect(() => runParity(p, ".env", { image: "img", varlock: true })).toThrow(ParityRefusedError);
       expect(s.log()).toEqual([]);
     });
 
@@ -320,7 +322,7 @@ describe("runParity with a fake docker on PATH", () => {
       const s = useShim();
       const p = project({ ".env": "A=1\n", "notes.txt": "A=1\n" });
       for (const f of ["notes.txt", "../x", ".env.schema", path.join(os.tmpdir(), "x.env")]) {
-        expect(() => runParity(p, f, { image: "img" }), f).toThrow(ParityRefusedError);
+        expect(() => runParity(p, f, { image: "img", varlock: true }), f).toThrow(ParityRefusedError);
       }
       expect(s.log()).toEqual([]);
     });
@@ -330,7 +332,7 @@ describe("runParity with a fake docker on PATH", () => {
       const p = project({ ".env": `A=${SENTINEL}\n`, [`.env.${"x"}`]: "B=1\n" });
       fs.symlinkSync(path.join(dir, ".env.x"), path.join(dir, ".env.y"));
       try {
-        runParity(findProject(dir), ".env", { image: "img" });
+        runParity(findProject(dir), ".env", { image: "img", varlock: true });
         expect.unreachable();
       } catch (e) {
         expect(e).toBeInstanceOf(ParityRefusedError);
@@ -352,6 +354,8 @@ describe("runParity with a fake docker on PATH", () => {
       ["docker image inspect fails", { composeConfig: { values: { A: SENTINEL } }, inspect: noisy }],
       ["docker --version fails", { dockerVersion: noisy }],
       ["compose version fails", { composeVersion: noisy }],
+      ["docker context inspect fails", { contextInspect: noisy }],
+      ["docker context names a remote endpoint holding the sentinel", { contextInspect: { stdout: `tcp://${SENTINEL}:2376\n` } }],
       ["varlock fails", { composeConfig: { values: { A: SENTINEL } }, varlock: noisy }],
       ["varlock prints malformed JSON", { varlock: { stdout: `${SENTINEL}` } }],
       ["varlock prints a non-object", { varlock: { stdout: JSON.stringify([SENTINEL]) } }],
@@ -366,7 +370,7 @@ describe("runParity with a fake docker on PATH", () => {
       const s = useShim();
       s.configure(cfg);
       const p = project({ ".env": "A=1\n" });
-      const { value, error, printed } = captureConsole(() => runParityReport(p, ".env", { image: "img" }));
+      const { value, error, printed } = captureConsole(() => runParityReport(p, ".env", { image: "img", varlock: true }));
       expect(error).toBeUndefined();
       expect(JSON.stringify(value)).not.toContain(SHORT);
       expect(printed).not.toContain(SHORT);
@@ -376,7 +380,7 @@ describe("runParity with a fake docker on PATH", () => {
       const s = useShim();
       s.configure(cfg);
       const p = project({ ".env": `A=${SENTINEL}\n` });
-      const { value, error, printed } = captureConsole(() => runParityReport(p, ".env", { image: "img" }));
+      const { value, error, printed } = captureConsole(() => runParityReport(p, ".env", { image: "img", varlock: true }));
       expect(error).toBeUndefined();
       expect(JSON.stringify(value)).not.toContain(SENTINEL);
       expect(printed).not.toContain(SENTINEL);
@@ -389,10 +393,83 @@ describe("runParity with a fake docker on PATH", () => {
       const s = useShim();
       s.configure({ composeConfig: noisy, run: noisy, varlock: noisy });
       const p = project({ ".env": `A=${SENTINEL}\n` });
-      const { results, notes } = runParityReport(p, ".env", { image: "img" });
+      const { results, notes } = runParityReport(p, ".env", { image: "img", varlock: true });
       expect(results).toEqual([{ key: "A", varlock: "error", compose: "error", dockerRun: "error", agree: false }]);
       expect(notes).toEqual(expect.arrayContaining([PARITY_NOTES.composeFailed, PARITY_NOTES.runFailed, PARITY_NOTES.varlockFailed]));
       for (const n of notes) expect(Object.values(PARITY_NOTES).some((f) => (typeof f === "string" ? f === n : /^\d/.test(n)))).toBe(true);
+    });
+  });
+
+  // -------------------------------------------------------------------------------------------------
+  describe("fix round 1: the docker endpoint must be a local socket (I1)", () => {
+    it.each(["ssh://user@build-host", "tcp://10.0.0.5:2376", "tcp://127.0.0.1:2375", "http://x", ""])("endpoint %j: no inspect, no run, no compose config, and a fixed note", (host) => {
+      const s = useShim();
+      s.configure({ contextInspect: { stdout: `${host}\n` }, composeConfig: { values: { A: "1" } }, run: { env: { A: "1" } } });
+      const p = project({ ".env": "A=1\n" });
+      const { results, notes } = runParityReport(p, ".env", { image: "img" });
+      expect(results[0]).toMatchObject({ compose: "unavailable", dockerRun: "unavailable" });
+      expect(notes).toContain(PARITY_NOTES.endpointNotLocal);
+      expect(s.log().some((e) => e.argv[0] === "run" || e.argv[0] === "image" || e.argv.includes("config"))).toBe(false);
+      if (host) expect(JSON.stringify(notes)).not.toContain(host);
+    });
+
+    it("a failed endpoint probe is treated as not local (fail closed)", () => {
+      const s = useShim();
+      s.configure({ contextInspect: { exit: 1, stderr: "context not found\n" }, composeConfig: { values: { A: "1" } }, run: { env: { A: "1" } } });
+      const p = project({ ".env": "A=1\n" });
+      const { notes } = runParityReport(p, ".env", { image: "img" });
+      expect(notes).toContain(PARITY_NOTES.endpointNotLocal);
+      expect(s.log().some((e) => e.argv[0] === "run" || e.argv[0] === "image" || e.argv.includes("config"))).toBe(false);
+    });
+
+    it.each(["unix:///var/run/docker.sock", "npipe:////./pipe/docker_engine"])("endpoint %s is local: compose and docker run run", (host) => {
+      const s = useShim();
+      s.configure({ contextInspect: { stdout: `${host}\n` }, composeConfig: { values: { A: "1" } }, run: { env: { A: "1" } } });
+      const p = project({ ".env": "A=1\n" });
+      const { results, notes } = runParityReport(p, ".env", { image: "img" });
+      expect(results[0]).toMatchObject({ compose: "same", dockerRun: "same" });
+      expect(notes).not.toContain(PARITY_NOTES.endpointNotLocal);
+      expect(notes).toContain(PARITY_NOTES.runDisclosure);
+      const probe = s.log().find((e) => e.argv[0] === "context");
+      expect(probe!.argv).toEqual(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]);
+    });
+
+    it("the endpoint probe runs under the same minimal environment (DOCKER_HOST is seen, DOCKER_CERT_PATH is not)", () => {
+      process.env.DOCKER_HOST = "unix:///tmp/x.sock";
+      process.env.DOCKER_CERT_PATH = "/x";
+      try {
+        const s = useShim();
+        s.configure({ composeConfig: { values: { A: "1" } } });
+        runParityReport(project({ ".env": "A=1\n" }), ".env", {});
+        const probe = s.log().find((e) => e.argv[0] === "context")!;
+        expect(probe.env).toContain("DOCKER_HOST");
+        expect(probe.env).not.toContain("DOCKER_CERT_PATH");
+      } finally {
+        delete process.env.DOCKER_HOST;
+        delete process.env.DOCKER_CERT_PATH;
+      }
+    });
+  });
+
+  describe("fix round 1: varlock is opt-in (I3)", () => {
+    it("by default (and with the two-argument call) varlock is never spawned, and the note says how to opt in", () => {
+      const s = useShim();
+      s.configure({ composeConfig: { values: { A: "1" } }, varlock: { json: { A: "1" } } });
+      const p = project({ ".env": "A=1\n" });
+      const { results, notes } = runParityReport(p, ".env", { image: "img" });
+      expect(results[0]!.varlock).toBe("unavailable");
+      expect(notes).toContain(PARITY_NOTES.varlockNotRequested);
+      expect(PARITY_NOTES.varlockNotRequested).toBe("varlock check not run (pass --varlock; it executes the project's schema functions)");
+      runParity(p, ".env");
+      expect(s.log().some((e) => e.name === "varlock")).toBe(false);
+    });
+
+    it("with varlock: true it runs", () => {
+      const s = useShim();
+      s.configure({ composeConfig: { values: { A: "1" } }, varlock: { json: { A: "1" } } });
+      const p = project({ ".env": "A=1\n" });
+      expect(runParity(p, ".env", { varlock: true })[0]!.varlock).toBe("same");
+      expect(s.log().filter((e) => e.name === "varlock")).toHaveLength(1);
     });
   });
 });

@@ -14,8 +14,15 @@
 // Safety of each consumer run:
 //  - every child gets `execFile` argument arrays (never a shell), a timeout, a bounded maxBuffer, stdin ignored and
 //    stdout/stderr PIPED (never inherited: an inherited stderr would print docker's error, value included, to the
-//    terminal), and a minimal environment (PATH, HOME, DOCKER_*). The minimal environment also matters for the
-//    result: compose's `${KEY}` interpolation prefers the process environment over `--env-file`.
+//    terminal), and a minimal environment (PATH, HOME, DOCKER_HOST, DOCKER_CONTEXT, DOCKER_CONFIG). The minimal
+//    environment also matters for the result: compose's `${KEY}` interpolation prefers the process environment over
+//    `--env-file`.
+//  - LOCAL DAEMON ONLY (fix round 1, I1): `docker run --env-file` reads the file client-side and sends every value as
+//    `Env` in the container-create request to whatever endpoint the CLI uses (DOCKER_HOST, DOCKER_CONTEXT, or the
+//    `currentContext` of ~/.docker/config.json). Before any compose or docker call that could reach a daemon, the
+//    active endpoint is probed under the same minimal environment (`docker context inspect`, which reflects
+//    DOCKER_HOST and DOCKER_CONTEXT); anything but `unix://` or `npipe://`, or a failed probe, skips compose and docker
+//    run with a fixed note (the endpoint text is never echoed).
 //  - `docker compose config` runs only on the temp Compose file giraffe writes (it holds only `${KEY}` references
 //    under generated names), in a fresh 0700 directory removed in `finally`. A user's compose file is never read.
 //  - `docker run` uses `--rm --pull never --network none --log-driver none` (plus a read-only, capability-free container) and only an
@@ -23,7 +30,9 @@
 //    image, never a pull.
 //  - the value file is read only through readRegularNoFollow, and its path is passed to docker unchanged (never
 //    copied). Odd value-file names, links and refused entries are refused before anything runs, as Task 13 does.
-//  - varlock runs as `varlock load --format json` only when a `varlock` binary is on PATH (never npx: no network).
+//  - varlock is OPT-IN (fix round 1, I3: `varlock load` executes the project's schema functions, exec() and plugins,
+//    and may contact secret backends): it runs as `varlock load --format json` only with `varlock: true` and only when
+//    a `varlock` binary is on PATH (never npx: no network).
 
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -50,6 +59,8 @@ export interface ParityResult {
 export interface ParityOptions {
   /** A LOCAL image with an `env` command, supplied by the user. Without it docker run is not checked. Never pulled. */
   image?: string;
+  /** Run `varlock load` (it executes the project's schema functions). Off unless the user passes --varlock. */
+  varlock?: boolean;
 }
 
 export interface ParityReport {
@@ -65,6 +76,9 @@ export const PARITY_NOTES = {
   noImage: "no --image was given: docker run was not checked (giraffe never picks or pulls an image)",
   imageNotLocal: "the image is not available locally, or docker is not running: docker run was not checked (giraffe never pulls an image)",
   noVarlock: "varlock is not installed: varlock was not checked",
+  varlockNotRequested: "varlock check not run (pass --varlock; it executes the project's schema functions)",
+  endpointNotLocal: "the docker endpoint is not a local socket, or could not be confirmed as one (a remote context or DOCKER_HOST): compose and docker run were not checked, because docker run would send the file's values to that host",
+  runDisclosure: "docker run handed the file's values to the LOCAL docker daemon (a daemon in debug mode may log them)",
   composeFailed: "docker compose could not read the value file (or failed or timed out); its output is not shown because it can contain values",
   runFailed: "docker run could not read the value file (an export line, a malformed line, an image without env, or a failure or timeout); its output is not shown because it can contain values",
   varlockFailed: "varlock load failed (or timed out, or printed something giraffe does not understand); its output is not shown because it can contain values",
@@ -94,7 +108,9 @@ const REFUSE = {
 const KEY_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // A docker image reference: name[:tag][@digest]. Never starts with `-` (it would be read as an option).
 const IMAGE_REF = /^[A-Za-z0-9][A-Za-z0-9._\-/:@]{0,254}$/;
-const ENV_ALLOWLIST = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"] as const;
+// No DOCKER_CERT_PATH / DOCKER_TLS_VERIFY: those exist only for a TLS (remote) daemon, which is never used.
+const ENV_ALLOWLIST = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"] as const;
+const LOCAL_ENDPOINT = /^(unix|npipe):\/\/[^\s]+$/;
 const MAX_BUFFER = 4 * 1024 * 1024;
 const TIMEOUT = { probe: 15_000, compose: 60_000, run: 120_000, varlock: 60_000 } as const;
 
@@ -239,6 +255,7 @@ function dockerRunStatuses(valuePath: string, image: string, keys: string[], bas
     "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
     "--entrypoint", "env", "--env-file", valuePath, "--", image,
   ];
+  notes.push(PARITY_NOTES.runDisclosure);
   const r = runTool("docker", args, cwd, TIMEOUT.run);
   const out = new Map<string, ParityStatus>();
   if (!r.ok) {
@@ -256,6 +273,19 @@ function dockerRunStatuses(valuePath: string, image: string, keys: string[], bas
     if (want !== null && want !== undefined) out.set(k, compare(seen.get(k), want));
   }
   return out;
+}
+
+/**
+ * True only when the docker CLI, under the minimal environment, would talk to a local socket. `docker context inspect`
+ * with no name inspects the CURRENT context, which reflects DOCKER_HOST and DOCKER_CONTEXT. Fails closed.
+ */
+function endpointIsLocal(cwd: string): boolean {
+  const r = runTool("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], cwd, TIMEOUT.probe);
+  if (!r.ok) return false;
+  const host = r.stdout.trim();
+  if (!LOCAL_ENDPOINT.test(host)) return false;
+  const env = process.env.DOCKER_HOST; // belt and braces: the CLI would use this one
+  return env === undefined || env === "" || LOCAL_ENDPOINT.test(env);
 }
 
 /** Keys of value files varlock applies AFTER this one (they override it), read the same secure way. Null: unknown. */
@@ -336,13 +366,16 @@ export function runParityReport(project: Project, valueFile: string, options: Pa
   let run: Map<string, ParityStatus> | null = null;
   const docker = runTool("docker", ["--version"], project.root, TIMEOUT.probe);
   if (!docker.ok && docker.absent) notes.push(PARITY_NOTES.noDocker);
+  else if (!endpointIsLocal(project.root)) notes.push(PARITY_NOTES.endpointNotLocal);
   else {
     if (runTool("docker", ["compose", "version"], project.root, TIMEOUT.probe).ok) compose = composeStatuses(valuePath, keys, baseline, notes);
     else notes.push(PARITY_NOTES.noCompose);
     if (image === undefined) notes.push(PARITY_NOTES.noImage);
     else run = dockerRunStatuses(valuePath, image, keys, baseline, notes, project.root);
   }
-  const varlock = varlockStatuses(project, valueFile, keys, baseline, notes);
+  let varlock = new Map<string, ParityStatus>();
+  if (options.varlock === true) varlock = varlockStatuses(project, valueFile, keys, baseline, notes);
+  else notes.push(PARITY_NOTES.varlockNotRequested);
 
   const computed = keys.filter((k) => baseline.get(k) === null).length;
   if (computed > 0) notes.push(PARITY_NOTES.computed(computed));

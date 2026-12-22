@@ -18,6 +18,8 @@ export interface ShimConfig {
   /** `values`: emulate compose config for the `${KEY}` / `${KEY+1}` entries of giraffe's temp file ($ printed as $$). */
   composeConfig?: Step & { values?: Record<string, string | null> };
   inspect?: Step;
+  /** `docker context inspect --format {{.Endpoints.docker.Host}}`; default: a local unix socket. */
+  contextInspect?: Step;
   /** `env`: print these as KEY=value lines (plus an image PATH), like `env` in a container. */
   run?: Step & { env?: Record<string, string> };
   /** `json`: print this object as JSON. */
@@ -58,6 +60,7 @@ else if (argv[0] === "--version") kind = "dockerVersion";
 else if (argv[0] === "compose" && argv.includes("version")) kind = "composeVersion";
 else if (argv[0] === "compose" && argv.includes("config")) kind = "composeConfig";
 else if (argv[0] === "image" && argv[1] === "inspect") kind = "inspect";
+else if (argv[0] === "context" && argv[1] === "inspect") kind = "contextInspect";
 else if (argv[0] === "run") kind = "run";
 else { process.stderr.write("shim: unexpected call\\n"); process.exit(99); }
 const step = cfg[kind] || {};
@@ -78,6 +81,7 @@ if (stdout === undefined && kind === "run" && step.env) {
 if (stdout === undefined && kind === "varlock" && step.json !== undefined) stdout = JSON.stringify(step.json);
 if (stdout === undefined && kind === "dockerVersion") stdout = "Docker version 0.0.0-shim\\n";
 if (stdout === undefined && kind === "inspect") stdout = "sha256:shim\\n";
+if (stdout === undefined && kind === "contextInspect") stdout = "unix:///var/run/docker.sock\\n";
 if (stdout) process.stdout.write(stdout);
 if (step.stderr) process.stderr.write(step.stderr);
 process.exit(step.exit || 0);

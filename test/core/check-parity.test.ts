@@ -86,6 +86,26 @@ describe("runCheck with docker parity", () => {
     expect(r.parity!.mismatches).toEqual(["OTHER: docker run error", "PLAIN: docker run error"]);
   });
 
+  it("fix round 1 (I2): an export-line file (docker run error) on a sensitive key is 'could not be checked', never 'misread'", () => {
+    const p = project({ ".env.schema": SCHEMA, ".env": "export SECRET=c\nPLAIN=a\n", "src/a.ts": CODE });
+    const r = runCheck(p, { parity: { results: [{ key: "SECRET", varlock: "unavailable", compose: "same", dockerRun: "error", agree: false }, ok("PLAIN")], notes: [] } });
+    expect(r.parity!.secretMismatches).toBe(0);
+    expect(r.parity!.secretUnchecked).toBe(1);
+    const out = formatCheck(r);
+    expect(out).toContain("1 secret values could not be checked by varlock, compose or docker run (names withheld)");
+    expect(out).not.toContain("secret values are misread by");
+    expect(out).not.toMatch(/SECRET:|parity: SECRET/);
+  });
+
+  it("fix round 1 (I2): a real differs on a sensitive key is 'misread', not 'could not be checked'", () => {
+    const p = project({ ".env.schema": SCHEMA, ".env": "SECRET=c\n", "src/a.ts": CODE });
+    const r = runCheck(p, { parity: { results: [{ key: "SECRET", varlock: "error", compose: "same", dockerRun: "differs", agree: false }], notes: [] } });
+    expect(r.parity!.secretMismatches).toBe(1);
+    expect(r.parity!.secretUnchecked).toBe(0);
+    expect(formatCheck(r)).toContain("1 secret values are misread by varlock, compose or docker run (names withheld)");
+    expect(formatCheck(r)).not.toContain("could not be checked");
+  });
+
   it("notes are printed but are not problems; all-agree says so", () => {
     const p = project({ ".env.schema": "# @defaultSensitive=false\n# ---\nPLAIN=\n", ".env": "PLAIN=a\n", "src/a.ts": "process.env.PLAIN\n" });
     const r = runCheck(p, { parity: { results: [{ key: "PLAIN", varlock: "unavailable", compose: "same", dockerRun: "same", agree: false }], notes: ["varlock is not installed: varlock was not checked"] } });

@@ -77,8 +77,10 @@ export interface ParityFeed {
 export interface ParitySummary {
   /** `KEY: consumer status, ...` for NON-sensitive keys check lists, naming only the consumers that misread it. */
   mismatches: string[];
-  /** Sensitive, undeclared or withheld keys some consumer misreads: a count only (a name would disclose the content). */
+  /** Sensitive, undeclared or withheld keys some consumer was OBSERVED to misread (`differs`/`missing`): a count only. */
   secretMismatches: number;
+  /** Such keys no consumer misread but at least one could not check (`error`: a whole-file failure): a count only. */
+  secretUnchecked: number;
   /** Printed, but not problems: what was skipped, or that every consumer agrees. */
   notes: string[];
 }
@@ -264,7 +266,7 @@ export function runCheck(project: Project, options: RunCheckOptions = {}): Check
   if (values === undefined || untrusted.length > 0) {
     r.valueFileNotes = [];
     r.cannotVerify.push(...untrusted);
-    if (options.parity) r.parity = { mismatches: [], secretMismatches: 0, notes: [...options.parity.notes, PARITY_DROPPED] }; // fail closed
+    if (options.parity) r.parity = { mismatches: [], secretMismatches: 0, secretUnchecked: 0, notes: [...options.parity.notes, PARITY_DROPPED] }; // fail closed
     return r;
   }
 
@@ -301,14 +303,16 @@ export function runCheck(project: Project, options: RunCheckOptions = {}): Check
     // Sensitive anywhere: the schema, or ANY value file's marker (also files not applied now, such as another
     // environment's file `--file` may name), or undeclared. Such a key is never named.
     const secretAnywhere = new Set(secretKeyNames(project));
-    const summary: ParitySummary = { mismatches: [], secretMismatches: 0, notes: [...options.parity.notes] };
+    const summary: ParitySummary = { mismatches: [], secretMismatches: 0, secretUnchecked: 0, notes: [...options.parity.notes] };
     const plainDockerRun = new Set(r.parserSensitive);
     for (const p of options.parity.results) {
       const bad = PARITY_CONSUMERS.filter(([field]) => PARITY_BAD.has(p[field])).map(([field, name]) => `${name} ${p[field]}`);
       if (bad.length === 0) continue;
       const e = byKey.get(p.key);
       if (e === undefined || e.sensitive || e.undeclared || secretAnywhere.has(e.key)) {
-        summary.secretMismatches++;
+        // Only an observed misread is a misread; an `error` means "could not be checked" (fix round 1, I2).
+        if (PARITY_CONSUMERS.some(([field]) => PARITY_MISREAD.has(p[field]))) summary.secretMismatches++;
+        else summary.secretUnchecked++;
         if (e !== undefined && PARITY_MISREAD.has(p.dockerRun)) secretMisread.add(e.key);
         continue;
       }
@@ -350,6 +354,9 @@ function problemLines(r: CheckReport): string[] {
   for (const m of r.parity?.mismatches ?? []) lines.push(`docker parity: ${m}`);
   if ((r.parity?.secretMismatches ?? 0) > 0) {
     lines.push(`${r.parity!.secretMismatches} secret values are misread by varlock, compose or docker run (names withheld)`);
+  }
+  if ((r.parity?.secretUnchecked ?? 0) > 0) {
+    lines.push(`${r.parity!.secretUnchecked} secret values could not be checked by varlock, compose or docker run (names withheld)`);
   }
   return lines;
 }
