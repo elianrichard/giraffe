@@ -79,7 +79,7 @@ describe("(d) case-variant value files fail closed", () => {
       if (!names.includes(name)) return; // the volume folded it onto .env (case-insensitive): nothing to test
       expect(caseVariantValueFiles(findProject(dir))).toEqual([name]);
       const r = write();
-      expect(r).toMatchObject({ status: "refused", code: "ODD_VALUE_FILE", file: "an environment-specific value file" });
+      expect(r).toMatchObject({ status: "refused", code: "ODD_VALUE_FILE", file: "an unusually named value file" }); // round 3: neutral label
       expect(fs.readFileSync(p(".env"), "utf8")).toBe("API_KEY=base\n");
       expect(fs.readFileSync(p(name), "utf8")).toBe("API_KEY=upper\n");
     });
@@ -94,3 +94,22 @@ describe("(d) case-variant value files fail closed", () => {
     expect(code(write())).toBe("saved");
   });
 });
+
+// fix round 3: APFS folds names with full Unicode case folding (`ſ` -> `s`, `ﬆ` -> `st`), which toLowerCase does not.
+// Any non-ASCII `.env*` name is treated as odd (fail closed).
+describe("(d') Unicode-folding names fail closed for write", () => {
+  for (const [env, planted] of [
+    ["staging", ".env.\u017ftaging"],
+    ["test", ".env.te\ufb06"],
+  ] as const) {
+    it(`env ${env} with ${JSON.stringify(planted)}: ODD_VALUE_FILE, nothing written`, () => {
+      fs.writeFileSync(p(".env.schema"), `# @currentEnv=$APP_ENV @defaultSensitive=false\n\nAPP_ENV=${env}\n\n# @sensitive\nAPI_KEY=\n`);
+      fs.writeFileSync(p(".env"), "API_KEY=base\n", { mode: 0o600 });
+      fs.writeFileSync(p(planted), "API_KEY=planted\n", { mode: 0o600 });
+      expect(caseVariantValueFiles(findProject(dir))).toEqual([planted]);
+      expect(write()).toMatchObject({ status: "refused", code: "ODD_VALUE_FILE", file: "an unusually named value file" });
+      expect(fs.readFileSync(p(".env"), "utf8")).toBe("API_KEY=base\n");
+    });
+  }
+});
+

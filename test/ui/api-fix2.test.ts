@@ -109,8 +109,8 @@ describe("(c) and (d) over HTTP", () => {
     fs.writeFileSync(p(".env"), "API_KEY=base\n", { mode: 0o600 });
     fs.writeFileSync(p(".ENV.LOCAL"), "API_KEY=upper\n", { mode: 0o600 });
     const f = await start();
-    const text = copy.oddValueFile("an environment-specific value file");
-    expect(text).toBe("giraffe found a value file it can't safely edit (an environment-specific value file). Rename or remove it, then try again.");
+    const text = copy.oddValueFile("an unusually named value file");
+    expect(text).toBe("giraffe found a value file it can't safely edit (an unusually named value file). Rename or remove it, then try again.");
     const r = await f.api("/api/value", { key: "API_KEY", value: SECRET });
     expect(r.status).toBe(409);
     expect(json(r).error).toBe(text);
@@ -121,3 +121,26 @@ describe("(c) and (d) over HTTP", () => {
     expect(fs.readFileSync(p(".env"), "utf8")).toBe("API_KEY=base\n");
   });
 });
+
+describe("(d') Unicode-folding names over HTTP (fix round 3)", () => {
+  for (const [env, planted] of [
+    ["staging", ".env.\u017ftaging"],
+    ["test", ".env.te\ufb06"],
+  ] as const) {
+    it(`env ${env} with ${JSON.stringify(planted)}: write and reveal refused, nothing written or revealed`, async () => {
+      fs.writeFileSync(p(".env.schema"), `# @currentEnv=$APP_ENV @defaultSensitive=false\n\nAPP_ENV=${env}\n\n# @sensitive\nAPI_KEY=\n`);
+      fs.writeFileSync(p(".env"), "API_KEY=base\n", { mode: 0o600 });
+      fs.writeFileSync(p(planted), "API_KEY=planted\n", { mode: 0o600 });
+      const f = await start();
+      const text = copy.oddValueFile("an unusually named value file");
+      const r = await f.api("/api/value", { key: "API_KEY", value: SECRET });
+      expect(r.status).toBe(409);
+      expect(json(r).error).toBe(text);
+      const rv = await f.api("/api/reveal", { key: "API_KEY" });
+      expect(rv.status).toBe(409);
+      expect(rv.body).toBe(JSON.stringify({ error: text }));
+      expect(fs.readFileSync(p(".env"), "utf8")).toBe("API_KEY=base\n");
+    });
+  }
+});
+

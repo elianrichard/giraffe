@@ -199,7 +199,10 @@ const BASE_NAMES: ReadonlySet<string> = new Set([SCHEMA_NAME, ".env", ".env.loca
  * How a file may be named in a note or error. An environment-specific file's name is derived from a VALUE
  * (the current environment), so it is never printed: it would disclose that value.
  */
-export const label = (name: string) => (BASE_NAMES.has(name) ? name : "an environment-specific value file");
+export const label = (name: string) =>
+  BASE_NAMES.has(name) ? name : /^\.env\.[\x21-\x7e]+$/.test(name) ? "an environment-specific value file" : ODD_FILE_LABEL;
+/** How a value file with an unusual name (`.ENV`, `.Env.Local`, non-ASCII, a case variant) is named in copy. */
+export const ODD_FILE_LABEL = "an unusually named value file";
 
 /** Layers in varlock's load order. Files outside it (.env.bak, .env.sample, ...) are never read here. */
 function effectiveLayers(project: Project, schemaBytes?: Uint8Array): Effective {
@@ -399,7 +402,8 @@ export function valueLayerReport(project: Project): { applied: string[]; failed:
 
 /**
  * Value files whose NAME differs from a load-order name only by letter case, or does not start with exactly `.env`:
- * `.ENV.LOCAL`, `.env.LOCAL`, `.env.Development` (current env `development`), `.env.development.Local`, `.ENV.production`.
+ * `.ENV.LOCAL`, `.env.LOCAL`, `.env.Development` (current env `development`), `.env.development.Local`, `.ENV.production`,
+ * and ANY name with a non-ASCII character (Unicode case folding: `.env.ſtaging` is `.env.staging` on APFS).
  * On a case-insensitive volume varlock may load such a file in place of the canonical one, while giraffe (exact names)
  * neither applies nor writes it, so a value write or reveal would disagree with what the app gets: callers fail closed.
  * Ordinary files of another environment (`.env.production` while the current one is `development`), `.env.bak` and the
@@ -408,6 +412,9 @@ export function valueLayerReport(project: Project): { applied: string[]; failed:
 export function caseVariantValueFiles(project: Project): string[] {
   const env = effectiveLayers(project).env;
   return project.valueFiles.filter((name) => {
+    // Any non-ASCII name: APFS/NTFS fold names with full Unicode case folding (`.env.ſtaging` opens `.env.staging`,
+    // `.env.teﬆ` opens `.env.test`), which toLowerCase does not model. Simplest fail-closed rule.
+    if (!/^[\x20-\x7e]+$/.test(name)) return true;
     if (!name.startsWith(".env")) return true; // `.ENV`, `.Env.local`, ...
     const rest = name.slice(4); // "" or ".<something>"
     if (/\.local$/i.test(rest) && !rest.endsWith(".local")) return true; // `.env.LOCAL`, `.env.x.Local`

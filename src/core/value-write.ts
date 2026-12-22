@@ -44,7 +44,7 @@ import {
 } from "./project.js";
 import { encodeValue, type Consumer, type EncodedValue } from "./quoting.js";
 import { SchemaChangeError, withStateLock } from "./schema-edit.js";
-import { caseVariantValueFiles, label, listEnvWithNotes, readValues, valueLayerReport, ValueFileError } from "./status.js";
+import { ODD_FILE_LABEL, caseVariantValueFiles, label, listEnvWithNotes, readValues, valueLayerReport, ValueFileError } from "./status.js";
 
 export const MAX_VALUE_BYTES = 64 * 1024;
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -207,9 +207,12 @@ function chooseTarget(project: Project, key: string): Target {
 }
 
 /**
- * Fail closed on the project's `.env*` entries. A value file that is a link (even one pointing inside the project, e.g.
- * `.env.local -> notes.txt`) would send the secret somewhere else: SYMLINK_TARGET. An entry that is not an allowed
- * regular file (a dangling link, a directory, a link leaving the project): UNREADABLE.
+ * Fail closed on the project's `.env*` entries (case-insensitive name filter):
+ *  - any entry that is a link (pointing inside the project like `.env.local -> notes.txt`, dangling, to a directory, or
+ *    leaving the project) would send the secret somewhere else: SYMLINK_TARGET;
+ *  - an entry that is not a link but not an allowed regular file (a directory): UNREADABLE;
+ *  - a case-variant or non-ASCII name (`.ENV.LOCAL`, `.env.ſtaging`) that varlock may load in place of a canonical
+ *    file on a case-insensitive volume: ODD_VALUE_FILE.
  */
 function unsafeEntries(project: Project): void {
   if (symlinkedValueFiles(project).length > 0) refuse("SYMLINK_TARGET");
@@ -221,7 +224,7 @@ function unsafeEntries(project: Project): void {
   } catch {
     return refuse("SCHEMA_UNREADABLE");
   }
-  if (odd.length > 0) refuse("ODD_VALUE_FILE", { file: label(odd[0]!) });
+  if (odd.length > 0) refuse("ODD_VALUE_FILE", { file: ODD_FILE_LABEL });
 }
 
 function locked(root: string, key: string, value: string, opts: ValueWriteOptions): ValueWriteResult {

@@ -55,8 +55,8 @@ describe("readHidden escape parsing (CSI only)", () => {
     expect((await run(["ab\x1bxcd\r"])).result).toEqual({ status: "control" });
   });
 
-  it("complete CSI sequences (arrows, modifiers) are ignored; malformed or over-long CSI is refused", async () => {
-    expect((await run(["ab\x1b[Dcd\x1b[1;5A\r"])).result).toEqual({ status: "value", value: "abcd" });
+  it("complete CSI sequences outside a paste (arrows) are refused (round 3); malformed or over-long CSI is refused", async () => {
+    expect((await run(["ab\x1b[Dcd\x1b[1;5A\r"])).result).toEqual({ status: "control" });
     expect((await run(["ab\x1b[1;é\r"])).result).toEqual({ status: "control" }); // a byte outside the CSI ranges
     expect((await run(["ab\x1b[ 1A\r"])).result).toEqual({ status: "control" }); // a parameter after an intermediate
     expect((await run([`ab\x1b[${"1".repeat(40)}A\r`])).result).toEqual({ status: "control" });

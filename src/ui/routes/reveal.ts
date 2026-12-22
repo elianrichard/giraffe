@@ -3,7 +3,7 @@
 // the effective value (the highest-precedence applied layer, via readValues, which fails closed when any applied
 // layer cannot be read or parsed), and the body is `{value}` and nothing else. Nothing is logged.
 import { refusedValueFileNames, symlinkedValueFiles } from "../../core/project.js";
-import { caseVariantValueFiles, label, listEnvWithNotes, readValues, ValueFileError } from "../../core/status.js";
+import { ODD_FILE_LABEL, caseVariantValueFiles, listEnvWithNotes, readValues, ValueFileError } from "../../core/status.js";
 import * as copy from "../copy.js";
 import { ReplyError, errorReply, freshProject, guarded, isKey } from "./common.js";
 import { field, type Route } from "./types.js";
@@ -28,7 +28,7 @@ export const revealRoute: Route = {
       } catch {
         return errorReply(409, copy.SCHEMA_UNREADABLE);
       }
-      if (odd.length > 0) return errorReply(409, copy.oddValueFile(label(odd[0]!)));
+      if (odd.length > 0) return errorReply(409, copy.oddValueFile(ODD_FILE_LABEL));
       let entries: ReturnType<typeof listEnvWithNotes>["entries"];
       try {
         entries = listEnvWithNotes(project).entries;

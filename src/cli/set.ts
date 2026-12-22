@@ -11,9 +11,12 @@ export type HiddenInput =
   | { status: "cancelled" }
   /** Text followed the first line break (a multi-line paste): refused, never truncated. */
   | { status: "multiline" }
-  /** A control character (TAB included) or an escape sequence other than CSI was typed or pasted: refused, never dropped. */
+  /**
+   * A control character (TAB included), an editing key or escape sequence (arrows, Delete, SS3, Alt-x), editing inside a
+   * paste, or invalid UTF-8: refused, never dropped or applied.
+   */
   | { status: "control" }
-  /** A bracketed paste opened and never closed (its end marker did not arrive): refused. */
+  /** A bracketed paste opened and never closed (its end marker did not arrive), or (for an answer) any paste: refused. */
   | { status: "incomplete" };
 
 /** Where `giraffe set` reads from. Injectable for tests; the default is the process's own terminal. */
@@ -22,24 +25,27 @@ export interface SetTerminal {
   isTTY: boolean;
   /** Read one line WITHOUT echo (the value). */
   readSecret(prompt: string): Promise<HiddenInput>;
-  /** Read one line WITH the terminal's normal echo (a y/N answer, not a secret). null on end of input. */
+  /**
+   * Read a short typed answer (y/N), echoed as typed. A paste, more than one line, or anything but plain typing gives
+   * null ("No"); the rest of a paste is drained, never left for the shell.
+   */
   readLine(prompt: string): Promise<string | null>;
 }
 
 interface RawInput {
   isTTY?: boolean;
   setRawMode(mode: boolean): unknown;
-  setEncoding(enc: BufferEncoding): unknown;
   resume(): unknown;
   pause(): unknown;
-  on(event: "data", fn: (chunk: string) => void): unknown;
-  removeListener(event: "data", fn: (chunk: string) => void): unknown;
+  on(event: "data", fn: (chunk: Buffer | string) => void): unknown;
+  removeListener(event: "data", fn: (chunk: Buffer | string) => void): unknown;
 }
 
+type Sig = "SIGTERM" | "SIGHUP" | "SIGINT" | "exit";
 /** The process events readHidden listens to while the terminal is in raw mode (injectable for tests). */
 interface ProcLike {
-  on(event: "SIGTERM" | "SIGHUP" | "exit", fn: () => void): unknown;
-  removeListener(event: "SIGTERM" | "SIGHUP" | "exit", fn: () => void): unknown;
+  on(event: Sig, fn: () => void): unknown;
+  removeListener(event: Sig, fn: () => void): unknown;
   exit(code: number): unknown;
 }
 
@@ -53,42 +59,50 @@ export const PASTE_WAIT_MS = 2_000;
 const MAX_ESCAPE = 32;
 
 const isC0 = (ch: string) => ch < " "; // includes ESC, CR, LF, Ctrl-C, Ctrl-D, TAB
+const isC1OrDel = (ch: string) => ch >= "\x7f" && ch <= "\x9f";
 
 /**
- * Read one line from a TTY in raw mode: no echo, no readline (so no history). The value is exactly what was typed or
- * the read is refused:
+ * Read one line from a TTY in raw mode: no readline (so no history). The value is EXACTLY the bytes entered, or the
+ * read is refused:
  *  - Enter ends the line. Input keeps being read and DISCARDED until QUIET_MS pass with nothing new (and no bracketed
  *    paste is still open: then up to PASTE_WAIT_MS for its end marker, else `incomplete`), and only then is raw mode
  *    turned off, so the rest of a paste can never reach the shell. Anything but whitespace after the first line break
  *    makes the result `multiline`.
- *  - Escapes: ONLY CSI (`ESC [`, parameter bytes 0x30-0x3F, intermediate bytes 0x20-0x2F, a final byte 0x40-0x7E,
- *    at most MAX_ESCAPE long) is understood. `200~` / `201~` open and close a bracketed paste; any other complete CSI
- *    (arrow keys) is ignored. Any other byte after ESC (SS3 `ESC O`, Alt-x `ESC x`) or a malformed or over-long CSI
- *    makes the result `control`. A control byte arriving inside an escape (Ctrl-C, CR, ...) ends the escape and is then
- *    handled as itself: never swallowed.
- *  - Backspace deletes, Ctrl-U clears, Ctrl-C cancels (also during the drain), Ctrl-D cancels on an empty line (else
- *    ends it). Any other control character, TAB included, makes the result `control`.
- * Raw mode and bracketed paste are always restored, also on SIGTERM / SIGHUP (then exit 128+n) and at process exit.
+ *  - Input is decoded as strict UTF-8 (fatal decoder): invalid bytes are `control`, never U+FFFD.
+ *  - Escapes: ONLY CSI (`ESC [`, parameter bytes 0x30-0x3F, intermediate bytes 0x20-0x2F, a final byte 0x40-0x7E, at
+ *    most MAX_ESCAPE long) is parsed. `200~` opens a bracketed paste and, inside it, `201~` closes it. EVERY other escape
+ *    is `control`: arrow keys, Delete, Home/End (the cursor cannot be moved, so the value would not be what it looks
+ *    like), SS3 (`ESC O`), Alt-x, a stray `201~`, any escape inside a paste. A control byte arriving inside an escape
+ *    (Ctrl-C, CR, ...) ends the escape and is then handled as itself: never swallowed.
+ *  - Typed (outside a paste): Backspace deletes, Ctrl-U clears, Ctrl-D cancels on an empty line (else ends it).
+ *    Inside a paste nothing is editing: CR/LF end the line, and every other C0 byte, DEL and C1 is `control`.
+ *    Ctrl-C cancels everywhere, also during the drain. Any other control character, TAB included, is `control`.
+ *  - `echo`: typed printable characters are echoed (and erased on Backspace / Ctrl-U); pasted text never is.
+ *    `refusePaste`: any bracketed paste makes the result `incomplete` (an answer must be typed).
+ * Raw mode and bracketed paste are always restored, also on SIGTERM / SIGHUP / SIGINT (then exit 128+n) and at exit.
  */
 export function readHidden(
   input: RawInput,
   output: { write(s: string): unknown },
   prompt: string,
-  opts: { quietMs?: number; pasteWaitMs?: number; proc?: ProcLike } = {},
+  opts: { quietMs?: number; pasteWaitMs?: number; proc?: ProcLike; echo?: boolean; refusePaste?: boolean } = {},
 ): Promise<HiddenInput> {
   const quietMs = opts.quietMs ?? QUIET_MS;
   const pasteWaitMs = opts.pasteWaitMs ?? PASTE_WAIT_MS;
   const proc = opts.proc;
+  const echo = opts.echo === true;
   return new Promise((resolve) => {
     let chars: string[] = [];
     let escape: string | null = null; // the escape sequence being read, after ESC ("" right after ESC)
     let pasting = false;
+    let pasted = false;
     let ended: "line" | "cancel" | null = null;
     let multiline = false;
     let control = false;
     let incomplete = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
+    let decoder = new TextDecoder("utf-8", { fatal: true });
     const restore = () => {
       try {
         input.setRawMode(false);
@@ -106,17 +120,17 @@ export function readHidden(
       done = true;
       restore();
     };
-    const onSigterm = () => {
+    const exiting = (code: number) => () => {
       onExit();
-      proc?.exit(143);
+      proc?.exit(code);
     };
-    const onSighup = () => {
-      onExit();
-      proc?.exit(129);
-    };
+    const onSigterm = exiting(143);
+    const onSighup = exiting(129);
+    const onSigint = exiting(130);
     const unhook = () => {
       proc?.removeListener("SIGTERM", onSigterm);
       proc?.removeListener("SIGHUP", onSighup);
+      proc?.removeListener("SIGINT", onSigint);
       proc?.removeListener("exit", onExit);
     };
     const finish = () => {
@@ -126,6 +140,11 @@ export function readHidden(
       input.removeListener("data", onData);
       unhook();
       try {
+        decoder.decode(); // an incomplete trailing sequence throws
+      } catch {
+        control = true;
+      }
+      try {
         input.setRawMode(false);
       } finally {
         input.pause();
@@ -134,7 +153,7 @@ export function readHidden(
         if (ended === "cancel") resolve({ status: "cancelled" });
         else if (multiline) resolve({ status: "multiline" });
         else if (control) resolve({ status: "control" });
-        else if (incomplete) resolve({ status: "incomplete" });
+        else if (incomplete || (opts.refusePaste === true && pasted)) resolve({ status: "incomplete" });
         else resolve({ status: "value", value: chars.join("") });
       }
     };
@@ -142,7 +161,10 @@ export function readHidden(
       if (how === "cancel") ended = "cancel"; // a cancel always wins, also during the drain
       else ended ??= how;
     };
-    /** One byte inside an escape. Returns true when the byte was consumed by the escape. */
+    const show = (s: string) => {
+      if (echo && !pasting && ended === null) output.write(s);
+    };
+    /** One character inside an escape. Returns true when it was consumed by the escape. */
     const escapeByte = (ch: string): boolean => {
       if (isC0(ch)) {
         escape = null; // aborted: the control byte is handled as itself
@@ -162,9 +184,10 @@ export function readHidden(
       if (c >= 0x40 && c <= 0x7e) {
         const full = seq + ch;
         escape = null;
-        if (full === "[200~") pasting = true;
-        else if (full === "[201~") pasting = false;
-        return true; // any other complete CSI (arrow keys): ignored
+        if (!pasting && full === "[200~") pasting = pasted = true;
+        else if (pasting && full === "[201~") pasting = false;
+        else control = true; // arrows, Delete, Home/End, a stray 201~, any escape inside a paste: refused
+        return true;
       }
       if ((c >= 0x30 && c <= 0x3f && !hasIntermediate) || (c >= 0x20 && c <= 0x2f)) {
         escape = seq + ch;
@@ -186,9 +209,21 @@ export function readHidden(
         finish();
       }, wait);
     };
-    const onData = (chunk: string) => {
+    const decode = (chunk: Buffer | string): string => {
+      if (typeof chunk === "string") return chunk;
+      try {
+        return decoder.decode(chunk, { stream: true });
+      } catch {
+        // invalid UTF-8: refused, never replaced. The rest is still read (leniently: the value is already refused) so
+        // Enter, Ctrl-C and the drain keep working.
+        control = true;
+        decoder = new TextDecoder("utf-8", { fatal: false });
+        return decoder.decode(chunk, { stream: true });
+      }
+    };
+    const onData = (chunk: Buffer | string) => {
       if (done) return;
-      for (const ch of String(chunk)) {
+      for (const ch of decode(chunk)) {
         if (escape !== null && escapeByte(ch)) continue;
         if (ch === "\x1b") {
           escape = "";
@@ -203,62 +238,46 @@ export function readHidden(
           continue;
         }
         if (ch === "\r" || ch === "\n") end("line");
+        else if (pasting && (isC0(ch) || isC1OrDel(ch))) control = true; // nothing inside a paste is editing
         else if (ch === "\x04") end(chars.length === 0 ? "cancel" : "line");
-        else if (ch === "\x7f" || ch === "\b") chars = chars.slice(0, -1);
-        else if (ch === "\x15") chars = [];
-        else if (isC0(ch) || (ch >= "\x7f" && ch <= "\x9f")) control = true;
-        else chars.push(ch);
+        else if (ch === "\x7f" || ch === "\b") {
+          if (chars.length > 0) show("\b \b");
+          chars = chars.slice(0, -1);
+        } else if (ch === "\x15") {
+          show("\b \b".repeat(chars.length));
+          chars = [];
+        } else if (isC0(ch) || isC1OrDel(ch)) control = true;
+        else {
+          chars.push(ch);
+          show(ch);
+        }
       }
       if (ended !== null) schedule(); // drain: keep swallowing input until it goes quiet (and any paste closed)
     };
-    input.setRawMode(true); // before the prompt: nothing typed after the prompt appears can be echoed
+    input.setRawMode(true); // before the prompt: nothing typed after the prompt appears can be echoed by the terminal
     proc?.on("SIGTERM", onSigterm);
     proc?.on("SIGHUP", onSighup);
+    proc?.on("SIGINT", onSigint);
     proc?.on("exit", onExit);
-    input.setEncoding("utf8");
-    input.on("data", onData);
+    input.on("data", onData); // raw Buffers: decoded strictly above (no setEncoding, which would insert U+FFFD)
     input.resume();
     output.write(PASTE_ON);
     output.write(prompt);
   });
 }
 
-/**
- * Read one line in the terminal's normal (cooked) mode, so it is echoed as typed: for the y/N question, which is not
- * a secret. No readline (no history). null when input ends first.
- */
-export function readVisible(
-  input: { setEncoding(enc: BufferEncoding): unknown; resume(): unknown; pause(): unknown; on(e: "data" | "end", fn: (c?: string) => void): unknown; removeListener(e: "data" | "end", fn: (c?: string) => void): unknown },
-  output: { write(s: string): unknown },
-  prompt: string,
-): Promise<string | null> {
-  return new Promise((resolve) => {
-    let buf = "";
-    const stop = (v: string | null) => {
-      input.removeListener("data", onData);
-      input.removeListener("end", onEnd);
-      input.pause();
-      resolve(v);
-    };
-    const onData = (c?: string) => {
-      buf += String(c ?? "");
-      const nl = buf.search(/[\r\n]/);
-      if (nl >= 0) stop(buf.slice(0, nl));
-    };
-    const onEnd = () => stop(null);
-    input.setEncoding("utf8");
-    input.on("data", onData);
-    input.on("end", onEnd);
-    input.resume();
-    output.write(prompt);
-  });
-}
-
-const processTerminal = (): SetTerminal => ({
-  isTTY: Boolean(process.stdin.isTTY),
-  readSecret: (prompt) => readHidden(process.stdin as unknown as RawInput, process.stderr, prompt, { proc: process as unknown as ProcLike }),
-  readLine: (prompt) => readVisible(process.stdin as never, process.stderr, prompt),
-});
+const processTerminal = (): SetTerminal => {
+  const stdin = process.stdin as unknown as RawInput;
+  const proc = process as unknown as ProcLike;
+  return {
+    isTTY: Boolean(process.stdin.isTTY),
+    readSecret: (prompt) => readHidden(stdin, process.stderr, prompt, { proc }),
+    readLine: async (prompt) => {
+      const r = await readHidden(stdin, process.stderr, prompt, { proc, echo: true, refusePaste: true });
+      return r.status === "value" ? r.value : null;
+    },
+  };
+};
 
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 

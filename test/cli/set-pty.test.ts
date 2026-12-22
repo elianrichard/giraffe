@@ -149,4 +149,78 @@ describe.skipIf(!hasPython)("giraffe set in a real pty", () => {
     expect(env()).toBe("API_KEY=old\n");
     fs.rmSync(proj, { recursive: true, force: true });
   }, 30_000);
+
+  // fix round 3 (NEW-1): the y/N answer is read raw with the drain; a paste there is "No" and never reaches the shell
+  const SCHEMA_WAIT = "@0.6";
+  it("y/N: an unbracketed multi-line paste is not an answer; nothing saved; nothing reaches the shell", () => {
+    fresh();
+    const out = drive(["PTYSECRET x y\\r", SCHEMA_WAIT, "y\\nPASTEDecho pwned\\n"]);
+    expect(out).toContain("Save anyway?");
+    expect(out).toContain("Not saved.");
+    expect(out).toContain("EXIT=1");
+    expect(out).toContain("SHELL_GOT=[]");
+    expect(out).not.toContain("PASTED");
+    expect(env()).toBe("API_KEY=old\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+
+  it("y/N: a marker-wrapped paste is not an answer; nothing saved; nothing reaches the shell", () => {
+    fresh();
+    const out = drive(["PTYSECRET x y\\r", SCHEMA_WAIT, "\\x1b[200~y\\nPASTEDecho pwned\\n\\x1b[201~"]);
+    expect(out).toContain("Not saved.");
+    expect(out).toContain("EXIT=1");
+    expect(out).toContain("SHELL_GOT=[]");
+    expect(out).not.toContain("PASTED");
+    expect(env()).toBe("API_KEY=old\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+
+  it("y/N: a single pasted y (bracketed) is not an answer", () => {
+    fresh();
+    const out = drive(["PTYSECRET x y\\r", SCHEMA_WAIT, "\\x1b[200~y\\x1b[201~\\r"]);
+    expect(out).toContain("Not saved.");
+    expect(out).toContain("EXIT=1");
+    expect(env()).toBe("API_KEY=old\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+
+  it("y/N: a typed y saves (echoed), exit 0", () => {
+    fresh();
+    const out = drive(["PTYSECRET x y\\r", SCHEMA_WAIT, "y\\r"]);
+    expect(out).toContain("EXIT=0");
+    expect(out).not.toContain("PTYSECRET");
+    expect(env()).toBe("API_KEY='PTYSECRET x y'\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+
+  // fix round 3 (I1'): the saved value is exactly the bytes entered, or the command refuses
+  for (const [name, chunk] of [
+    ["Left arrow", "PTYSECRETab\\x1b[DX\\r"],
+    ["Delete key", "PTYSECRETab\\x1b[3~X\\r"],
+    ["stray 201~", "PTYSECRETab\\x1b[201~X\\r"],
+    ["SGR inside a paste", "\\x1b[200~PTYSECRET\\x1b[31mab\\x1b[201~\\r"],
+    ["DEL inside a paste", "\\x1b[200~PTYSECRETabc\\x7fd\\x1b[201~\\r"],
+    ["Ctrl-U inside a paste", "\\x1b[200~PTYSECRETabc\\x15d\\x1b[201~\\r"],
+    ["Ctrl-D inside a paste", "\\x1b[200~PTYSECRETabc\\x04"],
+    ["invalid UTF-8", "PTYSECRETab\\xe9cd\\r"],
+  ] as const) {
+    it(`${name}: refused with the control-character copy; nothing saved`, () => {
+      fresh();
+      const chunks = name === "Ctrl-D inside a paste" ? [chunk, "@0.3", "\\x1b[201~\\r"] : [chunk];
+      const out = drive(chunks);
+      expect(out).toContain("EXIT=1");
+      expect(out).toContain("control character");
+      expect(env()).toBe("API_KEY=old\n");
+      fs.rmSync(proj, { recursive: true, force: true });
+    }, 30_000);
+  }
+
+  it("valid UTF-8 is kept exactly", () => {
+    fresh();
+    const out = drive(["PTY\\xc3\\xa9cd\\r"]);
+    expect(out).toContain("EXIT=0");
+    expect(env()).toBe("API_KEY=PTY\u00e9cd\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
 });
+
