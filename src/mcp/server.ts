@@ -8,9 +8,14 @@
 //  - Six tools, static descriptions and static input schemas. Arguments are validated here (never by a library whose
 //    error text could echo input) and every refusal or failure is FIXED TEXT defined in this file (MCP_TEXT). A lower
 //    layer's message, a UI or CLI copy string, a path or a file name never reaches the model.
-//  - Results are built only from safe fields (masked EnvEntry fields, key names, counts, fixed text and labels), free
-//    text is redacted before serialising, and every result passes toModelSafe (./safe.ts), which rejects it outright if
-//    a registered secret is still inside.
+//  - Results are built only from tagged fields (./safe.ts, provenance classes): Constant (fixed text, enums, labels and
+//    lower-layer lines rebuilt from an allowlist of templates), AiWritable (schema text, code paths: verbatim), KeyName
+//    (by position) and ValueDerived (checked; a hit withholds the WHOLE field). Nothing is ever partly redacted, and
+//    every result passes toModelSafe, which rejects an untagged string or a leaking ValueDerived outright.
+//  - Sensitivity only ratchets up inside one process (Task 14 C1): a key that was sensitive or undeclared at any point
+//    stays hidden, and every secret ever registered stays registered, until the USER approves making that key
+//    non-sensitive in the in-process browser page (UiDeps.onApproved, which no MCP tool can reach) or giraffe mcp
+//    restarts. See `ratchet` below.
 //  - The project is re-read (projectAtRoot) on EVERY call: no Project snapshot is reused across calls.
 //  - From schema-edit, only submitAiChange and readChangeLog are reachable; approval, rejection and undo are the
 //    user's, in the browser. Holds and their outcomes are reported to the model collapsed (see aiChanges).
@@ -20,14 +25,27 @@
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { gitignoreWarningsAsync, NoSchemaError, projectAtRoot, type Project } from "../core/project.js";
+import { GITIGNORE_CAPPED_NOTE, gitignoreWarningsAsync, NoSchemaError, projectAtRoot, type Project } from "../core/project.js";
 import { readChangeLog, SchemaChangeError, submitAiChange, type SchemaChange, type SchemaChangeCode } from "../core/schema-edit.js";
+import { maskValue } from "../core/mask.js";
 import { collectSecrets, isWithheldName, label, listEnvWithNotes, type EnvEntry } from "../core/status.js";
 import { isUnsafeText } from "../core/text-safety.js";
 import type { RequestStore, UiDeps, UiHandle } from "../ui/server.js";
-import { makeSecretGuard, toModelSafe, UnsafeOutputError, Verbatim, type SecretGuard } from "./safe.js";
+import type { CheckReport } from "../core/check.js";
+import { AiWritable, Constant, KeyName, makeSecretGuard, toModelSafe, UnsafeOutputError, ValueDerived, type SecretGuard } from "./safe.js";
 
-export { CHECK_MIN_CODE_POINTS, makeSecretGuard, toModelSafe, UnsafeOutputError, Verbatim, type SecretGuard } from "./safe.js";
+export {
+  AiWritable,
+  CHECK_MIN_CODE_POINTS,
+  Constant,
+  KeyName,
+  makeSecretGuard,
+  toModelSafe,
+  UnsafeOutputError,
+  ValueDerived,
+  Verbatim,
+  type SecretGuard,
+} from "./safe.js";
 
 export const TOOL_NAMES = ["list_env", "describe_env", "check_env", "propose_schema_change", "request_value", "await_value"] as const;
 type ToolName = (typeof TOOL_NAMES)[number];
@@ -55,8 +73,10 @@ export const MCP_TEXT = {
   FAILED: "giraffe could not complete this request. Ask the user to run `giraffe check` in a terminal.",
   UNSAFE_OUTPUT: "giraffe withheld this result because it could have contained a secret value. Ask the user to run `giraffe check` in a terminal.",
   BROWSER_UNAVAILABLE:
-    "giraffe could not open the browser page. Ask the user to run `giraffe ui` in a terminal and enter the values there (or `giraffe set KEY`), then call await_value.",
-  WITHHELD_TEXT: "(withheld: this line held characters giraffe does not show)",
+    "giraffe could not open the browser page. Ask the user to run `giraffe ui` in a terminal and enter the values there (or `giraffe set KEY`), then call await_value. A key that already had a value is reported \"set\" only when it is saved in the page giraffe mcp opens, so for such a key ask the user instead.",
+  WITHHELD_TEXT: "(withheld: this line held text giraffe does not show)",
+  HELD_SENSITIVE:
+    "These keys were secret (or undeclared) earlier in this session and the schema now says they are not: giraffe mcp keeps this key hidden until you approve the change in the browser or restart giraffe mcp.",
   change: {
     INVALID_INPUT:
       "The schema change is malformed. Use one kind (add, remove, rename, set-description, set-sensitive, set-constraint) with exactly the fields that kind takes.",
@@ -129,7 +149,7 @@ const TOOLS = [
   {
     name: "request_value",
     description:
-      "Ask the user to enter values for these keys. giraffe opens its local browser page for the user and returns a requestId; you never see the values or the page's address. Then call await_value with the requestId.",
+      "Ask the user to enter values for these keys. giraffe opens its local browser page for the user and returns a requestId; you never see the page's address. You see what list_env shows: for a secret key only whether it is set (plus length and last 4 characters when long); a key not marked secret shows its value in full. Then call await_value with the requestId.",
     inputSchema: {
       type: "object",
       properties: { keys: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 100, description: "Key names from list_env." } },
@@ -140,7 +160,7 @@ const TOOLS = [
   {
     name: "await_value",
     description:
-      'Wait until the user has set every requested key, or until the timeout (default 600 seconds, at most 3600). Returns only "set" or "not set" for each key.',
+      'Wait until every requested key is set, or until the timeout (default 600 seconds, at most 3600). Returns only "set" or "not set" for each key. A key that had no value when you called request_value reads "set" once it has one (from the browser page or `giraffe set`). A key that already had a value reads "set" only after the user saves it in the browser page giraffe mcp opened for this request; `giraffe set` or another giraffe ui is not detected for such a key.',
     inputSchema: {
       type: "object",
       properties: {
@@ -170,6 +190,7 @@ export interface GiraffeMcpDeps {
   core?: {
     submitAiChange?: (project: Project, c: SchemaChange) => { status: "applied" | "pending"; id: string };
     listEnvWithNotes?: (project: Project) => { entries: EnvEntry[]; notes: string[] };
+    runCheck?: (project: Project) => CheckReport;
   };
 }
 
@@ -225,56 +246,165 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
   const server = new Server({ name: "giraffe", version: "0.0.0" }, { capabilities: { tools: {} } });
   server.onerror = () => {}; // never logged: an error can quote a message
 
-  // ----- project and guard ------------------------------------------------------------------------
+  // ----- project, ratchet and guard ----------------------------------------------------------------
   const fresh = (): Project => projectAtRoot(root); // EVERY call: never a snapshot
 
-  const guardFor = (project: Project, entries: EnvEntry[] | null, extraNames: Iterable<string> = []): SecretGuard => {
-    let names: string[] = [];
-    try {
-      names = (entries ?? listEnvFn(project).entries).map((e) => e.key);
-    } catch {
-      // no names: nothing is exempt, which only makes the gate stricter
-    }
-    return makeSecretGuard(collectSecrets(project), [...names, ...extraNames]);
+  /**
+   * THE RATCHET (Task 14 C1). The AI can edit `.env.schema` with its shell (`@sensitive=false`, removing or renaming an
+   * item, `@defaultSensitive=false`); varlock would then report the key non-sensitive and its full value would reach the
+   * model. So, for the life of this process:
+   *  - heldKeys: every key that was sensitive OR undeclared in any listing stays sensitive in MCP output (state, last4
+   *    rules, never `full`, its value registered as a secret), with HELD_SENSITIVE naming it;
+   *  - heldSecrets: every secret ever registered stays registered, so a value moved to a new name (both files edited)
+   *    is still withheld wherever it appears in value-derived text.
+   * Lifted only by onApproved: the USER approved, in the browser page this process started, the change that makes that
+   * one key non-sensitive. No MCP tool can approve (approvePending is not reachable from src/mcp). A restart lifts all.
+   * Not caught: tampering before this process started (seeded from the schema as it is then). A legitimate flip in the
+   * user's own editor needs a restart. Both fail safe (the value stays hidden).
+   */
+  const heldKeys = new Set<string>();
+  const heldSecrets = new Set<string>();
+
+  /** A held key's entry as a sensitive one: masked by the sensitive rules, never valid/invalid. */
+  const asSensitive = (e: EnvEntry): EnvEntry => {
+    const m = e.masked;
+    const masked = m.state === "set" && m.full !== undefined ? maskValue(m.full, true) : { state: m.state };
+    return { ...e, sensitive: true, valid: null, masked };
   };
 
-  /** Text that may carry value-file or lower-layer content: redacted, then checked by toModelSafe. */
-  const text = (s: string, guard: SecretGuard) => (isUnsafeText(s) ? MCP_TEXT.WITHHELD_TEXT : guard.redact(s));
-  /**
-   * Text read verbatim from .env.schema or a code-scan path (ruling on concern 1): never redacted or checked, since the AI
-   * can write and read it anyway and redaction would be a guessing oracle. Unprintable text is still replaced (that
-   * does not depend on any secret).
-   */
-  const schemaText = (s: string): Verbatim | string => (isUnsafeText(s) ? MCP_TEXT.WITHHELD_TEXT : new Verbatim(s));
+  interface View {
+    entries: EnvEntry[];
+    notes: string[];
+    /** Held keys the schema now calls non-sensitive. */
+    held: string[];
+    guard: SecretGuard;
+  }
+  /** One fresh listing through the ratchet. Every listing in this file goes through here. */
+  const view = (project: Project): View => {
+    const { entries: raw, notes } = listEnvFn(project);
+    const current = new Set(collectSecrets(project));
+    for (const e of raw) if (e.sensitive || e.undeclared) heldKeys.add(e.key);
+    const held: string[] = [];
+    const entries = raw.map((e) => {
+      if (e.sensitive || !heldKeys.has(e.key)) return e;
+      held.push(e.key);
+      if (e.masked.full !== undefined && e.masked.full !== "") current.add(e.masked.full);
+      return asSensitive(e);
+    });
+    for (const x of current) heldSecrets.add(x);
+    return { entries, notes, held, guard: makeSecretGuard(heldSecrets) };
+  };
+  /** The guard alone (no listing needed): every secret registered now or earlier in this process. */
+  const guardOnly = (project: Project): SecretGuard => {
+    for (const x of collectSecrets(project)) heldSecrets.add(x);
+    return makeSecretGuard(heldSecrets);
+  };
+  try {
+    view(fresh()); // seed: a tamper before the first tool call is still caught
+  } catch {
+    // no usable project yet: nothing to seed
+  }
 
-  /** One entry, field by field. A sensitive entry never carries a full value or a validity verdict. */
+  /**
+   * UiDeps.onApproved: the user approved `change` in this process's browser page. Lifts the ratchet for exactly the key
+   * the change makes non-sensitive, and only once the schema really says so. A rename of a held key moves the hold to
+   * the new name. Any other change (a description, a constraint, a removal) lifts nothing.
+   */
+  const onApproved = (change: unknown): void => {
+    if (!isPlainObject(change)) return;
+    if (change.kind === "rename" && typeof change.from === "string" && typeof change.to === "string") {
+      if (heldKeys.has(change.from)) heldKeys.add(change.to);
+      return;
+    }
+    if ((change.kind !== "set-sensitive" && change.kind !== "add") || change.sensitive !== false || typeof change.key !== "string") return;
+    const key = change.key;
+    try {
+      const project = fresh();
+      const { entries } = listEnvFn(project);
+      const e = entries.find((x) => x.key === key);
+      if (!e || e.sensitive || e.undeclared) return; // the schema does not say non-sensitive now: keep the hold
+      heldKeys.delete(key);
+      const full = e.masked.full;
+      if (full === undefined) return;
+      const still = new Set(collectSecrets(project));
+      for (const x of entries) if (x.key !== key && !x.sensitive && heldKeys.has(x.key) && x.masked.full) still.add(x.masked.full);
+      for (const x of [...heldSecrets]) if (full.includes(x) && !still.has(x)) heldSecrets.delete(x);
+    } catch {
+      // fail safe: the hold stays
+    }
+  };
+
+  // ----- tagging ----------------------------------------------------------------------------------
+  const C = (s: string) => new Constant(s);
+  const K = (s: string) => new KeyName(s);
+  const WITHHELD = () => C(MCP_TEXT.WITHHELD_TEXT);
+  /** Text read verbatim from .env.schema or a code-scan path (AI_WRITABLE): never checked; unprintable text is replaced. */
+  const A = (s: string) => (isUnsafeText(s) ? WITHHELD() : new AiWritable(s));
+  const LABEL = String.raw`(?:\.env\.schema|\.env|\.env\.local|an environment-specific value file|an unusually named value file)`;
+  const N = String.raw`\d{1,6}`;
+  /** Every lower-layer line giraffe shows, as a template over labels and counts. Anything else is withheld whole. */
+  const LINE_TEMPLATES: readonly RegExp[] = [
+    new RegExp(`^${LABEL} could not be read or parsed, so its values are not shown(?: \\(${N} value-file entries could not be read\\))?; the values below may be incomplete\\.$`),
+    /^The current environment could not be determined, so environment-specific files \(\.env\.<env>, \.env\.<env>\.local\) were not applied\.$/,
+    new RegExp(`^${N} undeclared entries with unusual names were hidden\\.$`),
+    /^the schema could not be read or parsed$/,
+    /^the schema header could not be checked$/,
+    /^\.env\.example could not be read or parsed$/,
+    new RegExp(`^${LABEL} could not be read to look for export lines$`),
+    /^the project directory could not be listed, so value files cannot be verified$/,
+    new RegExp(`^${LABEL} is not an allowed project file \\(a link leaving the project, a directory or a broken link\\), so its values cannot be verified$`),
+    new RegExp(`^${N} value files? named with unusual letter case or non-ASCII characters \\(${LABEL}\\): varlock may load (?:it|one) in place of an expected file, so values cannot be verified; rename or remove (?:it|them)$`),
+    /^value file names could not be checked for unusual letter case$/,
+    new RegExp(`^Could not (?:read|parse) value file: ${LABEL}$`),
+    /^That path is not an allowed project file\.$/,
+    new RegExp(`^${LABEL} is not ignored by git: it may hold secrets and could be committed\\.$`),
+    /^Cannot verify \.gitignore coverage of the value files(?: \((?:git timed out|git unavailable or not a git repository)\))?\.$/,
+  ];
+  const line = (s: string) => (s === GITIGNORE_CAPPED_NOTE || LINE_TEMPLATES.some((r) => r.test(s)) ? C(s) : WITHHELD());
+  const fileLabel = (s: string) => (new RegExp(`^${LABEL}$`).test(s) ? C(s) : WITHHELD());
+
+  /**
+   * One entry, field by field. A sensitive entry never carries a full value or a validity verdict. A non-sensitive full
+   * value holding a registered secret is withheld WHOLE (`{state:"set"}` only, no length, valid null); `withheld` is
+   * true then so check_env drops the key from value-derived lists too.
+   */
   const entryOut = (e: EnvEntry, guard: SecretGuard) => {
     const m = e.masked;
-    const masked: Record<string, unknown> = { state: m.state === "set" ? "set" : "unset" };
+    const masked: Record<string, unknown> = { state: C(m.state === "set" ? "set" : "unset") };
+    let valid = e.sensitive ? null : e.valid;
+    let withheld = false;
     if (m.state === "set") {
       if (e.sensitive) {
         if (m.length !== undefined && m.last4 !== undefined && m.length >= 20) {
           masked.length = m.length;
-          masked.last4 = m.last4;
-        } else if (m.lengthRange !== undefined) masked.lengthRange = m.lengthRange;
+          masked.last4 = new ValueDerived(m.last4);
+        } else if (m.lengthRange !== undefined) masked.lengthRange = C(m.lengthRange);
+      } else if (m.full !== undefined && !guard.leaks(m.full)) {
+        masked.length = m.length ?? Array.from(m.full).length;
+        masked.full = new ValueDerived(m.full);
       } else {
-        if (m.length !== undefined) masked.length = m.length;
-        if (m.full !== undefined) masked.full = guard.redact(m.full);
+        withheld = true;
+        valid = null;
       }
     }
+    // EnvEntry.description and .type come only from .env.schema items (an undeclared entry has "" and no type)
+    const lower = (s: string) => (s === "" ? C("") : WITHHELD());
     return {
-      key: e.key,
-      // EnvEntry.description and .type come only from .env.schema items (an undeclared entry has "" and no type)
-      description: e.undeclared ? text(e.description, guard) : schemaText(e.description),
-      ...(e.type !== undefined ? { type: e.undeclared ? text(e.type, guard) : schemaText(e.type) } : {}),
-      sensitive: e.sensitive,
-      required: e.required,
-      managed: e.managed,
-      undeclared: e.undeclared,
-      valid: e.sensitive ? null : e.valid,
-      masked,
+      withheld,
+      out: {
+        key: K(e.key),
+        description: e.undeclared ? lower(e.description) : A(e.description),
+        ...(e.type !== undefined ? { type: e.undeclared ? lower(e.type) : A(e.type) } : {}),
+        sensitive: e.sensitive,
+        required: e.required,
+        managed: e.managed,
+        undeclared: e.undeclared,
+        valid,
+        masked,
+      },
     };
   };
+  const heldOut = (held: string[]) => (held.length > 0 ? { heldSensitive: { keys: held.map(K), note: C(MCP_TEXT.HELD_SENSITIVE) } } : {});
 
   // ----- schema change log, collapsed for the AI --------------------------------------------------
   /**
@@ -282,7 +412,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
    * `decided_by_user`: whether the user approved, rejected, or approved something that no longer applied (STALE, which
    * can depend on value-file content) is one status, so the log is no oracle on value files (Task 11 carry 4).
    */
-  const aiChanges = (project: Project): Array<{ id: string; kind: string; status: string }> | null => {
+  const aiChanges = (project: Project): Array<{ id: ValueDerived; kind: Constant; status: Constant }> | null => {
     let log;
     try {
       log = readChangeLog(project);
@@ -301,7 +431,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
       }
       g.statuses.push(e.status);
     }
-    const out: Array<{ id: string; kind: string; status: string }> = [];
+    const out: Array<{ id: ValueDerived; kind: Constant; status: Constant }> = [];
     for (const [id, g] of byId) {
       if (!g.ai) continue;
       const last = g.statuses.at(-1);
@@ -314,7 +444,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
           : last === "undone"
             ? "undone_by_user"
             : "not_applied";
-      out.push({ id, kind: g.kind, status });
+      out.push({ id: new ValueDerived(id), kind: C(g.kind), status: C(status) }); // the id is read from a state file
     }
     return out.slice(-MAX_CHANGES);
   };
@@ -322,13 +452,13 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
   // ----- tools ----------------------------------------------------------------------------------
   const listEnvTool = () => {
     const project = fresh();
-    const { entries, notes } = listEnvFn(project);
-    const guard = guardFor(project, entries);
+    const v = view(project);
     return {
-      guard,
+      guard: v.guard,
       result: {
-        keys: entries.map((e) => entryOut(e, guard)),
-        notes: notes.map((n) => text(n, guard)),
+        keys: v.entries.map((e) => entryOut(e, v.guard).out),
+        ...heldOut(v.held),
+        notes: v.notes.map(line),
         schemaChanges: aiChanges(project),
       },
     };
@@ -345,57 +475,66 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
   const describeEnvTool = async (args: Record<string, unknown>) => {
     if (!hasOnly(args, ["key"])) throw new ToolError(MCP_TEXT.INVALID_ARGUMENTS);
     const project = fresh();
-    const { entries } = listEnvFn(project);
-    const entry = lookup(entries, args.key);
-    const guard = guardFor(project, entries);
+    const v = view(project);
+    const entry = lookup(v.entries, args.key);
     const { scanCodeForKeys } = await import("../core/scan.js");
     const files = scanCodeForKeys(project.root).get(entry.key) ?? [];
     const shown = files.filter((f) => !isUnsafeText(f)).slice(0, MAX_USED_IN);
-    return { guard, result: { ...entryOut(entry, guard), usedIn: shown.map((f) => schemaText(f)), usedInFiles: files.length } };
+    return {
+      guard: v.guard,
+      result: { ...entryOut(entry, v.guard).out, ...heldOut(v.held.filter((k) => k === entry.key)), usedIn: shown.map(A), usedInFiles: files.length },
+    };
   };
 
   const checkEnvTool = async () => {
     const project = fresh();
-    const { runCheck } = await import("../core/check.js");
-    const r = runCheck(project, { gitignore: false }); // the synchronous git check would stall the in-process UI server
+    const r = deps.core?.runCheck
+      ? deps.core.runCheck(project)
+      : (await import("../core/check.js")).runCheck(project, { gitignore: false }); // no sync git: it would stall the UI server
     const gitignore = await gitignoreWarningsAsync(project, label); // env-specific file names are never printed
-    let sensitive: Set<string> | null = null;
-    let entries: EnvEntry[] | null = null;
+    let v: View | null = null;
     try {
-      entries = listEnvFn(project).entries;
-      sensitive = new Set(entries.filter((e) => e.sensitive).map((e) => e.key));
+      v = view(project);
     } catch {
-      // the invalid-value list is dropped below
+      // the value-derived lists are dropped below
     }
-    const keys = (xs: string[]) => xs.filter((k) => KEY.test(k));
-    const keyLists = {
-      missingValue: keys(r.missingValue),
-      // runCheck lists only non-sensitive keys here; never trusted blindly: a verdict on a secret is an oracle
-      invalidValue: sensitive === null ? [] : keys(r.invalidValue).filter((k) => !sensitive.has(k)),
-      undeclaredInCode: keys(r.undeclaredInCode),
-      unusedInSchema: keys(r.unusedInSchema),
-      undeclaredInValues: keys(r.undeclaredInValues),
-      shortSecrets: keys(r.shortSecrets),
-      dockerMisreadKeys: sensitive === null ? [] : keys(r.parserSensitive).filter((k) => !sensitive.has(k)),
-    };
-    const guard = guardFor(project, entries, Object.values(keyLists).flat());
-    const texts = (xs: string[]) => xs.map((x) => text(x, guard));
+    const guard = v?.guard ?? guardOnly(project);
+    // non-sensitive (after the ratchet) and not withheld: the only keys a value-derived verdict may name
+    const shownPlain = v === null ? null : new Set(v.entries.filter((e) => !e.sensitive && !entryOut(e, guard).withheld).map((e) => e.key));
+    const keys = (xs: string[]) => xs.filter((k) => KEY.test(k)).map(K);
+    const plainOnly = (xs: string[]) => (shownPlain === null ? [] : keys(xs.filter((k) => shownPlain.has(k))));
+    const listed = new Set(v?.entries.map((e) => e.key) ?? []);
+    let hidden = r.hiddenUnknownDecorators;
+    const fromValues = r.valueFileUnknownDecorators.filter((u) => {
+      const ok = KEY.test(u.key) && listed.has(u.key) && !isUnsafeText(u.decorator) && !guard.leaks(u.decorator);
+      if (!ok) hidden++;
+      return ok;
+    });
     return {
       guard,
       result: {
         complete: r.cannotVerify.length === 0,
-        cannotVerify: texts(r.cannotVerify),
-        ...keyLists,
-        dockerMisreadSecretCount: r.secretParserWarnings,
-        unknownDecorators: texts(r.unknownDecorators),
-        hiddenUnknownDecorators: r.hiddenUnknownDecorators,
-        headerDecoratorIssues: r.headerDecoratorIssues.map(schemaText), // decorator names from the schema header only
-        // unknownDecorators stays filtered: it mixes schema items with value-file decorator names
-        exportLines: texts(r.exportLines),
-        gitignoreWarnings: texts(gitignore),
+        cannotVerify: r.cannotVerify.map(line),
+        missingValue: keys(r.missingValue),
+        // runCheck lists only non-sensitive keys here; never trusted blindly: a verdict on a secret is an oracle
+        invalidValue: plainOnly(r.invalidValue),
+        undeclaredInCode: keys(r.undeclaredInCode),
+        unusedInSchema: keys(r.unusedInSchema),
+        undeclaredInValues: keys(r.undeclaredInValues),
+        shortSecrets: keys(r.shortSecrets),
+        dockerMisreadKeys: plainOnly(r.parserSensitive),
+        // Task 14 I7: schema entries are AI_WRITABLE (verbatim); value-file entries are value-derived and filtered
+        unknownDecorators: [
+          ...r.schemaUnknownDecorators.filter((u) => KEY.test(u.key)).map((u) => ({ key: K(u.key), decorator: A(u.decorator), source: C("schema") })),
+          ...fromValues.map((u) => ({ key: K(u.key), decorator: new ValueDerived(u.decorator), source: C("value file") })),
+        ],
+        hiddenUnknownDecorators: hidden,
+        headerDecoratorIssues: r.headerDecoratorIssues.map(A), // decorator names from the schema header only
+        exportLines: r.exportLines.map(fileLabel),
+        gitignoreWarnings: gitignore.map(line),
         exampleOutOfDate: r.exampleOutOfDate,
         oddValueFiles: r.oddValueFiles,
-        notes: texts(r.valueFileNotes),
+        notes: r.valueFileNotes.map(line),
       },
     };
   };
@@ -411,7 +550,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     }
     const status = r.status === "applied" ? "applied" : r.status === "pending" ? "pending_user_approval" : null;
     if (status === null) throw new ToolError(MCP_TEXT.FAILED);
-    return { guard: guardFor(fresh(), null), result: { status, id: r.id } };
+    return { guard: guardOnly(fresh()), result: { status: C(status), id: new ValueDerived(r.id) } };
   };
 
   const loadUi = (): Promise<UiModule> => {
@@ -436,6 +575,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
         ...(deps.now ? { now: deps.now } : {}),
         requests,
         isTTY: () => false, // never a printable URL from this process
+        onApproved, // the user's approval in THIS page lifts the ratchet for that key (see heldKeys)
         onClose: () => {
           // idle shutdown or close(): drop the cached handle so the next request_value starts the UI again
           if (mine && ui === mine) {
@@ -494,7 +634,8 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
       throw new ToolError(MCP_TEXT.INVALID_ARGUMENTS);
     }
     const project = fresh();
-    const { entries } = listEnvFn(project);
+    const v = view(project);
+    const entries = v.entries;
     // Checked against the FRESH listing BEFORE anything is created: an unknown, withheld, malformed or managed key
     // (the browser cannot set a managed one) gets one fixed text, so the answer is no existence oracle.
     const keys = [...new Set(args.keys.map((k) => lookup(entries, k)).map((e) => {
@@ -518,8 +659,8 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     } catch {
       opened = false;
     }
-    const guard = guardFor(project, entries);
-    return { guard, result: opened ? { requestId } : { requestId, note: MCP_TEXT.BROWSER_UNAVAILABLE } };
+    const id = new ValueDerived(requestId);
+    return { guard: v.guard, result: opened ? { requestId: id } : { requestId: id, note: C(MCP_TEXT.BROWSER_UNAVAILABLE) } };
   };
 
   /** set / not set per key, from a FRESH read of the project (a value set with `giraffe set` lives in another process). */
@@ -527,7 +668,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     const out = new Map<string, "set" | "not set">();
     let byKey = new Map<string, EnvEntry>();
     try {
-      byKey = new Map(listEnvFn(fresh()).entries.map((e) => [e.key, e]));
+      byKey = new Map(view(fresh()).entries.map((e) => [e.key, e]));
     } catch {
       // unreadable right now: everything reads "not set" until the next poll
     }
@@ -545,14 +686,22 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     if (!requests || !keys) throw new ToolError(MCP_TEXT.UNKNOWN_REQUEST);
     const deadline = performance.now() + t * 1000; // real time: the injectable clock is for the open() policy
     for (;;) {
-      const status = statusOf(keys);
-      // a key that went from unset to set elsewhere (giraffe set): the browser stops asking; idle shutdown can resume
+      // Task 14 I5. A key that had NO value at creation: "set" once a fresh read shows one (giraffe set, another page),
+      // recorded in the store so the browser stops asking. A key that ALREADY had a value: only the store says "set",
+      // i.e. the user saved it in the page this process opened during this request (values are never compared).
+      const files = statusOf(keys);
       const watch = unsetAtCreate.get(id);
-      for (const [k, s] of status) if (s === "set" && watch?.has(k)) requests.markSet(id, k);
+      for (const [k, s] of files) if (s === "set" && watch?.has(k)) requests.markSet(id, k);
+      let snap: Record<string, "set" | "not set"> | null = null;
+      try {
+        snap = await requests.await(id, 0);
+      } catch {
+        // expired meanwhile: every key reads "not set"
+      }
+      const status = new Map(keys.map((k) => [k, snap?.[k] === "set" ? ("set" as const) : ("not set" as const)]));
       const remaining = deadline - performance.now();
       if ([...status.values()].every((s) => s === "set") || remaining <= 0 || signal.aborted || closed) {
-        const project = fresh();
-        return { guard: guardFor(project, null, keys), result: Object.fromEntries(keys.map((k) => [k, status.get(k)!])) };
+        return { guard: guardOnly(fresh()), result: Object.fromEntries(keys.map((k) => [k, C(status.get(k)!)])) };
       }
       await new Promise<void>((resolve) => {
         const wait = Math.max(1, Math.min(pollMs, remaining));

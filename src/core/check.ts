@@ -37,6 +37,10 @@ export interface CheckReport {
   gitignoreWarnings: string[];
   /** `KEY @decorator` for every decorator varlock does not know (a misspelled marker leaves the key sensitive). */
   unknownDecorators: string[];
+  /** The schema part of unknownDecorators, structured and RAW (schema text: the MCP shows it verbatim). */
+  schemaUnknownDecorators: Array<{ key: string; decorator: string }>;
+  /** The value-file part that is shown (short near-misses of a built-in on a listed key), structured and raw. */
+  valueFileUnknownDecorators: Array<{ key: string; decorator: string }>;
   /** Schema header problems (decorator names only) that leave defaults at sensitive: misspelled, item-only or detached decorators. */
   headerDecoratorIssues: string[];
   /** Unknown decorators in value files that are not shown (not a short near-miss of a built-in, or on a withheld key): a count, never a name. */
@@ -58,6 +62,8 @@ export interface CheckReport {
 const SHORT_BUCKETS: ReadonlySet<string> = new Set(["<8", "8-15"]);
 const HIDDEN_NOTE = /^\d+ undeclared entries with unusual names were hidden\.$/;
 const sorted = (xs: Iterable<string>) => [...new Set(xs)].sort();
+const byKeyThenDecorator = (a: { key: string; decorator: string }, b: { key: string; decorator: string }) =>
+  a.key < b.key ? -1 : a.key > b.key ? 1 : a.decorator < b.decorator ? -1 : a.decorator > b.decorator ? 1 : 0;
 const printable = (s: string) => s.replace(/[^\x20-\x7e]/g, "?").slice(0, 64);
 
 function misreadByDockerRun(value: string): boolean {
@@ -146,6 +152,8 @@ export function runCheck(project: Project, options: RunCheckOptions = {}): Check
     exportLines: [],
     gitignoreWarnings: [],
     unknownDecorators: [],
+    schemaUnknownDecorators: [],
+    valueFileUnknownDecorators: [],
     headerDecoratorIssues: [],
     hiddenUnknownDecorators: 0,
     shortSecrets: [],
@@ -169,9 +177,10 @@ export function runCheck(project: Project, options: RunCheckOptions = {}): Check
   r.unusedInSchema = sorted([...schemaKeys].filter((k) => !used.has(k)));
 
   // A marker giraffe or varlock does not know: the key silently stays sensitive, so say so.
-  r.unknownDecorators = sorted(
-    items.flatMap((i) => i.unknownDecorators.filter((d) => !ITEM_DECORATORS.has(d)).map((d) => `${i.key} @${printable(d)}`)),
-  );
+  r.schemaUnknownDecorators = items
+    .flatMap((i) => i.unknownDecorators.filter((d) => !ITEM_DECORATORS.has(d)).map((d) => ({ key: i.key, decorator: d })))
+    .sort(byKeyThenDecorator);
+  r.unknownDecorators = sorted(r.schemaUnknownDecorators.map((u) => `${u.key} @${printable(u.decorator)}`));
 
   try {
     r.headerDecoratorIssues = sorted(schemaHeaderIssues(readFileSync(project.schemaPath)).map(printable));
@@ -225,7 +234,8 @@ export function runCheck(project: Project, options: RunCheckOptions = {}): Check
   const listed = new Set(entries.map((e) => e.key));
   const fromValues = valueLayerUnknownDecorators(project);
   const shown = (u: { key: string; name: string }) => listed.has(u.key) && isPrintableValueFileDecorator(u.name);
-  r.unknownDecorators = sorted([...r.unknownDecorators, ...fromValues.filter(shown).map((u) => `${u.key} @${printable(u.name)}`)]);
+  r.valueFileUnknownDecorators = fromValues.filter(shown).map((u) => ({ key: u.key, decorator: u.name })).sort(byKeyThenDecorator);
+  r.unknownDecorators = sorted([...r.unknownDecorators, ...r.valueFileUnknownDecorators.map((u) => `${u.key} @${printable(u.decorator)}`)]);
   r.hiddenUnknownDecorators = fromValues.filter((u) => !shown(u)).length;
   r.missingValue = sorted(entries.filter((e) => !e.undeclared && e.required && e.masked.state === "unset").map((e) => e.key));
   r.invalidValue = sorted(entries.filter((e) => !e.sensitive && e.valid === false).map((e) => e.key));

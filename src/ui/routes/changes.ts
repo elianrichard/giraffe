@@ -61,7 +61,20 @@ export const changeRoutes: readonly Route[] = [
     method: "POST",
     path: new RegExp(`^/api/changes/${UUID}/approve$`),
     auth: true,
-    handler: ({ root, params, body }) => act(root, (project) => approvePending(project, params[0]!, hashIn(body), { wait: false })),
+    handler: ({ root, params, body, onApproved }) =>
+      act(root, (project) => {
+        // The change as the user saw it, captured BEFORE approving and passed on only if its hash is the one the user
+        // approved (the hash binds the change), so a swapped entry is never reported as approved.
+        const seen = listPendingChanges(project).find((e) => e.id === params[0] && e.hash === hashIn(body));
+        approvePending(project, params[0]!, hashIn(body), { wait: false });
+        if (seen && onApproved) {
+          try {
+            onApproved(seen.change);
+          } catch {
+            // a failing listener must not turn an applied approval into an error
+          }
+        }
+      }),
   },
   {
     method: "POST",

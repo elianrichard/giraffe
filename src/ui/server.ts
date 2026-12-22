@@ -72,6 +72,11 @@ export interface UiDeps {
   isTTY?: () => boolean;
   /** Called exactly once when the server closes for ANY reason (idle shutdown or close()). Errors and rejections are swallowed. */
   onClose?: () => void;
+  /**
+   * Called after the user approves a held schema change on this page, with the change the user saw. giraffe mcp uses it
+   * to lift its sensitivity ratchet for that key (Task 14 C1). Errors are swallowed.
+   */
+  onApproved?: (change: unknown) => void;
   /** Connection limits; tests shrink them so slow-client behaviour can be observed quickly. Positive integers only. */
   limits?: Partial<UiLimits>;
 }
@@ -402,7 +407,7 @@ export async function startUi(project: Project, deps: UiDeps = {}): Promise<UiHa
     if (matched.length === 0) return send(res, ERR.notFound);
     const hit = matched.find((m) => m.route.method === method);
     if (!hit) return send(res, ERR.methodNotAllowed, { Allow: [...new Set(matched.map((m) => m.route.method))].join(", ") });
-    const reply = await hit.route.handler({ root, requests, body, params: hit.params });
+    const reply = await hit.route.handler({ root, requests, body, params: hit.params, onApproved: deps.onApproved });
     return sendReply(res, reply);
   };
 

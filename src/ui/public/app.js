@@ -15,7 +15,7 @@
 
 /** Fixed copy. Each entry equals the export of the same name in src/ui/copy.ts (pinned by test/ui/page.test.ts). */
 export const COPY = Object.freeze({
-  HELPER: "Only you can see these. Claude is told whether each is set, plus the last 4 characters of long secrets.",
+  HELPER: "Claude is told whether each is set, plus the last 4 characters of long secrets. Values that are not secret are shown to Claude in full.",
   SAVED: "Saved. Claude can continue.",
   QUOTING_WARNING:
     "This value contains a space, # or quote. giraffe will quote it. `docker run --env-file` will read the quote marks as part of the value. Save anyway, or change the value.",

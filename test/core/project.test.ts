@@ -116,15 +116,27 @@ describe("findProject: schema marker", () => {
     expect(thrown(() => findProject(path.join(dir, "d2")))).toBeInstanceOf(NoSchemaError);
   });
 
-  it("an in-root .env.schema symlink yields the REAL schema path, and everything listed is a realpath inside root", () => {
+  // Task 14 I6 (deliberate change): an in-root .env.schema symlink used to be followed to its real path. A schema that
+  // is a link (symlink or hard link) to a value file would make every schema reader a value reader, so it is refused.
+  it("an in-root .env.schema symlink, or a hard-linked .env.schema, is refused (NoSchemaError, refused)", () => {
     fs.rmSync(path.join(dir, ".env.schema"));
     fs.writeFileSync(path.join(dir, "schema.real"), "A=\n");
     fs.symlinkSync("schema.real", path.join(dir, ".env.schema"));
     touch(".env");
-    const p = findProject(dir);
-    expect(p.schemaPath).toBe(path.join(root, "schema.real"));
-    expect(resolveAllowedPath(p, ".env.schema")).toBe(p.schemaPath);
-    expect(p.root).toBe(root);
+    for (const find of [() => findProject(dir), () => projectAtRoot(dir)]) {
+      const err = thrown(find) as NoSchemaError;
+      expect(err).toBeInstanceOf(NoSchemaError);
+      expect(err.refused).toBe(true);
+    }
+    fs.rmSync(path.join(dir, ".env.schema"));
+    fs.linkSync(path.join(dir, "schema.real"), path.join(dir, ".env.schema"));
+    for (const find of [() => findProject(dir), () => projectAtRoot(dir)]) {
+      const err = thrown(find) as NoSchemaError;
+      expect(err).toBeInstanceOf(NoSchemaError);
+      expect(err.refused).toBe(true);
+    }
+    fs.rmSync(path.join(dir, "schema.real")); // back to one link: accepted again
+    expect(findProject(dir).schemaPath).toBe(path.join(root, ".env.schema"));
   });
 
   it("valueFiles omits symlinks to directories or outside files, and links into .git", () => {

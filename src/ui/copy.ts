@@ -7,7 +7,7 @@ import type { ValueWriteRefusal } from "../core/value-write.js";
 import { GITIGNORE_CAPPED_NOTE } from "../core/project.js";
 
 export const heading = (n: number) => (n === 1 ? "Claude needs 1 value" : `Claude needs ${n} values`);
-export const HELPER = "Only you can see these. Claude is told whether each is set, plus the last 4 characters of long secrets.";
+export const HELPER = "Claude is told whether each is set, plus the last 4 characters of long secrets. Values that are not secret are shown to Claude in full.";
 export const saveButton = (n: number) => (n === 1 ? "Save 1 value" : `Save ${n} values`);
 export const SAVED = "Saved. Claude can continue.";
 export const SAVED_NOT_DURABLE = "Saved, but your system could not confirm it reached disk.";

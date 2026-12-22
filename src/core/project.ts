@@ -77,6 +77,21 @@ function allowedRealPath(realRoot: string, name: string): string | undefined {
 }
 
 /**
+ * The schema marker: as allowedRealPath, and ALSO a regular file that is not itself a link (no symlink) and has exactly
+ * one hard link (Task 14 I6). A `.env.schema` that is a symlink or hard link to a value file would turn every schema
+ * reader (and the MCP's verbatim schema text) into a value reader. Value files keep their own rules.
+ */
+function schemaMarkerPath(realRoot: string): string | undefined {
+  try {
+    const st = lstatSync(join(realRoot, SCHEMA_NAME));
+    if (!st.isFile() || st.nlink !== 1) return undefined;
+  } catch {
+    return undefined;
+  }
+  return allowedRealPath(realRoot, SCHEMA_NAME);
+}
+
+/**
  * True for a name varlock may load as a value file: `.env` or `.env.*`, compared CASE-INSENSITIVELY (on macOS/Windows
  * `.ENV.LOCAL` is `.env.local`), except the schema and `.env.example`. A name that is not exactly one of the load-order
  * names is listed but never applied, so callers that need certainty fail closed on it.
@@ -115,7 +130,7 @@ export function findProject(startDir: string): Project {
       present = false;
     }
     if (present) {
-      const schemaPath = allowedRealPath(dir, SCHEMA_NAME);
+      const schemaPath = schemaMarkerPath(dir);
       if (schemaPath === undefined) throw new NoSchemaError(true);
       return { root: dir, schemaPath, valueFiles: listValueFiles(dir) };
     }
@@ -137,7 +152,7 @@ export function projectAtRoot(root: string): Project {
   } catch {
     throw new NoSchemaError();
   }
-  const schemaPath = allowedRealPath(dir, SCHEMA_NAME);
+  const schemaPath = schemaMarkerPath(dir);
   if (schemaPath === undefined) {
     let present = true;
     try {

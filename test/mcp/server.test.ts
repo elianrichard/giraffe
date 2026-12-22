@@ -12,13 +12,15 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { findProject } from "../../src/core/project.js";
 import { approvePending, listPendingChanges, rejectPending, type SchemaChange } from "../../src/core/schema-edit.js";
-import { listEnv } from "../../src/core/status.js";
+import { collectSecrets, listEnv } from "../../src/core/status.js";
 import {
+  KeyName,
   MCP_TEXT,
   OPEN_MIN_GAP_MS,
   OPEN_REUSE_MS,
   TOOL_NAMES,
   UnsafeOutputError,
+  ValueDerived,
   Verbatim,
   createGiraffeMcp,
   makeSecretGuard,
@@ -412,7 +414,7 @@ describe("request_value and await_value", () => {
     const { requestId } = (await s.call("request_value", { keys: ["MISSING_KEY", "STRIPE_KEY"] })).json as { requestId: string };
     const r = await s.call("await_value", { requestId, timeoutSeconds: 0.2 });
     expect(r.isError).toBe(false);
-    expect(r.json).toEqual({ MISSING_KEY: "not set", STRIPE_KEY: "set" });
+    expect(r.json).toEqual({ MISSING_KEY: "not set", STRIPE_KEY: "not set" }); // fix round 1 I5: STRIPE_KEY already had a value
     expectTranscriptBlind(s);
   });
 
@@ -440,12 +442,14 @@ describe("request_value and await_value", () => {
     expect(store.hasPending()).toBe(false);
   });
 
-  it("a re-entry request for an ALREADY-set key stays open in the browser: await_value reads \"set\" (file-based) but never marks it", async () => {
+  // fix round 1 I5 (deliberate change): an already-set key used to read "set" at once (file-based). It now reads "set"
+  // only once the browser saved it during this request; it is still never marked from the file.
+  it("a re-entry request for an ALREADY-set key stays open in the browser: await_value reads \"not set\" until a browser save, and never marks it", async () => {
     const fake = fakeUi();
     const s = await connect({ startUi: fake.start });
     const { requestId } = (await s.call("request_value", { keys: ["STRIPE_KEY", "MISSING_KEY"] })).json as { requestId: string };
     const store = fake.state.deps[0]!.requests!;
-    expect((await s.call("await_value", { requestId, timeoutSeconds: 0.05 })).json).toEqual({ STRIPE_KEY: "set", MISSING_KEY: "not set" });
+    expect((await s.call("await_value", { requestId, timeoutSeconds: 0.05 })).json).toEqual({ STRIPE_KEY: "not set", MISSING_KEY: "not set" });
     expect(store.openRequests()).toEqual([{ id: requestId, keys: ["STRIPE_KEY", "MISSING_KEY"], set: [] }]);
     fs.appendFileSync(p(".env"), "MISSING_KEY=now-set\n");
     await s.call("await_value", { requestId, timeoutSeconds: 0.05 });
@@ -643,7 +647,7 @@ describe("no writes, no leaks", () => {
       expect(r.text).not.toContain(SHORT_SECRET);
       expect(r.text).not.toContain("STRIPE_KEY=");
     }
-    expect(results.at(-1)!.json).toEqual({ STRIPE_KEY: "set", SHORT_PASS: "set" });
+    expect(results.at(-1)!.json).toEqual({ STRIPE_KEY: "not set", SHORT_PASS: "not set" }); // I5: both already had values
   });
 
   it("a lower-layer error (for example a write failure) reaches the model only as a fixed message", async () => {
@@ -714,16 +718,23 @@ describe("no writes, no leaks", () => {
     expectTranscriptBlind(s);
   });
 
-  it("a value equal to a key name does not mangle that key name (key names are exempt)", async () => {
-    // SHORT_PASS's value IS a key name; MISSING_KEY's value (9 code points) is a substring of the key name STRIPE_KEY
-    fs.writeFileSync(p(".env"), `${ENV}MISSING_KEY=STRIPE_KE\n`.replace("SHORT_PASS=hunter2hunter", "SHORT_PASS=PORT"));
+  // Task 14 fix round 1 (deliberate change): key names are exempt BY POSITION (KeyName), no longer by string equality,
+  // and a secret equal to a key name stays registered (it used to be dropped from the list).
+  it("a value equal to a key name does not mangle that key name (key names are exempt by position)", async () => {
+    // SHORT_PASS's value IS the key name STRIPE_KEY (10 code points); MISSING_KEY's value is a substring of it
+    fs.writeFileSync(p(".env"), `${ENV}MISSING_KEY=STRIPE_KE\n`.replace("SHORT_PASS=hunter2hunter", "SHORT_PASS=STRIPE_KEY"));
     const s = await connect();
     const r = await s.call("list_env");
     expect(r.isError).toBe(false);
     const out = r.json as { keys: Array<{ key: string }> };
     expect(out.keys.map((k) => k.key)).toEqual(expect.arrayContaining(["PORT", "STRIPE_KEY", "SHORT_PASS", "MISSING_KEY"]));
     expect((await s.call("describe_env", { key: "STRIPE_KEY" })).isError).toBe(false);
-    expect((await s.call("await_value", { requestId: ((await s.call("request_value", { keys: ["STRIPE_KEY"] })).json as { requestId: string }).requestId, timeoutSeconds: 0 })).json).toEqual({ STRIPE_KEY: "set" });
+    expect((await s.call("check_env")).isError).toBe(false);
+    const requestId = ((await s.call("request_value", { keys: ["STRIPE_KEY"] })).json as { requestId: string }).requestId;
+    // STRIPE_KEY already had a value: "set" only after a browser save in this request (I5)
+    expect((await s.call("await_value", { requestId, timeoutSeconds: 0 })).json).toEqual({ STRIPE_KEY: "not set" });
+    // the secret that equals a key name is still registered: value-derived text holding it is rejected
+    expect(() => toModelSafe({ full: new ValueDerived("x STRIPE_KEY") }, makeSecretGuard(collectSecrets(findProject(dir))))).toThrow(UnsafeOutputError);
   });
 });
 
@@ -757,57 +768,60 @@ describe("schema and code-path text round-trips unredacted; value-derived text i
     expect((d.json as { usedIn: string[] }).usedIn).toEqual([`src/${SHORT_SECRET}.ts`]);
   });
 
-  it("a value-derived field is still filtered: a NON-sensitive value holding a secret is redacted, and the final gate still rejects", async () => {
+  // Task 14 fix round 1 (deliberate change): a NON-sensitive value holding a registered secret used to come back with
+  // the secret replaced by "[redacted]" (a partial value, and an oracle). It is now withheld WHOLE: {state:"set"} only.
+  it("a value-derived field is still filtered: a NON-sensitive value holding a secret is withheld whole, and the final gate still rejects", async () => {
     fs.writeFileSync(p(".env.schema"), `${SCHEMA}\n# A public URL\n# @sensitive=false\nPUBLIC_URL=\n`);
     fs.appendFileSync(p(".env"), `PUBLIC_URL=https://example.test/${SENTINEL}\n`);
     const s = await connect();
     const out = (await s.call("list_env")).json as { keys: Array<{ key: string; masked: { full?: string } }> };
-    expect(out.keys.find((k) => k.key === "PUBLIC_URL")!.masked.full).toBe("https://example.test/[redacted]");
+    expect(out.keys.find((k) => k.key === "PUBLIC_URL")!.masked).toEqual({ state: "set" });
     expectTranscriptBlind(s);
     const g = await connect({ core: { submitAiChange: () => ({ status: "applied", id: SENTINEL }) } });
     expect(await g.call("propose_schema_change", { change: { kind: "remove", key: "PORT" } })).toMatchObject({ isError: true, text: MCP_TEXT.UNSAFE_OUTPUT });
   });
 
   it("the Verbatim marker is positional: a value-derived string equal to a schema description is still checked", () => {
-    const guard = makeSecretGuard([SENTINEL], []);
+    const guard = makeSecretGuard([SENTINEL]);
     expect(toModelSafe({ d: new Verbatim(`x ${SENTINEL}`) }, guard)).toEqual({ d: `x ${SENTINEL}` });
-    expect(() => toModelSafe({ d: new Verbatim(`x ${SENTINEL}`), full: `x ${SENTINEL}` }, guard)).toThrow(UnsafeOutputError);
+    expect(() => toModelSafe({ d: new Verbatim(`x ${SENTINEL}`), full: new ValueDerived(`x ${SENTINEL}`) }, guard)).toThrow(UnsafeOutputError);
   });
 });
 
 // ---------------------------------------------------------------------------------------------------
 describe("toModelSafe", () => {
-  const guard = makeSecretGuard([SENTINEL, "abc", "PORT_VALUE_SECRET", "MY_KEY"], ["MY_KEY", "PORT"]);
+  // Task 14 fix round 1: no name exemption and no redaction; values are checked by provenance (ValueDerived).
+  const guard = makeSecretGuard([SENTINEL, "abc", "PORT_VALUE_SECRET", "MY_KEY_AS_SECRET"]);
+  const vd = (t: string) => new ValueDerived(t);
 
-  it("rejects any string containing a known secret of 8 or more code points, at any depth", () => {
-    expect(() => toModelSafe({ a: [{ b: `x${SENTINEL}y` }] }, guard)).toThrow(UnsafeOutputError);
-    expect(() => toModelSafe(["PORT_VALUE_SECRET"], guard)).toThrow(UnsafeOutputError);
-    expect(() => toModelSafe({ [SENTINEL]: 1 }, guard)).toThrow(UnsafeOutputError); // object keys too
+  it("rejects any value-derived string containing a known secret of 8 or more code points, at any depth", () => {
+    expect(() => toModelSafe({ a: [{ b: vd(`x${SENTINEL}y`) }] }, guard)).toThrow(UnsafeOutputError);
+    expect(() => toModelSafe([vd("PORT_VALUE_SECRET")], guard)).toThrow(UnsafeOutputError);
+    expect(() => toModelSafe({ [SENTINEL]: 1 }, guard)).not.toThrow(); // identifier-shaped property names are field or key names
+    expect(() => toModelSafe({ [`${SENTINEL}-x`]: 1 }, guard)).toThrow(UnsafeOutputError); // anything else is not
   });
 
-  it("ignores secrets inside [redacted] spans, secrets under 8 code points, and declared key names", () => {
-    expect(toModelSafe({ a: "[redacted] and abc" }, guard)).toEqual({ a: "[redacted] and abc" });
-    expect(toModelSafe({ key: "MY_KEY", n: 3, b: true, z: null }, guard)).toEqual({ key: "MY_KEY", n: 3, b: true, z: null });
+  it("ignores secrets under 8 code points; a key name in a key position is never checked; a raw string is never allowed", () => {
+    expect(toModelSafe({ a: vd("abc and more") }, guard)).toEqual({ a: "abc and more" });
+    expect(toModelSafe({ key: new KeyName("MY_KEY_AS_SECRET"), n: 3, b: true, z: null }, guard)).toEqual({ key: "MY_KEY_AS_SECRET", n: 3, b: true, z: null });
+    expect(() => toModelSafe({ key: vd("MY_KEY_AS_SECRET") }, guard)).toThrow(UnsafeOutputError); // same text, value position
+    expect(() => toModelSafe({ key: new KeyName("not a key") }, guard)).toThrow(UnsafeOutputError);
+    expect(() => toModelSafe({ key: "MY_KEY" }, guard)).toThrow(UnsafeOutputError);
   });
 
-  it("the guard's redact replaces secrets of 3 or more code points but never a key name", () => {
-    expect(guard.redact(`a ${SENTINEL} abc`)).toBe("a [redacted] [redacted]");
-    expect(guard.redact("MY_KEY")).toBe("MY_KEY");
-  });
-
-  it("listEnv-backed guard: secrets come from every value file, key names are exempt", () => {
-    const g = makeSecretGuard([SENTINEL], listEnv(findProject(dir)).map((e) => e.key));
-    expect(() => toModelSafe(SENTINEL.slice(2), g)).not.toThrow(); // a fragment is not the registered secret (documented limit)
-    expect(() => toModelSafe(SENTINEL, g)).toThrow(UnsafeOutputError);
+  it("listEnv-backed guard: secrets come from every value file", () => {
+    const g = makeSecretGuard(collectSecrets(findProject(dir)));
+    expect(() => toModelSafe(vd(SENTINEL.slice(2)), g)).not.toThrow(); // a fragment is not the registered secret (documented limit)
+    expect(() => toModelSafe(vd(SENTINEL), g)).toThrow(UnsafeOutputError);
   });
 
   it("documented limits: transformed forms are not caught (JSON-escaped, one PEM line, NFC/NFD, case)", () => {
     // These pass the gate on purpose: they are not registered forms. The output builders never produce them.
     const pem = "-----BEGIN KEY-----\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf\n-----END KEY-----";
-    const g = makeSecretGuard([pem, "caf\u00e9-secret-value"], []);
-    expect(() => toModelSafe("MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf", g)).not.toThrow();
-    expect(() => toModelSafe("cafe\u0301-secret-value", g)).not.toThrow();
-    expect(() => toModelSafe(SENTINEL.toLowerCase(), makeSecretGuard([SENTINEL], []))).not.toThrow();
+    const g = makeSecretGuard([pem, "caf\u00e9-secret-value"]);
+    expect(() => toModelSafe(new ValueDerived("MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf"), g)).not.toThrow();
+    expect(() => toModelSafe(new ValueDerived("cafe\u0301-secret-value"), g)).not.toThrow();
+    expect(() => toModelSafe(new ValueDerived(SENTINEL.toLowerCase()), makeSecretGuard([SENTINEL]))).not.toThrow();
     expect(vi.isMockFunction(toModelSafe)).toBe(false);
   });
 });

@@ -13,6 +13,11 @@ export interface RouteContext {
   readonly body: Readonly<Record<string, unknown>>;
   /** Capture groups of the route's path regex, in order. */
   readonly params: readonly string[];
+  /**
+   * Called after the USER approved a held schema change in this server (UiDeps.onApproved), with the change exactly as
+   * the user saw it. Only a human's approval reaches it: no MCP tool can approve.
+   */
+  readonly onApproved?: (change: unknown) => void;
 }
 
 export type Reply =

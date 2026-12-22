@@ -46,6 +46,8 @@ const EMPTY: CheckReport = {
   exportLines: [],
   gitignoreWarnings: [],
   unknownDecorators: [],
+  schemaUnknownDecorators: [],
+  valueFileUnknownDecorators: [],
   headerDecoratorIssues: [],
   hiddenUnknownDecorators: 0,
   shortSecrets: [],
@@ -174,6 +176,7 @@ describe("runCheck drift", () => {
       }),
     );
     expect(r.unknownDecorators).toEqual(["OTHER @flavor", "TYPO @Sensitive"]);
+    expect(r.schemaUnknownDecorators).toEqual([{ key: "OTHER", decorator: "flavor" }, { key: "TYPO", decorator: "Sensitive" }]); // Task 14 I7
     expect(formatCheck(r)).toContain("unknown decorator: TYPO @Sensitive");
   });
 
@@ -402,6 +405,7 @@ describe("fix round 1", () => {
   it("surfaces an unknown decorator in an applied value file, naming the key", () => {
     const r = runCheck(project({ ".env.schema": "# @sensitive=false\nA=\n", ".env": "# @sensitve=false\nA=abcdefghijklmnopqrstuvwxyz\n", "src/a.ts": "process.env.A\n", ".env.example": "A=\n" }));
     expect(r.unknownDecorators).toEqual(["A @sensitve"]);
+    expect([r.schemaUnknownDecorators, r.valueFileUnknownDecorators]).toEqual([[], [{ key: "A", decorator: "sensitve" }]]); // Task 14 I7
     expect(formatCheck(r)).toBe(
       [
         "giraffe check: 1 problem found",
