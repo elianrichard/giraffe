@@ -36,6 +36,11 @@ export interface UiHandle {
   printableUrl(): string | null;
   /** Closes the server and every connection and clears timers. Idempotent. */
   close(): Promise<void>;
+  /**
+   * False once the server has closed for any reason, including idle shutdown. After that open() is a
+   * documented no-op, printableUrl() is null, and the caller must startUi() again.
+   */
+  isOpen(): boolean;
 }
 
 export interface UiDeps {
@@ -46,7 +51,27 @@ export interface UiDeps {
   schedule?: (fn: () => void, ms: number) => () => void;
   /** Read at call time. Default: process.stdout.isTTY. */
   isTTY?: () => boolean;
+  /** Called exactly once when the server closes for ANY reason (idle shutdown or close()). Errors are swallowed. */
+  onClose?: () => void;
+  /** Connection limits; tests shrink them so slow-client behaviour can be observed quickly. */
+  limits?: Partial<UiLimits>;
 }
+
+export interface UiLimits {
+  headersTimeoutMs: number;
+  requestTimeoutMs: number;
+  keepAliveTimeoutMs: number;
+  /** How often node sweeps for connections that exceeded headers/request timeouts (node's default is 30 s). */
+  checkIntervalMs: number;
+  maxConnections: number;
+}
+export const DEFAULT_LIMITS: UiLimits = {
+  headersTimeoutMs: 5_000,
+  requestTimeoutMs: 10_000,
+  keepAliveTimeoutMs: 5_000,
+  checkIntervalMs: 1_000,
+  maxConnections: 32,
+};
 
 export const LAUNCH_CODE_TTL_MS = 60_000;
 export const SESSION_IDLE_MS = 30 * 60_000;
@@ -94,6 +119,7 @@ const ERR = {
   methodNotAllowed: [405, "method not allowed"],
   tooLarge: [413, "payload too large"],
   unsupportedMedia: [415, "unsupported media type"],
+  expectationFailed: [417, "expectation failed"],
   misdirected: [421, "misdirected request"],
   internal: [500, "internal error"],
 } as const satisfies Record<string, readonly [number, string]>;
@@ -122,7 +148,7 @@ function defaultOpener(url: string): void {
   }
 }
 
-const defaultSchedule = (fn: () => void, ms: number) => {
+export const defaultSchedule = (fn: () => void, ms: number) => {
   const t = setInterval(fn, ms);
   t.unref();
   return () => clearInterval(t);
@@ -244,25 +270,35 @@ export async function startUi(_project: Project, deps: UiDeps = {}): Promise<UiH
     res.end(JSON.stringify({ error: ERR.tooLarge[1] }), () => socket.destroy());
   };
 
-  const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  /** Host, Sec-Fetch-Site and Origin gate shared by every request path, including Expect handling. true = passed. */
+  const gate = (req: IncomingMessage, res: ServerResponse): boolean => {
     const method = req.method ?? "";
 
     // 1. Host: exactly one Host header, exact match (DNS rebinding defence).
     const hostCount = req.rawHeaders.reduce((n, h, i) => (i % 2 === 0 && h.toLowerCase() === "host" ? n + 1 : n), 0);
     const host = req.headers.host;
-    if (hostCount !== 1 || host === undefined || !allowedHosts.has(host)) return send(res, ERR.misdirected);
+    if (hostCount !== 1 || host === undefined || !allowedHosts.has(host)) return void send(res, ERR.misdirected), false;
 
     // 2. Cross-site fetch metadata (every method, including the HTML shell).
     const site = req.headers["sec-fetch-site"];
-    if (site !== undefined && site !== "same-origin" && site !== "none") return send(res, ERR.forbidden);
+    if (site !== undefined && site !== "same-origin" && site !== "none") return void send(res, ERR.forbidden), false;
 
     // 3. Origin: required on state-changing methods; if a browser sent one anyway it must match exactly.
     const origin = req.headers.origin;
     const stateChanging = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
-    if (stateChanging && origin === undefined) return send(res, ERR.forbidden);
-    if (origin !== undefined && !allowedOrigins.has(origin)) return send(res, ERR.forbidden);
+    if (stateChanging && origin === undefined) return void send(res, ERR.forbidden), false;
+    if (origin !== undefined && !allowedOrigins.has(origin)) return void send(res, ERR.forbidden), false;
 
-    // 4. Routing on the exact raw path (never decoded, never touching a file system).
+    // 4. Only GET and POST exist (OPTIONS, HEAD, TRACE, PUT... are 405 on every path, with no CORS headers).
+    if (method !== "GET" && method !== "POST") return void send(res, ERR.methodNotAllowed, { Allow: "GET, POST" }), false;
+    return true;
+  };
+
+  const handle = async (req: IncomingMessage, res: ServerResponse, expectContinue = false): Promise<void> => {
+    const method = req.method ?? "";
+    if (!gate(req, res)) return;
+
+    // 5. Routing on the exact raw path (never decoded, never touching a file system).
     const rawUrl = req.url ?? "";
     const path = rawUrl.split("?", 1)[0]!;
     const isApi = path.startsWith("/api/");
@@ -270,7 +306,6 @@ export async function startUi(_project: Project, deps: UiDeps = {}): Promise<UiH
     if (path === "/api/session" && method !== "POST") return send(res, ERR.methodNotAllowed, { Allow: "POST" });
 
     if (isApi && path !== "/api/session") {
-      if (method !== "GET" && method !== "POST") return send(res, ERR.methodNotAllowed, { Allow: "GET, POST" });
       const header = req.headers[TOKEN_HEADER];
       if (!authenticate(typeof header === "string" ? header : undefined)) return send(res, ERR.unauthorized);
       lastActivity = now();
@@ -286,6 +321,7 @@ export async function startUi(_project: Project, deps: UiDeps = {}): Promise<UiH
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")) {
         return send(res, ERR.unsupportedMedia);
       }
+      if (expectContinue) res.writeContinue(); // only after the gate and content-type checks passed
       const body = await readBody(req);
       if (body === "aborted") return;
       if (body === "too-large") return rejectTooLarge(req, res);
@@ -308,16 +344,26 @@ export async function startUi(_project: Project, deps: UiDeps = {}): Promise<UiH
     return sendRaw(res, 200, file.type, file.body);
   };
 
-  const server: Server = createServer({ requireHostHeader: false }, (req, res) => {
-    handle(req, res).catch(() => {
+  const limits: UiLimits = { ...DEFAULT_LIMITS, ...deps.limits };
+  const run = (req: IncomingMessage, res: ServerResponse, expectContinue: boolean) => {
+    handle(req, res, expectContinue).catch(() => {
       if (!res.headersSent) send(res, ERR.internal);
       else res.destroy();
     });
+  };
+  const server: Server = createServer(
+    { requireHostHeader: false, connectionsCheckingInterval: limits.checkIntervalMs },
+    (req, res) => run(req, res, false),
+  );
+  server.headersTimeout = limits.headersTimeoutMs;
+  server.requestTimeout = limits.requestTimeoutMs;
+  server.keepAliveTimeout = limits.keepAliveTimeoutMs;
+  server.maxConnections = limits.maxConnections;
+  // Node would answer Expect itself (100 Continue / 417) before our Host and Origin checks ran: take it over.
+  server.on("checkContinue", (req: IncomingMessage, res: ServerResponse) => run(req, res, true));
+  server.on("checkExpectation", (req: IncomingMessage, res: ServerResponse) => {
+    if (gate(req, res)) send(res, ERR.expectationFailed);
   });
-  server.headersTimeout = 10_000;
-  server.requestTimeout = 30_000;
-  server.keepAliveTimeout = 5_000;
-  server.maxConnections = 32;
   server.on("connect", (_req: IncomingMessage, socket: Socket) => {
     socket.end("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   });
@@ -325,8 +371,10 @@ export async function startUi(_project: Project, deps: UiDeps = {}): Promise<UiH
     socket.destroy();
   });
   server.on("clientError", (_err: Error, socket: Socket) => {
-    if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-    else socket.destroy();
+    if (!socket.writable) return void socket.destroy();
+    const body = JSON.stringify({ error: ERR.badRequest[1] });
+    const headers = Object.entries({ ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8", "Content-Length": String(body.length), Connection: "close" });
+    socket.end(`HTTP/1.1 400 Bad Request\r\n${headers.map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n${body}`);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -349,6 +397,11 @@ export async function startUi(_project: Project, deps: UiDeps = {}): Promise<UiH
       server.close(() => resolve());
       server.closeAllConnections();
     });
+    try {
+      deps.onClose?.(); // exactly once: every closing path goes through here, guarded by `closing`, set before the call
+    } catch {
+      // a failing callback must not stop the shutdown
+    }
     return closing;
   };
 
@@ -381,5 +434,6 @@ export async function startUi(_project: Project, deps: UiDeps = {}): Promise<UiH
       return urlFor(liveLaunchCode() ?? mintLaunchCode());
     },
     close,
+    isOpen: () => closing === null,
   };
 }

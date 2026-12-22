@@ -91,13 +91,50 @@ describe("RequestStore", () => {
     expect(Date.now() - t0).toBeLessThan(1000);
   });
 
-  it("limits live requests, evicting only completed ones", () => {
+  it("limits live requests and never evicts a pending one", () => {
     const s = new RequestStore({ maxLive: 2 });
-    const a = s.create(["A"]);
+    s.create(["A"]);
     s.create(["B"]);
     expect(() => s.create(["C"])).toThrow(RequestStoreFullError);
-    s.markSet(a, "A"); // completed: evictable
-    expect(() => s.create(["C"])).not.toThrow();
+  });
+
+  it("keeps a completed request readable for the retention window, then evicts it only when the store is full", async () => {
+    let t = 0;
+    const s = new RequestStore({ now: () => t, maxLive: 2, completedRetentionMs: 1000 });
+    const a = s.create(["A"]);
+    s.create(["B"]); // stays pending
+    s.markSet(a, "A");
+    expect(() => s.create(["C"])).toThrow(RequestStoreFullError); // completed but still retained: not evictable
+    expect(await s.await(a, 0)).toEqual({ A: "set" }); // a later await still says "set", never "unknown"
+    t = 999;
+    expect(() => s.create(["C"])).toThrow(RequestStoreFullError);
+    t = 1000;
+    expect(() => s.create(["C"])).not.toThrow(); // completed AND past retention: evicted
+    await expect(s.await(a, 0)).rejects.toBeInstanceOf(RequestNotFoundError);
+    expect(s.hasPending()).toBe(true); // B was never touched
+  });
+
+  it("an await never outlives its request: it resolves at the request's end of life", async () => {
+    let t = 0;
+    const s = new RequestStore({ now: () => t, ttlMs: 1000 });
+    const id = s.create(["A"]);
+    t = 950; // 50 ms of life left
+    const t0 = Date.now();
+    expect(await s.await(id, 10 ** 9)).toEqual({ A: "not set" });
+    expect(Date.now() - t0).toBeLessThan(1000); // not a full ttl (1000 ms) from the call, and not 10**9
+    t = 1000;
+    expect(s.hasPending()).toBe(false);
+    s.markSet(id, "A"); // ignored: expired
+    await expect(s.await(id, 0)).rejects.toBeInstanceOf(RequestNotFoundError);
+  });
+
+  it("rejects keys outside the env-name grammar (control, bidi, HTML, spaces, leading digit)", () => {
+    const s = new RequestStore();
+    for (const k of ["A B", "1A", "A-B", "A.B", "A\n", "A\u0000", "A\u202EB", "\u200BA", "<script>", "A\"B", "é", "A=B", "$A", "A\u00a0"]) {
+      expect(() => s.create([k]), JSON.stringify(k)).toThrow(InvalidRequestKeysError);
+    }
+    expect(() => s.create(["A", "bad key"])).toThrow(InvalidRequestKeysError);
+    for (const k of ["A", "_", "_a1", "API_KEY", "a".repeat(128)]) expect(() => s.create([k]), k).not.toThrow();
   });
 
   it("hasPending reflects unset live requests only", () => {

@@ -1,11 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import * as http from "node:http";
+import * as os from "node:os";
 import * as net from "node:net";
 import * as path from "node:path";
 import type { Project } from "../../src/core/project.js";
 import { CSP, LAUNCH_CODE_TTL_MS, MAX_BODY_BYTES, SERVER_IDLE_MS, SESSION_IDLE_MS, startUi } from "../../src/ui/server.js";
-import type { UiHandle } from "../../src/ui/server.js";
+import type { UiHandle, UiLimits } from "../../src/ui/server.js";
 import { RequestStore } from "../../src/ui/requests.js";
 
 const project = { root: "/nonexistent-giraffe-test", schemaPath: "/nonexistent-giraffe-test/.env.schema", valueFiles: [] } as Project;
@@ -46,7 +48,7 @@ afterEach(async () => {
   for (const h of open.splice(0)) await h.close();
 });
 
-async function boot(): Promise<Fixture> {
+async function boot(extra: { onClose?: () => void; limits?: Partial<UiLimits> } = {}): Promise<Fixture> {
   const clock = { t: 1_000_000 };
   const urls: string[] = [];
   const ticks: Array<() => void> = [];
@@ -61,6 +63,7 @@ async function boot(): Promise<Fixture> {
       return () => ticks.splice(0);
     },
     isTTY: () => tty.value,
+    ...extra,
   });
   open.push(handle);
   // The port is only learnt through the opener URL, which is exactly what a real caller sees.
@@ -121,6 +124,38 @@ describe("network binding and Host", () => {
       s.on("error", (e: NodeJS.ErrnoException) => resolve(e.code ?? "error"));
     });
     expect(v6).not.toBe("connected");
+  });
+
+  it("is bound to loopback only: the listening socket is 127.0.0.1 and the LAN address refuses", async () => {
+    const f = await boot();
+    const lan = Object.values(os.networkInterfaces())
+      .flat()
+      .find((i) => i && i.family === "IPv4" && !i.internal);
+    if (lan) {
+      const code = await new Promise<string>((resolve) => {
+        const s = net.connect({ host: lan.address, port: f.port });
+        s.on("connect", () => {
+          s.destroy();
+          resolve("connected");
+        });
+        s.on("error", (e: NodeJS.ErrnoException) => resolve(e.code ?? "error"));
+        setTimeout(() => {
+          s.destroy();
+          resolve("timeout");
+        }, 2000).unref();
+      });
+      expect(code).not.toBe("connected");
+    }
+    let listing = "";
+    try {
+      listing = execFileSync("lsof", ["-nP", `-iTCP:${f.port}`, "-sTCP:LISTEN"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    } catch {
+      // lsof missing or no permission: the LAN-refusal check above still ran
+    }
+    if (listing) {
+      expect(listing).toContain(`127.0.0.1:${f.port}`);
+      expect(listing).not.toMatch(new RegExp(`(\\*|0\\.0\\.0\\.0|\\[::\\]):${f.port}\\b`));
+    }
   });
 
   it("rejects Host: evil.example:PORT with 421", async () => {
@@ -248,6 +283,21 @@ describe("methods", () => {
       expect(r.status, method).toBe(405);
       expect(r.body.includes("Host")).toBe(false); // a TRACE must not reflect the request
     }
+  });
+
+  it("answers OPTIONS and every other non-GET/POST method with 405 on unknown paths too, including OPTIONS *", async () => {
+    const f = await boot();
+    for (const path of ["/nope", "/api/unknown", "/", "/app.js", "/api/ping"]) {
+      for (const method of ["OPTIONS", "HEAD", "TRACE", "PUT", "PATCH", "DELETE"]) {
+        const r = await f.call({ method, path, headers: { Origin: f.origin } });
+        expect(r.status, `${method} ${path}`).toBe(405);
+        expect(r.rawHeaders.filter((h) => /^access-control-/i.test(h))).toEqual([]);
+      }
+    }
+    const star = await raw(f.port, `OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nConnection: close\r\n\r\n`);
+    expect(statusOf(star)).toBe(405);
+    expect(star.toLowerCase()).not.toContain("access-control-");
+    expect(statusOf(await raw(f.port, `OPTIONS * HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n`))).toBe(421);
   });
 
   it("rejects CONNECT and Upgrade", async () => {
@@ -565,12 +615,86 @@ describe("request bodies", () => {
     expect(r.body).not.toMatch(/Unexpected|JSON|position|at /);
   });
 
-  it("configures server timeouts and a connection cap", () => {
-    const src = stripComments(fs.readFileSync(path.resolve("src/ui/server.ts"), "utf8"));
-    expect(src).toMatch(/headersTimeout = \d+/);
-    expect(src).toMatch(/requestTimeout = \d+/);
-    expect(src).toMatch(/keepAliveTimeout = \d+/);
-    expect(src).toMatch(/maxConnections = \d+/);
+  it("closes silent and slow-header sockets within the configured bound, and serves a legit request afterwards", async () => {
+    const f = await boot({ limits: { headersTimeoutMs: 300, requestTimeoutMs: 600, keepAliveTimeoutMs: 300, checkIntervalMs: 50, maxConnections: 4 } });
+    const stalled: Promise<number>[] = [];
+    const t0 = Date.now();
+    const stall = (write: string | null) => {
+      const s = net.connect(f.port, "127.0.0.1");
+      s.on("error", () => {});
+      s.resume(); // read the 408 so the close handshake completes
+      s.on("connect", () => write && s.write(write));
+      stalled.push(new Promise((resolve) => s.on("close", () => resolve(Date.now() - t0))));
+      return s;
+    };
+    stall(null);
+    stall(null);
+    stall(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nX-Slow: `);
+    stall(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nX-Slow: `);
+    await new Promise((r) => setTimeout(r, 100)); // the cap (4) is now saturated
+    const closedAfter = await Promise.race([Promise.all(stalled), new Promise<null>((r) => setTimeout(() => r(null), 5000))]);
+    expect(closedAfter, "stalled sockets were not closed").not.toBeNull();
+    for (const ms of closedAfter!) expect(ms).toBeLessThan(2500); // bound = timeout + sweep interval, with slack
+    expect((await f.call()).status).toBe(200);
+  });
+
+  it("defaults close stalled sockets within about 10 s (sweep interval 1 s, timeouts 5/10 s)", async () => {
+    const { DEFAULT_LIMITS } = await import("../../src/ui/server.js");
+    expect(DEFAULT_LIMITS.checkIntervalMs).toBeLessThanOrEqual(1000);
+    expect(DEFAULT_LIMITS.headersTimeoutMs + DEFAULT_LIMITS.checkIntervalMs).toBeLessThanOrEqual(10_000);
+    expect(DEFAULT_LIMITS.requestTimeoutMs + DEFAULT_LIMITS.checkIntervalMs).toBeLessThanOrEqual(11_000);
+    expect(DEFAULT_LIMITS.maxConnections).toBeLessThanOrEqual(64);
+    expect(fs.readFileSync(path.resolve("src/ui/server.ts"), "utf8")).toMatch(/connectionsCheckingInterval: limits\.checkIntervalMs/);
+  });
+
+  it("handles Expect itself behind the Host/Origin gate and with security headers", async () => {
+    const f = await boot();
+    const post = (host: string, expect_: string, origin = f.origin) =>
+      raw(f.port, `POST /api/session HTTP/1.1\r\nHost: ${host}\r\nOrigin: ${origin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: ${expect_}\r\nConnection: close\r\n\r\n`);
+    const good = `127.0.0.1:${f.port}`;
+    const hasHeaders = (r: string) => /content-security-policy: default-src 'none'/i.test(r) && /referrer-policy: no-referrer/i.test(r);
+    const weirdBadHost = await post("evil.example", "weird");
+    expect(statusOf(weirdBadHost)).toBe(421);
+    expect(hasHeaders(weirdBadHost)).toBe(true);
+    const contBadHost = await post("evil.example", "100-continue");
+    expect(contBadHost).not.toMatch(/100 Continue/);
+    expect(statusOf(contBadHost)).toBe(421);
+    expect(hasHeaders(contBadHost)).toBe(true);
+    const contBadOrigin = await post(good, "100-continue", "http://evil.example");
+    expect(contBadOrigin).not.toMatch(/100 Continue/);
+    expect(statusOf(contBadOrigin)).toBe(403);
+    const weird = await post(good, "weird");
+    expect(statusOf(weird)).toBe(417);
+    expect(hasHeaders(weird)).toBe(true);
+    expect(weird).toContain('{"error":"expectation failed"}');
+    // the legitimate case: 100 Continue is sent after the gate passes, then the request proceeds
+    const ok = await new Promise<string>((resolve) => {
+      const s = net.connect(f.port, "127.0.0.1", () =>
+        s.write(`POST /api/session HTTP/1.1\r\nHost: ${good}\r\nOrigin: ${f.origin}\r\nContent-Type: application/json\r\nContent-Length: 15\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n`),
+      );
+      let out = "";
+      let sent = false;
+      s.on("data", (d) => {
+        out += d.toString();
+        if (!sent && out.includes("100 Continue")) {
+          sent = true;
+          s.write('{"code":"nope"}');
+        }
+      });
+      s.on("close", () => resolve(out));
+      setTimeout(() => s.destroy(), 1500).unref();
+    });
+    expect(ok).toMatch(/^HTTP\/1\.1 100 Continue/);
+    expect(ok).toMatch(/HTTP\/1\.1 401 /);
+  });
+
+  it("answers malformed requests with a fixed 400 that carries the security headers", async () => {
+    const f = await boot();
+    const r = await raw(f.port, "GARBAGE\r\n\r\n");
+    expect(statusOf(r)).toBe(400);
+    expect(r).toMatch(/content-security-policy: default-src 'none'/i);
+    expect(r).toMatch(/cache-control: no-store/i);
+    expect(r.endsWith('{"error":"bad request"}')).toBe(true);
   });
 });
 
@@ -608,9 +732,11 @@ describe("handle: open, printableUrl, close", () => {
     expect(urls).toHaveLength(1);
   });
 
-  it("the handle exposes only open, printableUrl and close", async () => {
+  it("the handle exposes only open, printableUrl, close and isOpen", async () => {
     const f = await boot();
-    expect(Object.keys(f.handle).sort()).toEqual(["close", "open", "printableUrl"]);
+    // isOpen was added deliberately (Task 14 needs to learn about idle shutdown); it returns a boolean, never a URL or token
+    expect(Object.keys(f.handle).sort()).toEqual(["close", "isOpen", "open", "printableUrl"]);
+    expect(f.handle.isOpen()).toBe(true);
   });
 
   it("printableUrl returns null when stdout is not a TTY", async () => {
@@ -687,25 +813,53 @@ describe("idle shutdown", () => {
       return false;
     }
   };
+  /** Waits (bounded) until the port stops answering, WITHOUT calling close() or isOpen(): observes the tick's own shutdown. */
+  const refusesWithin = async (port: number, ms = 2000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const refused = await new Promise<boolean>((resolve) => {
+        const s = net.connect(port, "127.0.0.1");
+        s.on("connect", () => {
+          s.destroy();
+          resolve(false);
+        });
+        s.on("error", () => resolve(true));
+      });
+      if (refused) return true;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return false;
+  };
 
-  it("the server closes itself after 15 idle minutes with no pending request, and stays up while a request is pending", async () => {
-    // idle, nothing pending: closes
-    const a = await boot();
-    a.clock.t += SERVER_IDLE_MS - 1;
-    a.tick();
-    expect(await isUp(a)).toBe(true);
-    a.clock.t += 1;
-    a.tick();
-    await a.handle.close(); // awaits the shutdown the tick started
-    expect(await isUp(a)).toBe(false);
+  it("the server closes itself after 15 idle minutes with no pending request (observed before any close())", async () => {
+    const f = await boot();
+    f.tty.value = true;
+    f.clock.t += SERVER_IDLE_MS - 1;
+    f.tick();
+    expect(await isUp(f)).toBe(true);
+    f.clock.t += 1; // exactly 15 minutes
+    f.tick();
+    expect(await refusesWithin(f.port)).toBe(true); // the TICK closed it: nobody called close()
+    expect(f.handle.printableUrl()).toBeNull();
+    expect(f.handle.isOpen()).toBe(false);
+  });
 
-    // pending: stays up, however long
+  it("closes at exactly 15 minutes and not a millisecond earlier (no other activity)", async () => {
+    const f = await boot();
+    f.clock.t += SERVER_IDLE_MS - 1;
+    f.tick();
+    expect(await isUp(f)).toBe(true);
+    f.clock.t += 1;
+    f.tick();
+    expect(await refusesWithin(f.port)).toBe(true);
+  });
+
+  it("stays up while a request is pending, and the idle clock starts only after it completes", async () => {
     const b = await boot();
     const id = b.requests.create(["API_KEY"]);
     b.clock.t += SERVER_IDLE_MS * 3;
     b.tick();
     expect(await isUp(b)).toBe(true);
-    // once the request is no longer pending, the idle clock runs from then (not from the old activity)
     b.requests.markSet(id, "API_KEY");
     b.tick();
     expect(await isUp(b)).toBe(true);
@@ -714,8 +868,7 @@ describe("idle shutdown", () => {
     expect(await isUp(b)).toBe(true);
     b.clock.t += 1;
     b.tick();
-    await b.handle.close();
-    expect(await isUp(b)).toBe(false);
+    expect(await refusesWithin(b.port)).toBe(true);
   });
 
   it("authenticated activity postpones the idle shutdown", async () => {
@@ -726,23 +879,99 @@ describe("idle shutdown", () => {
     f.clock.t += SERVER_IDLE_MS - 1;
     f.tick();
     expect(await isUp(f)).toBe(true);
+    f.clock.t += 1;
+    f.tick();
+    expect(await refusesWithin(f.port)).toBe(true);
   });
 
   it("an unauthenticated request does not postpone the idle shutdown", async () => {
     const f = await boot();
     f.clock.t += SERVER_IDLE_MS - 1;
-    await f.call({ path: "/api/ping" });
-    await f.call();
+    expect((await f.call({ path: "/api/ping" })).status).toBe(401);
+    expect((await f.call()).status).toBe(200);
+    expect((await f.call({ host: "evil.example" })).status).toBe(421);
     f.clock.t += 1;
     f.tick();
-    await f.handle.close();
-    expect(await isUp(f)).toBe(false);
+    expect(await refusesWithin(f.port)).toBe(true);
   });
 
-  it("uses a real unref'd timer by default and stops it on close", async () => {
-    const h = await startUi(project, { opener: () => {} });
+  it("uses a real unref'd interval by default and clears it on close", async () => {
+    const created: Array<ReturnType<typeof setInterval>> = [];
+    const realSet = globalThis.setInterval;
+    const setSpy = vi.spyOn(globalThis, "setInterval").mockImplementation(((...a: Parameters<typeof setInterval>) => {
+      const t = realSet(...a);
+      created.push(t);
+      return t;
+    }) as typeof setInterval);
+    const clearSpy = vi.spyOn(globalThis, "clearInterval");
+    try {
+      const h = await startUi(project, { opener: () => {} });
+      expect(created).toHaveLength(1);
+      expect(created[0]!.hasRef()).toBe(false); // does not keep the process alive
+      await h.close();
+      expect(clearSpy).toHaveBeenCalledWith(created[0]);
+      await h.close();
+      expect(clearSpy.mock.calls.filter((c) => c[0] === created[0])).toHaveLength(1);
+    } finally {
+      setSpy.mockRestore();
+      clearSpy.mockRestore();
+    }
+  });
+});
+
+describe("onClose and isOpen", () => {
+  it("calls onClose once on idle close, once on explicit close, and not twice when both happen", async () => {
+    const idle = vi.fn();
+    const a = await boot({ onClose: idle });
+    a.clock.t += SERVER_IDLE_MS;
+    a.tick();
+    expect(idle).toHaveBeenCalledTimes(1); // synchronously with the tick
+    expect(a.handle.isOpen()).toBe(false);
+    await a.handle.close();
+    a.tick();
+    await a.handle.close();
+    expect(idle).toHaveBeenCalledTimes(1);
+
+    const explicit = vi.fn();
+    const b = await boot({ onClose: explicit });
+    expect(b.handle.isOpen()).toBe(true);
+    expect(explicit).not.toHaveBeenCalled();
+    await Promise.all([b.handle.close(), b.handle.close()]);
+    expect(explicit).toHaveBeenCalledTimes(1);
+    expect(b.handle.isOpen()).toBe(false);
+    b.clock.t += SERVER_IDLE_MS * 2;
+    b.tick();
+    expect(explicit).toHaveBeenCalledTimes(1);
+  });
+
+  it("open() after idle closure is a documented no-op (opener not called) and a throwing onClose does not break shutdown", async () => {
+    const f = await boot({
+      onClose: () => {
+        throw new Error("boom");
+      },
+    });
+    f.clock.t += SERVER_IDLE_MS;
+    f.tick();
+    expect(f.handle.isOpen()).toBe(false);
+    const before = f.urls.length;
+    expect(f.handle.open("abc")).toBeUndefined();
+    expect(f.urls).toHaveLength(before);
+    await f.handle.close();
+  });
+
+  it("a re-entrant close() inside onClose does not recurse", async () => {
+    let h: UiHandle | undefined;
+    let calls = 0;
+    h = await startUi(project, {
+      opener: () => {},
+      schedule: () => () => {},
+      onClose: () => {
+        calls++;
+        void h!.close();
+      },
+    });
     await h.close();
-    await h.close();
+    expect(calls).toBe(1);
   });
 });
 
