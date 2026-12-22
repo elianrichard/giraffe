@@ -341,6 +341,21 @@ describe("brief: named behaviours", () => {
 });
 
 describe("state and reveal", () => {
+  it("reveal fails closed when a .env* entry is not an allowed file (a link leaving the project): never the older layer", async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-out-"));
+    try {
+      fs.writeFileSync(path.join(outside, "x"), "API_KEY=sk_live_outside_override_99\n");
+      fs.symlinkSync(path.join(outside, "x"), p(".env.local"));
+      const f = await start();
+      const r = await f.api("/api/reveal", { key: "API_KEY" });
+      expect(r.status).toBe(409);
+      expect(r.body).toBe(JSON.stringify({ error: copy.UNREADABLE }));
+      expect(r.body).not.toContain(SECRET);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   it("GET /api/state returns masked entries (never a full secret), notes, open requests and labelled warnings", async () => {
     const f = await start();
     const r = await f.api("/api/state");
