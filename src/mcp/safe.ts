@@ -19,6 +19,18 @@ import { REDACTED, redact } from "../core/mask.js";
 export const CHECK_MIN_CODE_POINTS = 8;
 const MAX_DEPTH = 16;
 
+/**
+ * Text read VERBATIM from `.env.schema` (a description, a type, a header decorator name) or a code-scan path. Controller
+ * ruling (Task 14, concern 1): such text is neither redacted nor checked. The AI can write it itself (propose_schema_change,
+ * its shell) and can read `.env.schema` directly, so redacting it protects nothing and would be a guessing oracle: a
+ * correct guess of a secret written into a description would come back "[redacted]". The marker is positional, never
+ * by string equality, so value-derived text that happens to equal such text is still filtered. Never wrap anything that
+ * mixes in value-file content (undeclared names, value-file decorator text, notes, masked fields, errors).
+ */
+export class Verbatim {
+  constructor(readonly text: string) {}
+}
+
 /** Thrown by toModelSafe. Carries no text from the rejected value. */
 export class UnsafeOutputError extends Error {
   constructor() {
@@ -51,7 +63,7 @@ export function makeSecretGuard(secrets: Iterable<string>, keyNames: Iterable<st
 }
 
 /**
- * A fresh deep copy of `value` as plain JSON data, or UnsafeOutputError when any string (value or property name) holds a
+ * A fresh deep copy of `value` as plain JSON data (a Verbatim becomes its plain text, unchecked), or UnsafeOutputError when any string (value or property name) holds a
  * known secret (see SecretGuard.leaks). Only strings, finite numbers, booleans, null, arrays and plain objects are allowed;
  * anything else (a function, a bigint, NaN, a class instance, a cycle, nesting deeper than 16) is rejected too.
  */
@@ -69,6 +81,10 @@ export function toModelSafe(value: unknown, guard: SecretGuard): unknown {
       return v;
     }
     if (typeof v !== "object") throw new UnsafeOutputError();
+    if (v instanceof Verbatim) {
+      if (typeof v.text !== "string") throw new UnsafeOutputError();
+      return v.text; // schema or code-path text: see Verbatim
+    }
     if (seen.has(v)) throw new UnsafeOutputError();
     seen.add(v);
     try {

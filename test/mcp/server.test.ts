@@ -19,6 +19,7 @@ import {
   OPEN_REUSE_MS,
   TOOL_NAMES,
   UnsafeOutputError,
+  Verbatim,
   createGiraffeMcp,
   makeSecretGuard,
   toModelSafe,
@@ -727,17 +728,50 @@ describe("no writes, no leaks", () => {
 });
 
 // ---------------------------------------------------------------------------------------------------
-// KNOWN ORACLE, PINNED AS CURRENT BEHAVIOUR (needs the controller's ruling; see the Task 14 report, concern 1).
-// Redacting text the AI itself can write (a description through propose_schema_change, a code path it creates) tells
-// the AI whether its guess equals a registered secret: a right guess comes back "[redacted]", a wrong one verbatim.
-// If the ruling is "AI-writable text is never redacted or checked", flip these expectations.
-describe("redaction of AI-writable text (known oracle, pinned)", () => {
-  it("a description holding a correct guess of a short secret comes back redacted; a wrong guess comes back verbatim", async () => {
+// Controller ruling on concern 1 (Option A): text read verbatim from .env.schema or a code path is NEVER redacted or
+// checked. The AI can write it (propose_schema_change, its shell) and can read .env.schema directly, so redacting it
+// would only be a guessing oracle (a right guess came back "[redacted]", a wrong one verbatim). Everything derived from
+// values or lower layers is still filtered.
+describe("schema and code-path text round-trips unredacted; value-derived text is still filtered", () => {
+  it("a description holding a guess of a short secret comes back verbatim, right guess or wrong (no oracle)", async () => {
     const s = await connect();
-    const r = await s.call("propose_schema_change", { change: { kind: "set-description", key: "SHORT_PASS", description: `maybe ${SHORT_SECRET} or wrongguess1` } });
+    const description = `maybe ${SHORT_SECRET} or wrongguess1`;
+    const r = await s.call("propose_schema_change", { change: { kind: "set-description", key: "SHORT_PASS", description } });
     expect((r.json as { status: string }).status).toBe("applied");
     const out = (await s.call("list_env")).json as { keys: Array<{ key: string; description: string }> };
-    expect(out.keys.find((k) => k.key === "SHORT_PASS")!.description).toBe("maybe [redacted] or wrongguess1");
+    expect(out.keys.find((k) => k.key === "SHORT_PASS")!.description).toBe(description);
+    expect(((await s.call("describe_env", { key: "SHORT_PASS" })).json as { description: string }).description).toBe(description);
+  });
+
+  it("a description, a type and a code path holding a long secret round-trip verbatim (not withheld, not redacted)", async () => {
+    fs.writeFileSync(p(".env.schema"), `${SCHEMA}\n# Mirrors ${SENTINEL} for docs\n# @sensitive=false\n# @type=${SHORT_SECRET}\nDOC_KEY=\n`);
+    fs.writeFileSync(p(`src/${SHORT_SECRET}.ts`), "process.env.DOC_KEY;\n");
+    const s = await connect();
+    const list = await s.call("list_env");
+    expect(list.isError).toBe(false);
+    const doc = (list.json as { keys: Array<{ key: string; description: string; type: string }> }).keys.find((k) => k.key === "DOC_KEY")!;
+    expect(doc.description).toBe(`Mirrors ${SENTINEL} for docs`);
+    expect(doc.type).toBe(SHORT_SECRET); // a custom type name that equals a secret: shown as written
+    const d = await s.call("describe_env", { key: "DOC_KEY" });
+    expect(d.isError).toBe(false);
+    expect((d.json as { usedIn: string[] }).usedIn).toEqual([`src/${SHORT_SECRET}.ts`]);
+  });
+
+  it("a value-derived field is still filtered: a NON-sensitive value holding a secret is redacted, and the final gate still rejects", async () => {
+    fs.writeFileSync(p(".env.schema"), `${SCHEMA}\n# A public URL\n# @sensitive=false\nPUBLIC_URL=\n`);
+    fs.appendFileSync(p(".env"), `PUBLIC_URL=https://example.test/${SENTINEL}\n`);
+    const s = await connect();
+    const out = (await s.call("list_env")).json as { keys: Array<{ key: string; masked: { full?: string } }> };
+    expect(out.keys.find((k) => k.key === "PUBLIC_URL")!.masked.full).toBe("https://example.test/[redacted]");
+    expectTranscriptBlind(s);
+    const g = await connect({ core: { submitAiChange: () => ({ status: "applied", id: SENTINEL }) } });
+    expect(await g.call("propose_schema_change", { change: { kind: "remove", key: "PORT" } })).toMatchObject({ isError: true, text: MCP_TEXT.UNSAFE_OUTPUT });
+  });
+
+  it("the Verbatim marker is positional: a value-derived string equal to a schema description is still checked", () => {
+    const guard = makeSecretGuard([SENTINEL], []);
+    expect(toModelSafe({ d: new Verbatim(`x ${SENTINEL}`) }, guard)).toEqual({ d: `x ${SENTINEL}` });
+    expect(() => toModelSafe({ d: new Verbatim(`x ${SENTINEL}`), full: `x ${SENTINEL}` }, guard)).toThrow(UnsafeOutputError);
   });
 });
 

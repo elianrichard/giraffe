@@ -25,9 +25,9 @@ import { readChangeLog, SchemaChangeError, submitAiChange, type SchemaChange, ty
 import { collectSecrets, isWithheldName, label, listEnvWithNotes, type EnvEntry } from "../core/status.js";
 import { isUnsafeText } from "../core/text-safety.js";
 import type { RequestStore, UiDeps, UiHandle } from "../ui/server.js";
-import { makeSecretGuard, toModelSafe, UnsafeOutputError, type SecretGuard } from "./safe.js";
+import { makeSecretGuard, toModelSafe, UnsafeOutputError, Verbatim, type SecretGuard } from "./safe.js";
 
-export { CHECK_MIN_CODE_POINTS, makeSecretGuard, toModelSafe, UnsafeOutputError, type SecretGuard } from "./safe.js";
+export { CHECK_MIN_CODE_POINTS, makeSecretGuard, toModelSafe, UnsafeOutputError, Verbatim, type SecretGuard } from "./safe.js";
 
 export const TOOL_NAMES = ["list_env", "describe_env", "check_env", "propose_schema_change", "request_value", "await_value"] as const;
 type ToolName = (typeof TOOL_NAMES)[number];
@@ -238,7 +238,14 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     return makeSecretGuard(collectSecrets(project), [...names, ...extraNames]);
   };
 
+  /** Text that may carry value-file or lower-layer content: redacted, then checked by toModelSafe. */
   const text = (s: string, guard: SecretGuard) => (isUnsafeText(s) ? MCP_TEXT.WITHHELD_TEXT : guard.redact(s));
+  /**
+   * Text read verbatim from .env.schema or a code-scan path (ruling on concern 1): never redacted or checked, since the AI
+   * can write and read it anyway and redaction would be a guessing oracle. Unprintable text is still replaced (that
+   * does not depend on any secret).
+   */
+  const schemaText = (s: string): Verbatim | string => (isUnsafeText(s) ? MCP_TEXT.WITHHELD_TEXT : new Verbatim(s));
 
   /** One entry, field by field. A sensitive entry never carries a full value or a validity verdict. */
   const entryOut = (e: EnvEntry, guard: SecretGuard) => {
@@ -257,8 +264,9 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     }
     return {
       key: e.key,
-      description: text(e.description, guard),
-      ...(e.type !== undefined ? { type: text(e.type, guard) } : {}),
+      // EnvEntry.description and .type come only from .env.schema items (an undeclared entry has "" and no type)
+      description: e.undeclared ? text(e.description, guard) : schemaText(e.description),
+      ...(e.type !== undefined ? { type: e.undeclared ? text(e.type, guard) : schemaText(e.type) } : {}),
       sensitive: e.sensitive,
       required: e.required,
       managed: e.managed,
@@ -343,7 +351,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     const { scanCodeForKeys } = await import("../core/scan.js");
     const files = scanCodeForKeys(project.root).get(entry.key) ?? [];
     const shown = files.filter((f) => !isUnsafeText(f)).slice(0, MAX_USED_IN);
-    return { guard, result: { ...entryOut(entry, guard), usedIn: shown.map((f) => guard.redact(f)), usedInFiles: files.length } };
+    return { guard, result: { ...entryOut(entry, guard), usedIn: shown.map((f) => schemaText(f)), usedInFiles: files.length } };
   };
 
   const checkEnvTool = async () => {
@@ -381,7 +389,8 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
         dockerMisreadSecretCount: r.secretParserWarnings,
         unknownDecorators: texts(r.unknownDecorators),
         hiddenUnknownDecorators: r.hiddenUnknownDecorators,
-        headerDecoratorIssues: texts(r.headerDecoratorIssues),
+        headerDecoratorIssues: r.headerDecoratorIssues.map(schemaText), // decorator names from the schema header only
+        // unknownDecorators stays filtered: it mixes schema items with value-file decorator names
         exportLines: texts(r.exportLines),
         gitignoreWarnings: texts(gitignore),
         exampleOutOfDate: r.exampleOutOfDate,
