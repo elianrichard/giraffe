@@ -26,13 +26,25 @@ export interface SecureRead {
   ino: number;
 }
 
+/**
+ * TEST SEAM ONLY (Task 14 fix round 3): lets tests run the swap races deterministically at each step of the read.
+ * Production code never sets these; every hook defaults to absent.
+ */
+export const secureReadHooks: {
+  beforeOpen?: (path: string) => void;
+  afterOpen?: (path: string) => void;
+  afterRead?: (path: string) => void;
+  afterCheck?: (path: string) => void;
+} = {};
+
 const NOFOLLOW = fs.constants.O_NOFOLLOW as number | undefined;
 const NONBLOCK = (fs.constants.O_NONBLOCK as number | undefined) ?? 0;
 
-/** Identity check for an already-opened fd: regular, one link. */
-function checkFd(fd: number): fs.Stats {
+/** Identity check for an already-opened fd: regular, one link (and, the second time, still the same inode). */
+function checkFd(fd: number, same?: fs.Stats): fs.Stats {
   const st = fs.fstatSync(fd);
   if (!st.isFile() || st.nlink !== 1) throw new LinkedFileError();
+  if (same && (same.dev !== st.dev || same.ino !== st.ino)) throw new LinkedFileError();
   return st;
 }
 
@@ -44,6 +56,7 @@ function checkFd(fd: number): fs.Stats {
 export function readRegularNoFollow(path: string): SecureRead {
   let fd: number;
   let before: fs.Stats | undefined;
+  secureReadHooks.beforeOpen?.(path);
   if (NOFOLLOW !== undefined) {
     try {
       fd = fs.openSync(path, fs.constants.O_RDONLY | NOFOLLOW | NONBLOCK);
@@ -57,9 +70,22 @@ export function readRegularNoFollow(path: string): SecureRead {
     fd = fs.openSync(path, fs.constants.O_RDONLY);
   }
   try {
+    secureReadHooks.afterOpen?.(path);
     const st = checkFd(fd);
     if (before && (before.dev !== st.dev || before.ino !== st.ino)) throw new LinkedFileError();
-    return { bytes: fs.readFileSync(fd), dev: st.dev, ino: st.ino };
+    const bytes = fs.readFileSync(fd);
+    secureReadHooks.afterRead?.(path);
+    // Task 14 fix round 3: nlink at the first fstat says nothing about the NAME that was opened. A hard link to a value
+    // file renamed over the name before the open, then a regular file renamed over it after, leaves the opened inode
+    // at nlink 1. So, AFTER the read: the fd must still be a single-link regular file, and the NAME must now be that
+    // same inode (lstat: regular, one link, same dev/ino). If the fd was a value file's inode, then either the name
+    // points elsewhere now (inode mismatch) or the inode still has 2 names; only renaming or unlinking the value file
+    // itself defeats this, which is an operation on the value file and outside the threat model.
+    checkFd(fd, st);
+    assertSameFile(path, { dev: st.dev, ino: st.ino });
+    const out = { bytes, dev: st.dev, ino: st.ino };
+    secureReadHooks.afterCheck?.(path);
+    return out;
   } finally {
     fs.closeSync(fd);
   }

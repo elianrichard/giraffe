@@ -40,6 +40,7 @@ import {
   type EditResult,
 } from "./line-editor.js";
 import { valueShape } from "./parse-compare.js";
+import { assertSameFile } from "./secure-read.js";
 import { projectAtRoot, readSchemaFile, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
 import { BUILTIN_TYPES, NO_SENSITIVE_TYPES, parseSchema, readSchemaDefaults, schemaHeaderIsModelled, stripBom, typeNameOf, type SchemaItem } from "./schema.js";
 import { isWithheldName, listEnvWithNotes, readValues, valueLayerReport } from "./status.js";
@@ -1197,6 +1198,14 @@ function removeQuietly(...paths: string[]): void {
  */
 function apply(project: Project, dir: string, id: string, actor: "ai" | "user", c: SchemaChange, schema: { path: string; id: FileIdentity }, before: Uint8Array, plan: Plan): void {
   const schemaPath = schema.path;
+  // Task 14 fix round 3: `before` came from the one secure read (name == fd, verified after the read). Re-verify that
+  // the schema at the name is still that file BEFORE anything is created under .giraffe/snapshots, so bytes read from a
+  // wrong file can never become a readable snapshot.
+  try {
+    assertSameFile(schemaPath, schema.id);
+  } catch {
+    return fail("CONCURRENT");
+  }
   const snaps = snapshotPaths(dir, id);
   try {
     atomicCreateFile(snaps.before, before, 0o600);
