@@ -45,9 +45,11 @@ describe("readHidden escape parsing (CSI only)", () => {
     expect((await run(["abc\x1b[1\x03"])).result).toEqual({ status: "cancelled" }); // mid-CSI too
   });
 
-  it("ESC then CR ends the line (never swallowed)", async () => {
-    expect((await run(["abc\x1b\r"])).result).toEqual({ status: "value", value: "abc" });
-    expect((await run(["abc\x1b[\r"])).result).toEqual({ status: "value", value: "abc" });
+  // fix round 4: the cut-short escape is refused (was: dropped, value "abc"). The result still arrives, so the CR is
+  // never swallowed (a swallowed CR would never end the line and the test would time out).
+  it("ESC then CR ends the line (never swallowed) and the cut-short escape is refused", async () => {
+    expect((await run(["abc\x1b\r"])).result).toEqual({ status: "control" });
+    expect((await run(["abc\x1b[\r"])).result).toEqual({ status: "control" });
   });
 
   it("SS3 (ESC O P, F1) and Meta (ESC x, Alt-x) are refused, never dropped or kept", async () => {

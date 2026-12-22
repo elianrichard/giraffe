@@ -16,7 +16,7 @@ main, chunks, delay = sys.argv[1], sys.argv[2:-1], float(sys.argv[-1])
 pid, fd = pty.fork()
 if pid == 0:
     os.execvp("bash", ["bash", "--norc", "--noprofile", "-c",
-        'node "$0" set API_KEY; echo "EXIT=$?"; read -t 1 X; echo "SHELL_GOT=[$X]"', main])
+        'node "$0" set API_KEY; echo "EXIT=$?"; stty -a; read -t 1 X; echo "SHELL_GOT=[$X]"', main])
 out = b""
 def pump(t):
     global out
@@ -70,6 +70,12 @@ describe.skipIf(!hasPython)("giraffe set in a real pty", () => {
     fs.writeFileSync(path.join(proj, ".env"), "API_KEY=old\n", { mode: 0o600 });
   };
   const env = () => fs.readFileSync(path.join(proj, ".env"), "utf8");
+  /** After exit the terminal is back in cooked mode with echo (the driver runs `stty -a` right after the command). */
+  const expectSaneTty = (out: string) => {
+    expect(out).toMatch(/(^|\s)icanon(\s|$)/m);
+    expect(out).toMatch(/(^|\s)echo(\s|$)/m);
+    expect(out).not.toMatch(/(^|\s)-(icanon|echo|isig)(\s|$)/m);
+  };
 
   it("a one-line value is saved", () => {
     fresh();
@@ -111,11 +117,15 @@ describe.skipIf(!hasPython)("giraffe set in a real pty", () => {
     fs.rmSync(proj, { recursive: true, force: true });
   }, 30_000);
 
-  it("ESC then CR ends the line (the CR is not swallowed)", () => {
+  // fix round 4: ESC then CR is refused (the ESC was typed; dropping it would save a different value). The command
+  // still ends (the CR is not swallowed: a swallowed CR would hang until the driver's deadline).
+  it("ESC then CR is refused (the CR still ends the line); nothing saved", () => {
     fresh();
     const out = drive(["abc\\x1b\\r"]);
-    expect(out).toContain("EXIT=0");
-    expect(env()).toBe("API_KEY=abc\n");
+    expect(out).toContain("EXIT=1");
+    expect(out).toContain("control character");
+    expect(env()).toBe("API_KEY=old\n");
+    expectSaneTty(out);
     fs.rmSync(proj, { recursive: true, force: true });
   }, 30_000);
 
@@ -214,6 +224,65 @@ describe.skipIf(!hasPython)("giraffe set in a real pty", () => {
       fs.rmSync(proj, { recursive: true, force: true });
     }, 30_000);
   }
+
+  // fix round 4 (I1' leftover): an escape cut short inside a paste is refused, never dropped
+  for (const [name, chunks] of [
+    ["ESC then LF inside a paste", ["\\x1b[200~PTYSECRETabc\\x1b\\n\\x1b[201~"]],
+    ["partial CSI then LF inside a paste", ["\\x1b[200~PTYSECRETabc\\x1b[1\\n\\x1b[201~"]],
+    ["ESC then CR inside a paste", ["\\x1b[200~PTYSECRETabc\\x1b\\r\\x1b[201~"]],
+    ["ESC then 201~", ["\\x1b[200~PTYSECRETabc\\x1b\\x1b[201~\\r"]],
+    ["partial CSI then 201~", ["\\x1b[200~PTYSECRETabc\\x1b[1\\x1b[201~\\r"]],
+    ["ESC at the end of a write, 201~ in the next", ["\\x1b[200~PTYSECRETabc\\x1b", "@0.2", "\\x1b[201~\\r"]],
+    ["ESC then Backspace outside a paste", ["PTYSECRETabcd\\x1b\\x7f\\r"]],
+  ] as const) {
+    it(`${name}: refused with the control-character copy; nothing saved; terminal restored`, () => {
+      fresh();
+      const out = drive([...chunks]);
+      expect(out).toContain("EXIT=1");
+      expect(out).toContain("control character");
+      expect(out).toContain("SHELL_GOT=[]");
+      expect(out).not.toContain("PTYSECRET");
+      expect(env()).toBe("API_KEY=old\n");
+      expectSaneTty(out);
+      fs.rmSync(proj, { recursive: true, force: true });
+    }, 30_000);
+  }
+
+  // fix round 4: a leading U+FEFF (BOM) is kept. It is an invisible character, so the quoting warning asks first;
+  // "y" saves it exactly (byte-compared), anything else saves nothing. Never saved without it.
+  const bomEnv = Buffer.from("API_KEY='\ufeffPTYbom'\n", "utf8");
+  for (const [name, chunk] of [
+    ["typed", "\\xef\\xbb\\xbfPTYbom\\r"],
+    ["pasted", "\\x1b[200~\\xef\\xbb\\xbfPTYbom\\x1b[201~\\r"],
+  ] as const) {
+    it(`a leading BOM (${name}) is kept: y saves it byte-exact`, () => {
+      fresh();
+      const out = drive([chunk, SCHEMA_WAIT, "y\\r"]);
+      expect(out).toContain("Save anyway?");
+      expect(out).toContain("EXIT=0");
+      expect(fs.readFileSync(path.join(proj, ".env"))).toEqual(bomEnv);
+      expectSaneTty(out);
+      fs.rmSync(proj, { recursive: true, force: true });
+    }, 30_000);
+  }
+
+  it("a leading BOM split over two writes (EF BB | BF ...) is kept", () => {
+    fresh();
+    const out = drive(["\\xef\\xbb", "@0.1", "\\xbfPTYbom\\r", SCHEMA_WAIT, "y\\r"]);
+    expect(out).toContain("EXIT=0");
+    expect(fs.readFileSync(path.join(proj, ".env"))).toEqual(bomEnv);
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+
+  it("a leading BOM, answer N: nothing saved", () => {
+    fresh();
+    const out = drive(["\\xef\\xbb\\xbfPTYbom\\r", SCHEMA_WAIT, "n\\r"]);
+    expect(out).toContain("Not saved.");
+    expect(out).toContain("EXIT=1");
+    expect(env()).toBe("API_KEY=old\n");
+    expectSaneTty(out);
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
 
   it("valid UTF-8 is kept exactly", () => {
     fresh();

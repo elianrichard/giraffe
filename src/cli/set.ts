@@ -73,7 +73,9 @@ const isC1OrDel = (ch: string) => ch >= "\x7f" && ch <= "\x9f";
  *    most MAX_ESCAPE long) is parsed. `200~` opens a bracketed paste and, inside it, `201~` closes it. EVERY other escape
  *    is `control`: arrow keys, Delete, Home/End (the cursor cannot be moved, so the value would not be what it looks
  *    like), SS3 (`ESC O`), Alt-x, a stray `201~`, any escape inside a paste. A control byte arriving inside an escape
- *    (Ctrl-C, CR, ...) ends the escape and is then handled as itself: never swallowed.
+ *    (Ctrl-C, CR, ESC, ...) cuts the escape short, which is `control` (the escape is never dropped), and the byte is
+ *    then handled as itself: never swallowed. An escape still open when the read finishes is `control` too.
+ *  - A leading U+FEFF (BOM) is kept like any other character (the decoder never strips it).
  *  - Typed (outside a paste): Backspace deletes, Ctrl-U clears, Ctrl-D cancels on an empty line (else ends it).
  *    Inside a paste nothing is editing: CR/LF end the line, and every other C0 byte, DEL and C1 is `control`.
  *    Ctrl-C cancels everywhere, also during the drain. Any other control character, TAB included, is `control`.
@@ -102,7 +104,8 @@ export function readHidden(
     let incomplete = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
-    let decoder = new TextDecoder("utf-8", { fatal: true });
+    // ignoreBOM: true keeps a leading U+FEFF (the default strips it at the start of the stream: a different value)
+    let decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
     const restore = () => {
       try {
         input.setRawMode(false);
@@ -144,6 +147,7 @@ export function readHidden(
       } catch {
         control = true;
       }
+      if (escape !== null) control = true; // an escape still open at the end (ESC or a partial CSI): never dropped
       try {
         input.setRawMode(false);
       } finally {
@@ -167,7 +171,10 @@ export function readHidden(
     /** One character inside an escape. Returns true when it was consumed by the escape. */
     const escapeByte = (ch: string): boolean => {
       if (isC0(ch)) {
-        escape = null; // aborted: the control byte is handled as itself
+        // cut short (a lone ESC, a partial CSI, then a control byte or another ESC): refused, never dropped. The control
+        // byte is then handled as itself (CR still ends the line, Ctrl-C still cancels, ESC starts a new escape).
+        control = true;
+        escape = null;
         return false;
       }
       if (escape === "") {
@@ -217,7 +224,7 @@ export function readHidden(
         // invalid UTF-8: refused, never replaced. The rest is still read (leniently: the value is already refused) so
         // Enter, Ctrl-C and the drain keep working.
         control = true;
-        decoder = new TextDecoder("utf-8", { fatal: false });
+        decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
         return decoder.decode(chunk, { stream: true });
       }
     };
