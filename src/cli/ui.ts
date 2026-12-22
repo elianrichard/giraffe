@@ -1,4 +1,5 @@
 import { NoSchemaError, findProject, type Project } from '../core/project.js';
+import * as copy from '../ui/copy.js';
 import { startUi, type UiDeps, type UiHandle } from '../ui/server.js';
 import type { Command, Io } from './index.js';
 
@@ -46,9 +47,21 @@ export async function runUiCommand(cwd: string, args: string[], io: Io, deps: Ui
   const stop = () => void handle.close();
   deps.onSignal('SIGINT', stop);
   deps.onSignal('SIGTERM', stop);
-  handle.open();
+  const opened = handle.open();
   const url = handle.printableUrl();
-  io.out(url === null ? 'giraffe ui is running. Check your browser.' : `giraffe ui is running. If your browser did not open, visit:\n${url}`);
+  if (!opened) {
+    io.err(copy.LAUNCH_FAILED);
+    if (url === null) {
+      // no terminal to print the URL on: nobody can reach this server, so stop it
+      deps.offSignal('SIGINT', stop);
+      deps.offSignal('SIGTERM', stop);
+      await handle.close();
+      return 1;
+    }
+    io.out(`giraffe ui is running. Visit:\n${url}`);
+  } else {
+    io.out(url === null ? 'giraffe ui is running. Check your browser.' : `giraffe ui is running. If your browser did not open, visit:\n${url}`);
+  }
   await finished;
   deps.offSignal('SIGINT', stop);
   deps.offSignal('SIGTERM', stop);

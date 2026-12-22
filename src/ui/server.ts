@@ -37,8 +37,12 @@ import { API_ROUTES } from "./routes/index.js";
 import { field, type Reply, type Route } from "./routes/types.js";
 
 export interface UiHandle {
-  /** Opens the browser via the opener with a FRESH launch code (the previous one stops working). Returns nothing. */
-  open(requestId?: string): void;
+  /**
+   * Opens the browser via the opener with a FRESH launch code (the previous one stops working). Returns false when
+   * nothing was handed to the opener: the launch page could not be made safely (e.g. the per-user parent directory is
+   * not ours), or the server is closed. true does not mean a browser actually opened.
+   */
+  open(requestId?: string): boolean;
   /** The tokenized URL, only when stdout is a TTY at call time; otherwise null. Mints a code if none is live. */
   printableUrl(): string | null;
   /** Closes the server and every connection, clears timers and removes the launch page. Idempotent. */
@@ -503,8 +507,8 @@ export async function startUi(project: Project, deps: UiDeps = {}): Promise<UiHa
   };
 
   return {
-    open(requestId?: string): void {
-      if (closing) return;
+    open(requestId?: string): boolean {
+      if (closing) return false;
       lastActivity = now();
       dropLaunchPage();
       const url = urlFor(mintLaunchCode(), requestId);
@@ -513,7 +517,7 @@ export async function startUi(project: Project, deps: UiDeps = {}): Promise<UiHa
         file = writeLaunchFile(url, root, deps.launchDir);
       } catch {
         launch = null; // never delivered: nobody may use it
-        return;
+        return false;
       }
       launchPage = { file, expiresAt: now() + LAUNCH_CODE_TTL_MS };
       try {
@@ -521,6 +525,7 @@ export async function startUi(project: Project, deps: UiDeps = {}): Promise<UiHa
       } catch {
         // swallow: an opener failure must not surface
       }
+      return true;
     },
     printableUrl(): string | null {
       if (closing || !isTTY()) return null;

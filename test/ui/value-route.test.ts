@@ -4,7 +4,7 @@ import { RequestStore } from "../../src/ui/requests.js";
 import * as copy from "../../src/ui/copy.js";
 
 vi.mock("../../src/core/value-write.js", () => ({
-  writeValue: () => ({ status: "saved", durable: true, misreadBy: [], file: ".env", created: false, warnings: [], effective: false }),
+  writeValue: () => ({ status: "saved", durable: true, misreadBy: [], file: ".env", created: false, effective: false }),
 }));
 
 describe("value route: saved but not effective", () => {

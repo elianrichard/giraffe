@@ -36,7 +36,10 @@ deadline = time.time() + 10
 while b"input hidden" not in out and time.time() < deadline:
     if not pump(0.1): break
 for c in chunks:
-    os.write(fd, c.encode().decode("unicode_escape").encode())
+    if c.startswith("@"):
+        pump(float(c[1:]))
+        continue
+    os.write(fd, c.encode().decode("unicode_escape").encode("latin-1"))
     pump(delay)
 while pump(0.2):
     if b"SHELL_GOT=" in out and out.rstrip().endswith(b"]"): break
@@ -91,6 +94,55 @@ describe.skipIf(!hasPython)("giraffe set in a real pty", () => {
   it("a second chunk arriving after Enter is drained, refused, and never read by the shell", () => {
     fresh();
     const out = drive(["part1-secret\\n", "part2-secret-LEAK\\n"], 0.02);
+    expect(out).toContain("EXIT=1");
+    expect(out).toContain("SHELL_GOT=[]");
+    expect(out).not.toContain("LEAK");
+    expect(env()).toBe("API_KEY=old\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+
+  // fix round 2 (I1'): the escape parser never swallows a control byte and refuses non-CSI escapes
+  it("ESC then Ctrl-C cancels (exit 130); the old value is kept; later typing saves nothing", () => {
+    fresh();
+    const out = drive(["PTYSECRETabc\\x1b\\x03", "@0.4", "FINAL\\n"]);
+    expect(out).toContain("EXIT=130");
+    expect(out).not.toContain("Saved API_KEY.");
+    expect(env()).toBe("API_KEY=old\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+
+  it("ESC then CR ends the line (the CR is not swallowed)", () => {
+    fresh();
+    const out = drive(["abc\\x1b\\r"]);
+    expect(out).toContain("EXIT=0");
+    expect(env()).toBe("API_KEY=abc\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+
+  it("SS3 (F1) and Alt-x are refused; nothing saved", () => {
+    for (const chunk of ["ab\\x1bOPcd\\r", "ab\\x1bxcd\\r"]) {
+      fresh();
+      const out = drive([chunk]);
+      expect(out).toContain("EXIT=1");
+      expect(out).toContain("control character");
+      expect(env()).toBe("API_KEY=old\n");
+      fs.rmSync(proj, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("an unterminated bracketed paste is refused; nothing saved", () => {
+    fresh();
+    const out = drive(["\\x1b[200~unterminated-secret\\r"]);
+    expect(out).toContain("EXIT=1");
+    expect(out).toContain("paste did not finish");
+    expect(out).not.toContain("unterminated-secret");
+    expect(env()).toBe("API_KEY=old\n");
+    fs.rmSync(proj, { recursive: true, force: true });
+  }, 30_000);
+
+  it("a multi-line paste split over more than 150 ms (201~ late) is refused; the tail never reaches the shell", () => {
+    fresh();
+    const out = drive(["\\x1b[200~line1-secret\\n", "@0.4", "line2-LEAK\\x1b[201~"]);
     expect(out).toContain("EXIT=1");
     expect(out).toContain("SHELL_GOT=[]");
     expect(out).not.toContain("LEAK");

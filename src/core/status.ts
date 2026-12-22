@@ -190,6 +190,8 @@ interface Effective {
   failed: Failed[];
   notes: string[];
   schema: Layer | undefined;
+  /** The current environment, when the schema names one and it could be determined. */
+  env?: string;
 }
 
 const BASE_NAMES: ReadonlySet<string> = new Set([SCHEMA_NAME, ".env", ".env.local"]);
@@ -227,6 +229,7 @@ function effectiveLayers(project: Project, schemaBytes?: Uint8Array): Effective 
     if (l) layers.push(l);
   }
 
+  let envOf: string | undefined;
   if (schema?.currentEnv !== undefined) {
     let env: string | undefined;
     if (schema.currentEnv !== null) {
@@ -236,6 +239,7 @@ function effectiveLayers(project: Project, schemaBytes?: Uint8Array): Effective 
     if (env === undefined) {
       notes.push("The current environment could not be determined, so environment-specific files (.env.<env>, .env.<env>.local) were not applied.");
     } else {
+      envOf = env;
       for (const name of [`.env.${env}`, `.env.${env}.local`]) {
         if (!present.has(name) || layers.some((l) => l.name === name)) continue;
         const l = tryRead(name);
@@ -243,7 +247,7 @@ function effectiveLayers(project: Project, schemaBytes?: Uint8Array): Effective 
       }
     }
   }
-  return { layers, failed, notes, schema };
+  return { layers, failed, notes, schema, ...(envOf !== undefined ? { env: envOf } : {}) };
 }
 
 /** The winning cell per key across the layers, later overriding earlier. */
@@ -391,6 +395,28 @@ export function valueLayerReport(project: Project): { applied: string[]; failed:
     applied: eff.layers.map((l) => l.name).filter((n) => n !== SCHEMA_NAME),
     failed: eff.failed.map((f) => f.name),
   };
+}
+
+/**
+ * Value files whose NAME differs from a load-order name only by letter case, or does not start with exactly `.env`:
+ * `.ENV.LOCAL`, `.env.LOCAL`, `.env.Development` (current env `development`), `.env.development.Local`, `.ENV.production`.
+ * On a case-insensitive volume varlock may load such a file in place of the canonical one, while giraffe (exact names)
+ * neither applies nor writes it, so a value write or reveal would disagree with what the app gets: callers fail closed.
+ * Ordinary files of another environment (`.env.production` while the current one is `development`), `.env.bak` and the
+ * canonical names are NOT listed. May throw when the schema cannot be read (the caller refuses).
+ */
+export function caseVariantValueFiles(project: Project): string[] {
+  const env = effectiveLayers(project).env;
+  return project.valueFiles.filter((name) => {
+    if (!name.startsWith(".env")) return true; // `.ENV`, `.Env.local`, ...
+    const rest = name.slice(4); // "" or ".<something>"
+    if (/\.local$/i.test(rest) && !rest.endsWith(".local")) return true; // `.env.LOCAL`, `.env.x.Local`
+    if (env !== undefined) {
+      const mid = rest.replace(/\.local$/, "").slice(1);
+      if (mid !== env && mid.toLowerCase() === env.toLowerCase()) return true; // `.env.Development`
+    }
+    return false;
+  });
 }
 
 /**

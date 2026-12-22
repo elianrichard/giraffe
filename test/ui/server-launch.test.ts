@@ -26,9 +26,9 @@ describe("launch code out of argv", () => {
     expect(modeOf(file)).toBe(0o600);
     expect(modeOf(dir)).toBe(0o700);
     expect(fs.lstatSync(dir).isDirectory()).toBe(true);
-    // a FIXED parent (one deny path for Task 15): <tmpdir>/giraffe-launch, 0700, owned by us, not a link
+    // a FIXED per-user parent (one deny path for Task 15): <tmpdir>/giraffe-launch-<uid>, 0700, owned by us, not a link
     const parent = path.dirname(dir);
-    expect(parent).toBe(path.join(fs.realpathSync(os.tmpdir()), "giraffe-launch"));
+    expect(parent).toBe(path.join(fs.realpathSync(os.tmpdir()), `giraffe-launch-${process.getuid!()}`));
     expect(fs.lstatSync(parent).isDirectory()).toBe(true);
     expect(modeOf(parent)).toBe(0o700);
     expect(fs.lstatSync(parent).uid).toBe(process.getuid!());
@@ -110,26 +110,49 @@ describe("launch code out of argv", () => {
   });
 });
 
+const PARENT = `giraffe-launch-${process.getuid!()}`;
+
 describe("fixed launch parent directory", () => {
+  it("open() reports failure (false) when the parent cannot be made safe, true when the page was handed over", async () => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-base-")));
+    try {
+      fs.writeFileSync(path.join(base, PARENT), "not a directory");
+      const seen: string[] = [];
+      const h = await startUi(DUMMY_PROJECT, { opener: (u) => void seen.push(u), launchDir: base, schedule: () => () => {} });
+      handles.push(h);
+      expect(h.open()).toBe(false);
+      expect(seen).toEqual([]);
+      fs.rmSync(path.join(base, PARENT));
+      expect(h.open()).toBe(true);
+      expect(seen).toHaveLength(1);
+      // another user's name is not ours: a different uid's parent is never touched
+      expect(fs.readdirSync(base)).toEqual([PARENT]);
+      await h.close();
+      expect(h.open()).toBe(false); // closed: nothing opened
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it("refuses a parent that is a symlink or not 0700 (opener not called)", async () => {
     const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-base-")));
     try {
       const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-elsewhere-"));
-      fs.symlinkSync(elsewhere, path.join(base, "giraffe-launch"));
+      fs.symlinkSync(elsewhere, path.join(base, PARENT));
       const seen: string[] = [];
       const h = await startUi(DUMMY_PROJECT, { opener: (u) => void seen.push(u), launchDir: base, schedule: () => () => {} });
       handles.push(h);
       h.open();
       expect(seen).toEqual([]);
       expect(fs.readdirSync(elsewhere)).toEqual([]);
-      fs.rmSync(path.join(base, "giraffe-launch"));
+      fs.rmSync(path.join(base, PARENT));
       fs.rmSync(elsewhere, { recursive: true });
-      fs.mkdirSync(path.join(base, "giraffe-launch"), { mode: 0o755 });
-      fs.chmodSync(path.join(base, "giraffe-launch"), 0o755);
+      fs.mkdirSync(path.join(base, PARENT), { mode: 0o755 });
+      fs.chmodSync(path.join(base, PARENT), 0o755);
       h.open();
       // ours, a plain directory: it is tightened to 0700 and used
       expect(seen).toHaveLength(1);
-      expect(modeOf(path.join(base, "giraffe-launch"))).toBe(0o700);
+      expect(modeOf(path.join(base, PARENT))).toBe(0o700);
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }

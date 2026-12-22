@@ -881,17 +881,19 @@ const EMPTY_LOCK_GRACE_MS = 2_000;
  * Whether a lock left by someone else may be taken over. `mtimeMs` is the lock file's modification time.
  *  - empty: a holder between create and write; stale only once older than ~2 s by mtime;
  *  - unparseable: stale once older than the stale limit by mtime (never removed at once);
+ *  - empty or unparseable with an mtime more than a few seconds in the FUTURE: it would never age (permanent BUSY): stale;
  *  - a timestamp more than a few seconds in the FUTURE is corrupt (it would never age): stale;
  *  - otherwise stale when older than 30 s or when its process is gone.
  */
 function lockIsStale(content: string, mtimeMs: number): boolean {
   const now = Date.now();
   const trimmed = content.trim();
-  if (trimmed === "") return now - mtimeMs > EMPTY_LOCK_GRACE_MS;
+  const futureMtime = mtimeMs > now + LOCK_FUTURE_SKEW_MS;
+  if (trimmed === "") return futureMtime || now - mtimeMs > EMPTY_LOCK_GRACE_MS;
   const [pidText, atText] = trimmed.split(" ");
   const pid = Number(pidText);
   const at = Number(atText);
-  if (!Number.isFinite(at) || !Number.isSafeInteger(pid) || pid <= 0) return now - mtimeMs > LOCK_STALE_MS;
+  if (!Number.isFinite(at) || !Number.isSafeInteger(pid) || pid <= 0) return futureMtime || now - mtimeMs > LOCK_STALE_MS;
   if (at > now + LOCK_FUTURE_SKEW_MS) return true;
   if (now - at > LOCK_STALE_MS) return true;
   try {

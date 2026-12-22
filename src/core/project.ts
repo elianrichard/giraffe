@@ -4,7 +4,7 @@
 // names one of them, and the file it resolves to (realpath) lies inside the project root. Callers
 // must use the RETURNED real path for every read and write, never the name they asked for.
 
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
@@ -18,7 +18,7 @@ export const VALUE_FILE_LOAD_ORDER = [".env", ".env.local", ".env.[env]", ".env.
 
 const SCHEMA_NAME = ".env.schema";
 const NOT_VALUE_FILES: ReadonlySet<string> = new Set([SCHEMA_NAME, ".env.example"]); // compared lowercased (case-insensitive filesystems)
-const GIT_TIMEOUT_MS = 5000;
+export const GIT_TIMEOUT_MS = 5000;
 
 export interface Project {
   /** Real path of the directory holding .env.schema. */
@@ -186,19 +186,30 @@ export function resolveAllowedPath(project: Project, requested: string): string 
 /**
  * THE rule for writing (or revealing through) value files: a value file that is a symbolic link is never written or read
  * for a value, even when it points inside the project (a planted `.env.local -> notes.txt` would otherwise receive the
- * user's secret). Returns the names of every listed value file whose directory entry is a link (or is no longer a
- * regular file). Callers refuse ALL value writes and reveals while this is non-empty (fail closed). Never throws:
- * an entry that cannot be lstat-ed is reported.
+ * user's secret). Returns the names of every `.env*` directory entry (the same case-insensitive filter as
+ * refusedValueFileNames, so dangling links, links to directories and links leaving the project count too) that is a
+ * link, plus any listed value file that is no longer a regular file. Callers refuse ALL value writes and reveals while
+ * this is non-empty (fail closed). Never throws: an entry that cannot be lstat-ed, or a root that cannot be listed, is
+ * reported.
  */
 export function symlinkedValueFiles(project: Project): string[] {
-  return project.valueFiles.filter((name) => {
+  const out = new Set<string>();
+  try {
+    for (const d of readdirSync(project.root, { withFileTypes: true })) {
+      if (isValueFileName(d.name) && d.isSymbolicLink()) out.add(d.name);
+    }
+  } catch {
+    out.add(".env");
+  }
+  for (const name of project.valueFiles) {
     try {
       const st = lstatSync(join(project.root, name));
-      return st.isSymbolicLink() || !st.isFile();
+      if (st.isSymbolicLink() || !st.isFile()) out.add(name);
     } catch {
-      return true;
+      out.add(name);
     }
-  });
+  }
+  return [...out].sort();
 }
 
 /**
@@ -260,44 +271,10 @@ export function resolveExamplePath(project: Project): string {
 }
 
 /** The environment for git: ours, minus variables that would point git at some other repository. */
-function gitEnv(): NodeJS.ProcessEnv {
+export function gitEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"]) delete env[k];
   return env;
-}
-
-/**
- * One warning per value file git does not ignore (it may hold secrets and could be committed).
- * Uses `git check-ignore` (exit 0 ignored, 1 not ignored). If git is missing, the root is not a repo,
- * or anything else goes wrong, returns a single "cannot verify" warning. Never throws.
- * `display` maps a file name to the text shown (check passes status's `label`, so env-specific names are never printed).
- */
-export function gitignoreWarnings(project: Project, display: (name: string) => string = (n) => n): string[] {
-  try {
-    const warnings: string[] = [];
-    for (const name of project.valueFiles) {
-      try {
-        execFileSync("git", ["-c", "core.fsmonitor=false", "check-ignore", "-q", "--", name], {
-          cwd: project.root,
-          timeout: GIT_TIMEOUT_MS,
-          stdio: "ignore",
-          env: gitEnv(),
-        });
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "ETIMEDOUT") {
-          return ["Cannot verify .gitignore coverage of the value files (git timed out)."];
-        }
-        if ((e as { status?: number }).status === 1) {
-          warnings.push(`${display(name)} is not ignored by git: it may hold secrets and could be committed.`);
-        } else {
-          return ["Cannot verify .gitignore coverage of the value files (git unavailable or not a git repository)."];
-        }
-      }
-    }
-    return warnings;
-  } catch {
-    return ["Cannot verify .gitignore coverage of the value files."];
-  }
 }
 
 /** At most this many value files are checked for .gitignore coverage per call (a project with more gets a note). */

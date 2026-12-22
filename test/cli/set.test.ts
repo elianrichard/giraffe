@@ -40,6 +40,11 @@ function term(answers: Array<string | null | HiddenInput>, isTTY = true): SetTer
       const a = answers.shift() ?? null;
       return a === null ? { status: "cancelled" } : typeof a === "string" ? { status: "value", value: a } : a;
     },
+    readLine: async (prompt): Promise<string | null> => {
+      prompts.push(prompt);
+      const a = answers.shift() ?? null;
+      return typeof a === "string" ? a : null;
+    },
   };
 }
 function io() {
@@ -67,7 +72,7 @@ describe("giraffe set", () => {
     expect(hook.writes).toBe(1);
   });
 
-  it("a value needing quotes asks for confirmation (hidden), saved only on yes", async () => {
+  it("a value needing quotes asks for confirmation (visible y/N), saved only on yes", async () => {
     let o = io();
     expect(await runSetCommand(dir, ["API_KEY"], o.io, term(["a b", "n"]))).toBe(1);
     expect(read(".env")).toBe("API_KEY=old\n");

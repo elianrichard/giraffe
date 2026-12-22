@@ -135,4 +135,22 @@ describe("minor 3: lock staleness", () => {
     plant("", 2_500);
     expect(tryRun()).toBeUndefined();
   });
+
+  // fix round 2 (a): an empty or garbage lock whose mtime is far in the FUTURE would never age: corrupt, taken over
+  it("an empty lock with an mtime far in the future is taken over (not permanent BUSY)", () => {
+    plant("", -3_600_000);
+    expect(tryRun()).toBeUndefined();
+  });
+
+  it("a garbage lock with an mtime far in the future is taken over", () => {
+    plant("garbage no numbers", -3_600_000);
+    expect(tryRun()).toBeUndefined();
+  });
+
+  it("empty and garbage locks with an mtime within the skew allowance still hold", () => {
+    plant("", -3_000);
+    expect(tryRun()).toBe("LOCKED");
+    plant("garbage no numbers", -3_000);
+    expect(tryRun()).toBe("LOCKED");
+  });
 });

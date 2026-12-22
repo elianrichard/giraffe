@@ -114,22 +114,19 @@ describe("writes", () => {
     expect(read(".env")).toBe("API_KEY=a\n");
   });
 
-  it("the first value with no value file creates .env (mode 0600) through resolveCreatablePath and warns when git does not ignore it", () => {
+  it("the first value with no value file creates .env (mode 0600) through resolveCreatablePath and names it for the caller's git check", () => {
     execFileSync("git", ["init", "-q"], { cwd: dir });
     const r = write("API_KEY", "abc");
-    expect(r).toMatchObject({ status: "saved", created: true, file: ".env" });
+    expect(r).toMatchObject({ status: "saved", created: true, createdName: ".env", file: ".env" });
     expect(read(".env")).toBe("API_KEY=abc\n");
     expect(fs.statSync(p(".env")).mode & 0o777).toBe(0o600);
-    if (r.status === "saved") expect(r.warnings).toEqual([".env is not ignored by git: it may hold secrets and could be committed."]);
-    fs.rmSync(p(".env"));
-    fs.writeFileSync(p(".gitignore"), ".env\n");
-    const r2 = write("API_KEY", "abc");
-    if (r2.status === "saved") expect(r2.warnings).toEqual([]);
+    // no git work inside writeValue (fix round 2): the callers check .gitignore after the lock
+    expect("warnings" in r).toBe(false);
   });
 
   it("refuses to create through a symlink or a directory named .env (nothing written)", () => {
     fs.symlinkSync(path.join(os.tmpdir(), "giraffe-nowhere-target"), p(".env"));
-    expect(refusal(write("API_KEY", "abc"))).toBe("UNREADABLE"); // a dangling .env link is refused (fail closed)
+    expect(refusal(write("API_KEY", "abc"))).toBe("SYMLINK_TARGET"); // a dangling .env link is refused (fail closed; round 2: the link copy)
     expect(fs.existsSync(path.join(os.tmpdir(), "giraffe-nowhere-target"))).toBe(false);
     fs.rmSync(p(".env"));
     fs.mkdirSync(p(".env"));
@@ -139,7 +136,7 @@ describe("writes", () => {
   it("a value needing quotes is not saved until acknowledged, then saved single-quoted", () => {
     fs.writeFileSync(p(".env"), "API_KEY=old\n", { mode: 0o600 });
     const r = write("API_KEY", "a b#c");
-    expect(r).toEqual({ status: "needs-ack", misreadBy: ["docker-run"] });
+    expect(r).toEqual({ status: "needs-ack", misreadBy: ["docker-run"], reason: "quoting" });
     expect(read(".env")).toBe("API_KEY=old\n");
     expect(write("API_KEY", "a b#c", { acknowledged: true })).toMatchObject({ status: "saved", misreadBy: ["docker-run"] });
     expect(read(".env")).toBe("API_KEY='a b#c'\n");
@@ -211,7 +208,7 @@ describe("refusals (nothing written)", () => {
     try {
       fs.writeFileSync(path.join(outside, "x"), "API_KEY=zzz\n");
       fs.symlinkSync(path.join(outside, "x"), p(".env.local"));
-      expect(refusal(write("API_KEY", "x"))).toBe("UNREADABLE");
+      expect(refusal(write("API_KEY", "x"))).toBe("SYMLINK_TARGET"); // round 2 (c): any .env* link gives the link copy
       expect(read(".env")).toBe("API_KEY=old\nPORT=1\n");
     } finally {
       fs.rmSync(outside, { recursive: true, force: true });

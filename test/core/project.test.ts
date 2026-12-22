@@ -5,9 +5,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { guardedWrite } from "../../src/core/guarded-write.js";
 import { setLiteralValue } from "../../src/core/line-editor.js";
+import { gitignoreWarnings } from "../../src/core/gitignore-sync.js";
 import {
   findProject,
-  gitignoreWarnings,
   NoSchemaError,
   projectAtRoot,
   resolveAllowedPath,

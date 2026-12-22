@@ -7,10 +7,12 @@
 //      in place, never duplicated). Two lines for the key there: refused, naming both line numbers;
 //   2. otherwise `.env.local` if it is applied, else `.env` if it is applied (append);
 //   3. otherwise `.env` is created (resolveCreatablePath: only `.env`/`.env.local`, never a link or directory) with mode
-//      0600, and the result carries a warning when git does not ignore it.
+//      0600. The result says so (`created`, `createdName`); NO git work happens here (it could stall under the lock):
+//      the caller checks .gitignore coverage after the lock is released (the server asynchronously).
 //
-// Fail closed: a schema or value layer that cannot be read or parsed, or a `.env*` entry that is not an allowed regular
-// file (a link leaving the project, a directory), refuses the write. The key is never assumed unset and no older
+// Fail closed: a schema or value layer that cannot be read or parsed, a `.env*` entry that is a link (SYMLINK_TARGET) or
+// not an allowed regular file (UNREADABLE), or a case-variant value-file name such as `.ENV.LOCAL` (ODD_VALUE_FILE: on a
+// case-insensitive volume varlock may load it as `.env.local`) refuses the write. The key is never assumed unset and no older
 // layer is ever used instead. The read-classify-write runs under `.giraffe/lock` (the schema-edit lock), so a value
 // cannot appear between an AI schema edit's classification and its write.
 //
@@ -33,7 +35,6 @@ import {
 import {
   NoSchemaError,
   PathNotAllowedError,
-  gitignoreWarnings,
   projectAtRoot,
   refusedValueFileNames,
   resolveCreatablePath,
@@ -43,7 +44,7 @@ import {
 } from "./project.js";
 import { encodeValue, type Consumer, type EncodedValue } from "./quoting.js";
 import { SchemaChangeError, withStateLock } from "./schema-edit.js";
-import { label, listEnvWithNotes, readValues, valueLayerReport, ValueFileError } from "./status.js";
+import { caseVariantValueFiles, label, listEnvWithNotes, readValues, valueLayerReport, ValueFileError } from "./status.js";
 
 export const MAX_VALUE_BYTES = 64 * 1024;
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -70,6 +71,7 @@ export type ValueWriteRefusal =
   | "WRITE_RESTORED"
   | "RESTORE_FAILED"
   | "SYMLINK_TARGET"
+  | "ODD_VALUE_FILE"
   | "ORIGINAL_UNPARSEABLE"
   | "READ_FAILED"
   | "WRITE_FAILED"
@@ -84,21 +86,22 @@ export type ValueWriteResult =
       /** label() of the file written: `.env`, `.env.local`, or "an environment-specific value file". */
       file: string;
       created: boolean;
-      /** gitignore warnings (labelled) for a newly created file. */
-      warnings: string[];
+      /** The created file's name (always `.env` today) when `created`: the caller checks its .gitignore coverage. */
+      createdName?: string;
       /**
        * Re-read after the write (fail closed): the effective value now equals what was saved. false: another layer still
        * overrides it (or it could not be confirmed): callers must not report the key as set.
        */
       effective: boolean;
     }
-  | { status: "needs-ack"; misreadBy: Consumer[] }
+  /** `reason`: "empty" for the empty value (written as `""`), "quoting" for a value some consumer misreads. */
+  | { status: "needs-ack"; misreadBy: Consumer[]; reason: "empty" | "quoting" }
   | {
       status: "refused";
       code: ValueWriteRefusal;
       representable: boolean;
       misreadBy: Consumer[];
-      /** DUPLICATE only: the first two line numbers (1-based) and the file label. */
+      /** DUPLICATE: the first two line numbers (1-based) and the file label. ODD_VALUE_FILE: the file label. */
       lines?: [number, number];
       file?: string;
     };
@@ -212,6 +215,13 @@ function unsafeEntries(project: Project): void {
   if (symlinkedValueFiles(project).length > 0) refuse("SYMLINK_TARGET");
   const refused = refusedValueFileNames(project);
   if (refused === null || refused.length > 0) refuse("UNREADABLE");
+  let odd: string[];
+  try {
+    odd = caseVariantValueFiles(project);
+  } catch {
+    return refuse("SCHEMA_UNREADABLE");
+  }
+  if (odd.length > 0) refuse("ODD_VALUE_FILE", { file: label(odd[0]!) });
 }
 
 function locked(root: string, key: string, value: string, opts: ValueWriteOptions): ValueWriteResult {
@@ -230,7 +240,9 @@ function locked(root: string, key: string, value: string, opts: ValueWriteOption
 
   const encoded = encodeFor(value);
   if (!encoded.representable) return refuse("NOT_REPRESENTABLE"); // the fallback text is never written
-  if (encoded.misreadBy.length > 0 && opts.acknowledged !== true) return { status: "needs-ack", misreadBy: [...encoded.misreadBy] };
+  if (encoded.misreadBy.length > 0 && opts.acknowledged !== true) {
+    return { status: "needs-ack", misreadBy: [...encoded.misreadBy], reason: value === "" ? "empty" : "quoting" };
+  }
 
   readValues(project); // fail closed: throws if any applied layer cannot be read or parsed
   const target = chooseTarget(project, key);
@@ -244,14 +256,21 @@ function locked(root: string, key: string, value: string, opts: ValueWriteOption
     },
     { validate: (b) => parsedMapValidator(original!, intent)(b), createIfMissing: !target.exists },
   );
-  const warnings = target.exists ? [] : gitignoreWarnings({ ...project, valueFiles: [target.name] }, label);
   let effective: boolean;
   try {
     effective = readValues(projectAtRoot(root)).get(key) === value; // a Map lookup; fail closed on any error
   } catch {
     effective = false;
   }
-  return { status: "saved", durable: result.durable, misreadBy: [...encoded.misreadBy], file: label(target.name), created: !target.exists, warnings, effective };
+  return {
+    status: "saved",
+    durable: result.durable,
+    misreadBy: [...encoded.misreadBy],
+    file: label(target.name),
+    created: !target.exists,
+    ...(target.exists ? {} : { createdName: target.name }),
+    effective,
+  };
 }
 
 /**

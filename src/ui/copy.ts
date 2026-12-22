@@ -13,6 +13,7 @@ export const SAVED = "Saved. Claude can continue.";
 export const SAVED_NOT_DURABLE = "Saved, but your system could not confirm it reached disk.";
 export const QUOTING_WARNING =
   "This value contains a space, # or quote. giraffe will quote it. `docker run --env-file` will read the quote marks as part of the value. Save anyway, or change the value.";
+export const EMPTY_VALUE_WARNING = 'An empty value will be saved as "" so it overrides lower files. Save anyway?';
 export const MANAGED = "Managed by varlock. Change it in your .env.schema.";
 export const BUSY = "giraffe is busy. Try again in a moment.";
 export const CONCURRENT = "The file changed while saving. Reload and try again.";
@@ -32,6 +33,8 @@ export const INVALID_KEY = "That is not a valid key name. Use letters, digits an
 export const INVALID_VALUE =
   "This value can't be saved: it is longer than 64 KiB, or it contains a control character (such as a tab) or broken Unicode text. Nothing was saved.";
 export const MULTILINE_INPUT = "The value had a line break, so giraffe did not save it. A value must be a single line. Nothing was saved.";
+export const PASTE_INCOMPLETE = "The paste did not finish, so giraffe did not save it. Nothing was saved.";
+export const LAUNCH_FAILED = "giraffe ui could not prepare the browser launch page safely, so it did not open your browser.";
 export const SAVED_NOT_EFFECTIVE = "Saved, but another file overrides it. giraffe can't change which file wins.";
 export const NOT_ALLOWED = "giraffe won't create a value file here: something that is not a regular file already has that name. Nothing was saved.";
 export const STATE_UNSAFE = "giraffe's state folder (.giraffe) is not a plain folder of plain files, so it changed nothing.";
@@ -42,8 +45,11 @@ export const NO_SCHEMA_REFUSED = "The .env.schema here resolves outside the proj
 export const duplicate = (key: string, file: string, first: number, second: number) =>
   `${key} is defined more than once in ${file} (lines ${first} and ${second}). Remove one, then try again.`;
 
-/** One fixed string per value-write refusal (src/core/value-write.ts). DUPLICATE is built with duplicate(). */
-export const VALUE_REFUSAL_COPY: Readonly<Record<Exclude<ValueWriteRefusal, "DUPLICATE">, string>> = Object.freeze({
+/** A case-variant or odd value-file name blocks writes and reveals (`file` is a label(), never a raw env name). */
+export const oddValueFile = (file: string) => `giraffe found a value file it can't safely edit (${file}). Rename or remove it, then try again.`;
+
+/** One fixed string per value-write refusal (src/core/value-write.ts). DUPLICATE and ODD_VALUE_FILE are built with functions. */
+export const VALUE_REFUSAL_COPY: Readonly<Record<Exclude<ValueWriteRefusal, "DUPLICATE" | "ODD_VALUE_FILE">, string>> = Object.freeze({
   INVALID_KEY,
   INVALID_VALUE,
   UNKNOWN_KEY,

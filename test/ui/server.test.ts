@@ -641,7 +641,7 @@ describe("handle: open, printableUrl, close", () => {
     expect(u.pathname).toBe("/");
     expect([...u.searchParams.keys()]).toEqual(["code"]);
     const ret = f.handle.open("abc_DEF-123");
-    expect(ret).toBeUndefined();
+    expect(ret).toBe(true);
     expect(f.urls).toHaveLength(2);
     const u2 = new URL(f.urls[1]!);
     expect([...u2.searchParams.keys()].sort()).toEqual(["code", "request"]);
@@ -888,7 +888,7 @@ describe("onClose and isOpen", () => {
     f.tick();
     expect(f.handle.isOpen()).toBe(false);
     const before = f.urls.length;
-    expect(f.handle.open("abc")).toBeUndefined();
+    expect(f.handle.open("abc")).toBe(false);
     expect(f.urls).toHaveLength(before);
     await f.handle.close();
   });

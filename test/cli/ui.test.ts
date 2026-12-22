@@ -89,4 +89,40 @@ describe("giraffe ui", () => {
     expect(await runUiCommand(dir, [], n.io, n.d)).toBe(1);
     expect(n.err.join("")).toMatch(/varlock init/);
   });
+
+  // fix round 2 (b): the launch page could not be made safe -> a clear fixed line, never "Check your browser."
+  it("when open() fails: a fixed line; without a TTY the server closes and exits 1; on a TTY the URL is still printed", async () => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-uibase-")));
+    try {
+      fs.writeFileSync(path.join(base, `giraffe-launch-${process.getuid!()}`), "blocker");
+      for (const tty of [false, true]) {
+        const out: string[] = [];
+        const err: string[] = [];
+        const signals = new Map<string, () => void>();
+        let h: UiHandle | undefined;
+        const d: UiCommandDeps = {
+          start: async (project, given) =>
+            (h = await startUi(project, { ...given, launchDir: base, opener: () => {}, isTTY: () => tty, schedule: () => () => {} })),
+          onSignal: (sig, fn) => void signals.set(sig, fn),
+          offSignal: (sig) => void signals.delete(sig),
+        };
+        const done = runUiCommand(dir, [], { out: (s) => void out.push(s), err: (s) => void err.push(s) }, d);
+        await settle();
+        expect(err).toEqual(["giraffe ui could not prepare the browser launch page safely, so it did not open your browser."]);
+        expect(out.join("\n")).not.toContain("Check your browser.");
+        if (!tty) {
+          expect(await done).toBe(1);
+          expect(h!.isOpen()).toBe(false);
+          expect(signals.size).toBe(0);
+        } else {
+          expect(out.join("\n")).toMatch(/http:\/\/127\.0\.0\.1:\d+\/\?code=/);
+          signals.get("SIGINT")!();
+          expect(await done).toBe(0);
+        }
+      }
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
 });
+

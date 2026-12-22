@@ -3,7 +3,7 @@
 // the effective value (the highest-precedence applied layer, via readValues, which fails closed when any applied
 // layer cannot be read or parsed), and the body is `{value}` and nothing else. Nothing is logged.
 import { refusedValueFileNames, symlinkedValueFiles } from "../../core/project.js";
-import { listEnvWithNotes, readValues, ValueFileError } from "../../core/status.js";
+import { caseVariantValueFiles, label, listEnvWithNotes, readValues, ValueFileError } from "../../core/status.js";
 import * as copy from "../copy.js";
 import { ReplyError, errorReply, freshProject, guarded, isKey } from "./common.js";
 import { field, type Route } from "./types.js";
@@ -21,6 +21,14 @@ export const revealRoute: Route = {
       if (symlinkedValueFiles(project).length > 0) return errorReply(409, copy.UNREADABLE);
       const refused = refusedValueFileNames(project);
       if (refused === null || refused.length > 0) return errorReply(409, copy.UNREADABLE);
+      // a case-variant name (`.ENV.LOCAL`) may be what varlock loads on a case-insensitive volume: never reveal past it
+      let odd: string[];
+      try {
+        odd = caseVariantValueFiles(project);
+      } catch {
+        return errorReply(409, copy.SCHEMA_UNREADABLE);
+      }
+      if (odd.length > 0) return errorReply(409, copy.oddValueFile(label(odd[0]!)));
       let entries: ReturnType<typeof listEnvWithNotes>["entries"];
       try {
         entries = listEnvWithNotes(project).entries;

@@ -85,21 +85,21 @@ describe("C1: a value file that is a symlink is never written through", () => {
     fs.writeFileSync(p(".env"), "PORT=1\n", { mode: 0o600 });
     fs.symlinkSync("missing-target", p(".env.local"));
     let before = snapshotAll();
-    expect(["SYMLINK_TARGET", "UNREADABLE"]).toContain(code(write("API_KEY", SECRET)));
+    expect(code(write("API_KEY", SECRET))).toBe("SYMLINK_TARGET"); // round 2 (c)
     expect(snapshotAll()).toEqual(before);
     expect(fs.existsSync(p("missing-target"))).toBe(false);
     fs.rmSync(p(".env.local"));
     fs.mkdirSync(p("adir"));
     fs.symlinkSync("adir", p(".env.local"));
     before = snapshotAll();
-    expect(["SYMLINK_TARGET", "UNREADABLE"]).toContain(code(write("API_KEY", SECRET)));
+    expect(code(write("API_KEY", SECRET))).toBe("SYMLINK_TARGET"); // round 2 (c)
     expect(snapshotAll()).toEqual(before);
   });
 
   it("the first-save path refuses a symlinked .env (no file created through it)", () => {
     fs.symlinkSync("created-elsewhere.txt", p(".env"));
     const before = snapshotAll();
-    expect(["SYMLINK_TARGET", "UNREADABLE"]).toContain(code(write("API_KEY", SECRET)));
+    expect(code(write("API_KEY", SECRET))).toBe("SYMLINK_TARGET"); // round 2 (c)
     expect(snapshotAll()).toEqual(before);
   });
 
@@ -114,7 +114,7 @@ describe("minor 1: saved but not effective", () => {
   it('saving "" writes the quoted empty form (it overrides lower layers) and needs the docker-run acknowledgement', () => {
     fs.writeFileSync(p(".env"), "API_KEY=base_value\n", { mode: 0o600 });
     fs.writeFileSync(p(".env.local"), "API_KEY=local_value\n", { mode: 0o600 });
-    expect(write("API_KEY", "")).toEqual({ status: "needs-ack", misreadBy: ["docker-run"] });
+    expect(write("API_KEY", "")).toEqual({ status: "needs-ack", misreadBy: ["docker-run"], reason: "empty" });
     const r = write("API_KEY", "", true);
     expect(r).toMatchObject({ status: "saved", effective: true });
     expect(fs.readFileSync(p(".env.local"), "utf8")).toBe('API_KEY=""\n');

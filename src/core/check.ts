@@ -11,7 +11,8 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnvSpecDotEnvFile } from "@env-spec/parser";
-import { PathNotAllowedError, gitignoreWarnings, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
+import { gitignoreWarnings } from "./gitignore-sync.js";
+import { PathNotAllowedError, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
 import { encodeValue } from "./quoting.js";
 import { scanCodeForKeys } from "./scan.js";
 import { ITEM_DECORATORS, isPrintableValueFileDecorator, loadSchema, schemaHeaderIssues, stripBom } from "./schema.js";
