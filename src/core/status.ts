@@ -5,6 +5,7 @@
 // helper the write guard uses. Errors here carry a file NAME and fixed text, never content.
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   ParsedEnvSpecArrayLiteral,
   ParsedEnvSpecFunctionArgs,
@@ -268,14 +269,14 @@ function schemaBytesOf(project: Project): Uint8Array {
     return readSchemaFile(project).bytes;
   } catch (e) {
     if (e instanceof NoSchemaError) throw e;
-    throw new Error(`Failed to read schema file: ${project.schemaPath}`);
+    throw new Error(`Failed to read schema file: ${join(project.root, SCHEMA_NAME)}`); // path only, never content
   }
 }
 function parseSchemaBytes(project: Project, bytes: Uint8Array) {
   try {
     return parseSchema(bytes);
   } catch {
-    throw new Error(`Failed to parse schema file: ${project.schemaPath}`); // no parser message: it can quote content
+    throw new Error(`Failed to parse schema file: ${join(project.root, SCHEMA_NAME)}`); // no parser message: it can quote content
   }
 }
 

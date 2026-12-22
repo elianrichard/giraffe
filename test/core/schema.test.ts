@@ -1,29 +1,51 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as parser from "@env-spec/parser";
-import { NoSchemaError } from "../../src/core/project.js";
+import { NoSchemaError, type Project } from "../../src/core/project.js";
 import { SUPPORTED_VARLOCK, loadSchema, parseSchema, readSchemaDefaults, stripBom, type SchemaItem } from "../../src/core/schema.js";
 
 const FIXTURE = join(import.meta.dirname, "..", "fixtures", "sample.env.schema");
 
 let dir: string;
+const collectDir = tmpdir();
+const roots: string[] = [];
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), "giraffe-schema-"));
 });
 afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
+  for (const r of roots) rmSync(r, { recursive: true, force: true });
 });
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/**
+ * Task 14 fix round 4 (deliberate change): loadSchema takes a PROJECT and reads `<root>/.env.schema` only. This puts
+ * `file` (copied; a directory is moved) at `.env.schema` in a fresh project root; a missing `file` leaves it absent.
+ */
+function projectOf(file: string): Project {
+  const root = mkdtempSync(join(dir ?? collectDir, "p-")); // describe-level calls run before beforeAll
+  if (!dir) roots.push(root);
+  const schemaPath = join(root, ".env.schema");
+  let st;
+  try {
+    st = statSync(file);
+  } catch {
+    st = undefined;
+  }
+  if (st?.isDirectory()) renameSync(file, schemaPath);
+  else if (st) copyFileSync(file, schemaPath);
+  return { root, schemaPath, valueFiles: [] };
+}
+
 /** Write inline schema text to a temp file and load it. */
 function load(text: string | Uint8Array, name = "inline.env.schema"): SchemaItem[] {
   const p = join(dir, name);
   writeFileSync(p, text);
-  return loadSchema(p);
+  return loadSchema(projectOf(p));
 }
 
 function byKey(items: SchemaItem[], key: string): SchemaItem {
@@ -53,7 +75,7 @@ describe("stripBom", () => {
 
 describe("loadSchema", () => {
   it("reads description from the comment above an item", () => {
-    const items = loadSchema(FIXTURE);
+    const items = loadSchema(projectOf(FIXTURE));
     expect(byKey(items, "PORT").description).toBe("TCP port the server listens on");
     // multiple lines are joined with a newline; decorator lines are excluded
     expect(byKey(items, "API_KEY").description).toBe(
@@ -63,7 +85,7 @@ describe("loadSchema", () => {
   });
 
   it("skips a header block separated from the first item by a blank line", () => {
-    const items = loadSchema(FIXTURE);
+    const items = loadSchema(projectOf(FIXTURE));
     expect(items[0]?.key).toBe("PORT");
     expect(items[0]?.description).not.toContain("Sample schema");
     expect(items[0]?.description).not.toContain("header");
@@ -80,7 +102,7 @@ describe("loadSchema", () => {
   });
 
   it("reads @sensitive and @required", () => {
-    const items = loadSchema(FIXTURE);
+    const items = loadSchema(projectOf(FIXTURE));
     const port = byKey(items, "PORT");
     expect(port.sensitive).toBe(false);
     expect(port.required).toBe(true);
@@ -90,7 +112,7 @@ describe("loadSchema", () => {
   });
 
   it("reads @type and @example", () => {
-    const items = loadSchema(FIXTURE);
+    const items = loadSchema(projectOf(FIXTURE));
     expect(byKey(items, "PORT").type).toBe("number");
     expect(byKey(items, "PORT").example).toBe("3000");
     expect(byKey(items, "API_KEY").type).toBe("string");
@@ -183,14 +205,14 @@ describe("loadSchema", () => {
   });
 
   it("static items are not managed", () => {
-    const items = loadSchema(FIXTURE);
+    const items = loadSchema(projectOf(FIXTURE));
     expect(byKey(items, "PORT").managed).toBe(false);
     expect(byKey(items, "DB_PASS").managed).toBe(false);
     expect(load("A='${NOT_A_REF}'\n")[0]?.managed).toBe(false);
   });
 
   describe("item computed by a function or reference is managed and sensitive when its sources are sensitive or unknown", () => {
-    const items = loadSchema(FIXTURE);
+    const items = loadSchema(projectOf(FIXTURE));
     // The fixture header says @defaultSensitive=false; these checks are about the sensitive-by-default
     // rule, so they run on the same fixture with that header line removed.
     const noHeader = readFileSync(FIXTURE, "utf8").replace("# @defaultSensitive=false\n", "");
@@ -267,7 +289,7 @@ describe("loadSchema", () => {
 
   it("BOM and CRLF files load", () => {
     const base = readFileSync(FIXTURE);
-    const expected = loadSchema(FIXTURE);
+    const expected = loadSchema(projectOf(FIXTURE));
     expect(expected[0]).toEqual({
       key: "PORT",
       description: "TCP port the server listens on",
@@ -298,7 +320,7 @@ describe("loadSchema", () => {
   });
 
   it("unknown decorators are reported, not dropped", () => {
-    const items = loadSchema(FIXTURE);
+    const items = loadSchema(projectOf(FIXTURE));
     expect(byKey(items, "FLAG").unknownDecorators).toEqual(["flavor", "mystery"]);
     expect(byKey(items, "PORT").unknownDecorators).toEqual([]);
   });
@@ -310,7 +332,7 @@ describe("loadSchema", () => {
   });
 
   it("returns items in file order", () => {
-    expect(loadSchema(FIXTURE).map((i) => i.key).slice(0, 4)).toEqual(["PORT", "API_KEY", "FLAG", "BASE_URL"]);
+    expect(loadSchema(projectOf(FIXTURE)).map((i) => i.key).slice(0, 4)).toEqual(["PORT", "API_KEY", "FLAG", "BASE_URL"]);
   });
 
   it("never calls the parser's toString", () => {
@@ -321,16 +343,24 @@ describe("loadSchema", () => {
     // guard against the spy list silently being empty
     expect(spies.length).toBeGreaterThan(5);
 
-    loadSchema(FIXTURE);
+    loadSchema(projectOf(FIXTURE));
 
     const called = spies.filter((s) => s.spy.mock.calls.length > 0).map((s) => s.name);
     expect(called).toEqual([]);
   });
 
   describe("unreadable paths", () => {
-    it("missing path throws an error naming the path", () => {
-      const p = join(dir, "does-not-exist.env.schema");
-      expect(() => loadSchema(p)).toThrowError(p);
+    // Task 14 fix round 4 (deliberate change): a missing schema is NoSchemaError (readSchemaFile's mapping), not a
+    // path-naming read error; loadSchema no longer takes a path.
+    it("a missing .env.schema throws NoSchemaError (absent, not refused)", () => {
+      let err: unknown;
+      try {
+        loadSchema(projectOf(join(dir, "does-not-exist.env.schema")));
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(NoSchemaError);
+      expect((err as NoSchemaError).refused).toBe(false);
     });
     // Task 14 fix round 2 (deliberate change): the schema is read through one O_NOFOLLOW open + fstat; anything that is
     // not a single-link regular file (a directory included) is refused with the fixed NoSchemaError(true) text.
@@ -338,15 +368,16 @@ describe("loadSchema", () => {
       const p = join(dir, "a-directory");
       mkdirSync(p);
       writeFileSync(join(dir, "a-directory", "secret.txt"), "sup3r-s3cret");
-      expect(() => loadSchema(p)).toThrowError(new NoSchemaError(true).message);
-      expect(() => loadSchema(p)).not.toThrowError(/sup3r-s3cret/);
+      const project = projectOf(p);
+      expect(() => loadSchema(project)).toThrowError(new NoSchemaError(true).message);
+      expect(() => loadSchema(project)).not.toThrowError(/sup3r-s3cret/);
     });
   });
 
   describe("parse failures", () => {
     function thrown(path: string): Error {
       try {
-        loadSchema(path);
+        loadSchema(projectOf(path));
       } catch (e) {
         return e as Error;
       }
@@ -358,7 +389,7 @@ describe("loadSchema", () => {
       const p = join(dir, "broken.env.schema");
       writeFileSync(p, `# @sensitive=\n=${secret}\nOK=ok\nBAD KEY=${secret}\n@@@ "${secret}\n`);
       const err = thrown(p);
-      expect(err.message).toBe(`Failed to parse schema file: ${p}`);
+      expect(err.message).toMatch(/^Failed to parse schema file: \S+\/\.env\.schema$/); // round 4: the joined <root>/.env.schema
       expect(err.message).not.toContain(secret);
     });
 

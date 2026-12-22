@@ -30,12 +30,14 @@ export interface SecureRead {
  * TEST SEAM ONLY (Task 14 fix round 3): lets tests run the swap races deterministically at each step of the read.
  * Production code never sets these; every hook defaults to absent.
  */
-export const secureReadHooks: {
+export interface SecureReadHooks {
   beforeOpen?: (path: string) => void;
   afterOpen?: (path: string) => void;
   afterRead?: (path: string) => void;
   afterCheck?: (path: string) => void;
-} = {};
+}
+// No prototype (Task 14 fix round 4): an inherited property can never act as a hook.
+export const secureReadHooks: SecureReadHooks = Object.create(null) as SecureReadHooks;
 
 const NOFOLLOW = fs.constants.O_NOFOLLOW as number | undefined;
 const NONBLOCK = (fs.constants.O_NONBLOCK as number | undefined) ?? 0;

@@ -47,7 +47,7 @@ function project(schema = SCHEMA, files: Record<string, string> = {}): Project {
   for (const [n, c] of Object.entries(files)) fs.writeFileSync(path.join(dir, n), c);
   return findProject(dir);
 }
-const items = (p: Project) => loadSchema(p.schemaPath);
+const items = (p: Project) => loadSchema(p);
 const exFile = () => path.join(dir, ".env.example");
 
 describe("renderExample", () => {

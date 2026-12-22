@@ -24,6 +24,10 @@ export const GIT_TIMEOUT_MS = 5000;
 export interface Project {
   /** Real path of the directory holding .env.schema. */
   root: string;
+  /**
+   * Always `<root>/.env.schema` (discovery refuses anything else). Informational only: no code reads the schema through
+   * this field. Every schema read is readSchemaFile(project), which opens `join(root, ".env.schema")` (Task 14 fix round 4).
+   */
   schemaPath: string;
   /** File names (not paths) of the value files present in root, in load order, then alphabetical. */
   valueFiles: string[];
@@ -49,6 +53,15 @@ export class PathNotAllowedError extends Error {
     this.name = "PathNotAllowedError";
   }
 }
+
+/**
+ * TEST SEAM ONLY (Task 14 fix round 4): `markerBetween` runs in schemaMarkerPath between its lstat and its realpath, so
+ * tests can replace `.env.schema` in that window deterministically. Production code never sets it. No prototype.
+ */
+export interface ProjectHooks {
+  markerBetween?: (realRoot: string) => void;
+}
+export const projectHooks: ProjectHooks = Object.create(null) as ProjectHooks;
 
 const rank = (name: string) => {
   const i = (VALUE_FILE_LOAD_ORDER as readonly string[]).indexOf(name);
@@ -89,7 +102,12 @@ function schemaMarkerPath(realRoot: string): string | undefined {
   } catch {
     return undefined;
   }
-  return allowedRealPath(realRoot, SCHEMA_NAME);
+  projectHooks.markerBetween?.(realRoot);
+  // Task 14 fix round 4: the lstat above and the realpath below are separate syscalls. If `.env.schema` is replaced by
+  // a link between them, the realpath is the link's target (e.g. `<root>/.env.local`, which passes every check in
+  // allowedRealPath). So the resolved path must BE `<root>/.env.schema`: anything else is refused.
+  const expected = join(realRoot, SCHEMA_NAME);
+  return allowedRealPath(realRoot, SCHEMA_NAME) === expected ? expected : undefined;
 }
 
 /**

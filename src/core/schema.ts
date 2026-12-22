@@ -1,5 +1,5 @@
-import { NoSchemaError } from "./project.js";
-import { LinkedFileError, readRegularNoFollow } from "./secure-read.js";
+import { join } from "node:path";
+import { NoSchemaError, readSchemaFile, type Project } from "./project.js";
 import {
   ParsedEnvSpecArrayLiteral,
   ParsedEnvSpecFunctionArgs,
@@ -450,15 +450,20 @@ export function parseSchema(bytes: Uint8Array): SchemaItem[] {
 }
 
 /**
- * Read a varlock `.env.schema` without ever serialising it. Uses only parse + read accessors of
+ * Read the project's varlock `.env.schema` without ever serialising it. Uses only parse + read accessors of
  * `@env-spec/parser`; never its `toString`. Errors carry the path only, never file content.
+ *
+ * Task 14 fix round 4: takes the PROJECT, not a path. The bytes come from readSchemaFile(project), the one secure read
+ * of `join(project.root, ".env.schema")`; `project.schemaPath` (or any realpath-derived path) is never opened here.
+ * NoSchemaError (absent, or refused as a link) propagates as it is.
  */
-export function loadSchema(schemaPath: string): SchemaItem[] {
+export function loadSchema(project: Project): SchemaItem[] {
+  const schemaPath = join(project.root, ".env.schema");
   let bytes: Uint8Array;
   try {
-    bytes = readRegularNoFollow(schemaPath).bytes; // Task 14 fix round 2: never through a link swapped in after discovery
+    bytes = readSchemaFile(project).bytes;
   } catch (e) {
-    if (e instanceof LinkedFileError) throw new NoSchemaError(true);
+    if (e instanceof NoSchemaError) throw e;
     // Node's message omits the path for some errors (EISDIR); state it, with the error code only.
     const code = (e as NodeJS.ErrnoException).code;
     throw new Error(`Failed to read schema file: ${schemaPath}${code ? ` (${code})` : ""}`);

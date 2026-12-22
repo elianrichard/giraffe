@@ -40,7 +40,7 @@ import {
   type EditResult,
 } from "./line-editor.js";
 import { valueShape } from "./parse-compare.js";
-import { assertSameFile } from "./secure-read.js";
+import { assertSameFile, LinkedFileError, readRegularNoFollow } from "./secure-read.js";
 import { projectAtRoot, readSchemaFile, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
 import { BUILTIN_TYPES, NO_SENSITIVE_TYPES, parseSchema, readSchemaDefaults, schemaHeaderIsModelled, stripBom, typeNameOf, type SchemaItem } from "./schema.js";
 import { isWithheldName, listEnvWithNotes, readValues, valueLayerReport } from "./status.js";
@@ -774,51 +774,64 @@ function stateFile(dir: string, name: string): string {
   return path;
 }
 
-/** Read a state file without following a link; undefined when absent. */
-function readState(path: string): Buffer | undefined {
-  let fd: number;
+/**
+ * TEST SEAM ONLY (Task 14 fix round 4): points inside the change-log append (after its verified read, and right before
+ * the rename), so tests can replace `changes.jsonl` deterministically. Production code never sets them. No prototype.
+ */
+export interface StateHooks {
+  beforeLogWrite?: (path: string) => void;
+  beforeLogCommit?: (path: string) => void;
+}
+export const stateHooks: StateHooks = Object.create(null) as StateHooks;
+
+/**
+ * Read a state file through THE verified read (Task 14 fix round 4): readRegularNoFollow opens without following a
+ * link, requires a regular single-link file at the fd, reads from that fd, then requires that the fd is still that file
+ * and that the NAME is still that same inode with one link. Undefined when absent; STATE_UNSAFE for a link, a second
+ * name, a replaced name or any other failure. So a value file's inode, linked over a state name at any point of the
+ * read, is never returned.
+ *
+ * `lock: true` (the lock file only): a lock removed or replaced by a regular single-link file between the read and the
+ * post-check is an ordinary unlock or takeover by another process, so it reads as "not known" (undefined) instead of
+ * STATE_UNSAFE. The bytes are never returned in that case.
+ */
+function readState(path: string, opts: { lock?: boolean } = {}): Buffer | undefined {
   try {
-    fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    return readRegularNoFollow(path).bytes;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (opts.lock && e instanceof LinkedFileError) {
+      try {
+        const st = fs.lstatSync(path);
+        if (!st.isSymbolicLink() && st.isFile() && st.nlink === 1) return undefined;
+      } catch (le) {
+        if ((le as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      }
+    }
     return fail("STATE_UNSAFE");
-  }
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.nlink !== 1) fail("STATE_UNSAFE");
-    return fs.readFileSync(fd);
-  } catch (e) {
-    if (e instanceof SchemaChangeError) throw e;
-    return fail("STATE_UNSAFE");
-  } finally {
-    fs.closeSync(fd);
   }
 }
 
+/**
+ * Append one line to `.giraffe/changes.jsonl` WITHOUT ever opening the log name for writing (Task 14 fix round 4).
+ * The current log is read through the verified read (readState), the line is added in memory, and the result replaces
+ * the log through atomicWriteFile: an exclusive temp file in `.giraffe`, fsync, rename(2) over the name. rename replaces
+ * the directory ENTRY: whatever is at the name then (a link to a value file included) is replaced, never written
+ * through, so no value file can receive a log line. Same file format as before (one JSON object per line).
+ *
+ * Every caller holds `.giraffe/lock` (read-modify-write: an append outside the lock could lose a concurrent one).
+ */
 function appendLog(project: Project, entry: ChangeLogEntry): void {
   const dir = stateDir(project, true)!;
   const path = stateFile(dir, "changes.jsonl");
-  let fd: number;
+  const old = readState(path) ?? Buffer.alloc(0); // STATE_UNSAFE for anything but a regular single-link file
+  const sep = old.length > 0 && old[old.length - 1] !== 0x0a ? "\n" : ""; // a torn last line never swallows this entry
+  const next = Buffer.concat([old, Buffer.from(`${sep}${JSON.stringify(entry)}\n`)]);
+  stateHooks.beforeLogWrite?.(path);
   try {
-    fd = fs.openSync(path, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600);
+    atomicWriteFile(path, next, 0o600, () => stateHooks.beforeLogCommit?.(path));
   } catch {
-    return fail("STATE_UNSAFE");
-  }
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.nlink !== 1) fail("STATE_UNSAFE");
-    fs.fchmodSync(fd, 0o600);
-    fs.writeSync(fd, `${JSON.stringify(entry)}\n`);
-    fs.fsyncSync(fd);
-  } catch (e) {
-    if (e instanceof SchemaChangeError) throw e;
     fail("LOG_FAILED");
-  } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // nothing more to do
-    }
   }
 }
 
@@ -932,7 +945,7 @@ function withLock<T>(project: Project, fn: (dir: string) => T, opts: LockOptions
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") return fail("STATE_UNSAFE");
     }
-    const held = readState(stateFile(dir, "lock"))?.toString("utf8");
+    const held = readState(stateFile(dir, "lock"), { lock: true })?.toString("utf8");
     let mtimeMs = Date.now();
     try {
       mtimeMs = fs.lstatSync(path).mtimeMs;
@@ -941,7 +954,7 @@ function withLock<T>(project: Project, fn: (dir: string) => T, opts: LockOptions
     }
     if (held !== undefined && lockIsStale(held, mtimeMs)) {
       // Re-read right before removing so a lock taken over meanwhile is not removed.
-      if (readState(path)?.toString("utf8") === held) fs.rmSync(path, { force: true });
+      if (readState(path, { lock: true })?.toString("utf8") === held) fs.rmSync(path, { force: true });
       continue;
     }
     if (opts.wait === false || Date.now() > deadline) return fail("LOCKED");
@@ -951,7 +964,7 @@ function withLock<T>(project: Project, fn: (dir: string) => T, opts: LockOptions
     return fn(dir);
   } finally {
     try {
-      if (readState(path)?.toString("utf8") === mine) fs.rmSync(path, { force: true });
+      if (readState(path, { lock: true })?.toString("utf8") === mine) fs.rmSync(path, { force: true });
     } catch {
       // best effort
     }
@@ -1027,15 +1040,20 @@ export function listPendingChanges(project: Project): Array<{ id: string; at: st
   return readPending(dir).map((e) => ({ id: e.id, at: typeof e.at === "string" ? e.at : "", change: shownChange(e.change), hash: pendingHash(e, schema) }));
 }
 
-/** The undo hash of the latest log entry of a change, or undefined when it is not undoable (not applied, or snapshots missing). */
-function undoHash(dir: string, last: ChangeLogEntry): string | undefined {
+/**
+ * The undo hash of the latest log entry of a change WITH the snapshot bytes it was computed over, or undefined when it
+ * is not undoable (not applied, or snapshots missing). Task 14 fix round 4: Undo writes exactly these buffers (read
+ * once, verified, used); the snapshot files are never read a second time.
+ */
+function undoSnapshot(dir: string, last: ChangeLogEntry): { hash: string; before: Buffer; after: Buffer } | undefined {
   if (last.status !== "applied" || !ID.test(last.id)) return undefined;
   const snaps = join(dir, "snapshots");
   if (kindOf(snaps) !== "dir") return undefined;
   const before = readState(stateFile(snaps, `${last.id}.schema`));
   const after = readState(stateFile(snaps, `${last.id}.after`));
   if (!before || !after) return undefined;
-  return changeHash({ for: "undo", id: last.id, at: last.at, change: last.change, before: sha256Hex(before), after: sha256Hex(after) });
+  const hash = changeHash({ for: "undo", id: last.id, at: last.at, change: last.change, before: sha256Hex(before), after: sha256Hex(after) });
+  return { hash, before, after };
 }
 
 /** Changes whose latest status is `applied` and that still have both snapshots, each with its undo hash. Read-only. */
@@ -1046,8 +1064,8 @@ export function listUndoable(project: Project): Array<{ id: string; hash: string
   for (const e of readChangeLog(project)) latest.set(e.id, e);
   const out: Array<{ id: string; hash: string }> = [];
   for (const e of latest.values()) {
-    const hash = undoHash(dir, e);
-    if (hash !== undefined) out.push({ id: e.id, hash });
+    const snap = undoSnapshot(dir, e);
+    if (snap !== undefined) out.push({ id: e.id, hash: snap.hash });
   }
   return out;
 }
@@ -1463,7 +1481,12 @@ function submitUnsafe(project: Project, c: SchemaChange): { status: "applied" | 
     change = parseChange(c);
   } catch (e) {
     const err = guardError(e);
-    logRejectedInput(project, snap, err.code);
+    try {
+      // appendLog is a read-modify-write (round 4): it runs under the lock like every other append
+      withLock(project, () => logRejectedInput(project, snap, err.code));
+    } catch {
+      // logging a refusal must not mask the refusal itself (LOCKED, STATE_UNSAFE)
+    }
     throw err;
   }
   return withLock(project, (dir) => {
@@ -1565,14 +1588,12 @@ export function undoChange(project: Project, id: string, expectedHash: string, o
     if (history.length === 0) return fail("NOT_FOUND");
     const last = history.at(-1)!;
     if (last.status !== "applied") return fail("NOT_UNDOABLE");
-    const shown = undoHash(dir, last);
+    const shown = undoSnapshot(dir, last);
     if (shown === undefined) return fail("NOT_UNDOABLE");
     // Bound to the displayed log entry and the exact snapshot bytes: a forged entry or snapshot never gets written.
-    if (typeof expectedHash !== "string" || shown !== expectedHash) return fail("CHANGED");
-    const snaps = snapshotPaths(dir, id);
-    const before = readState(snaps.before);
-    const after = readState(snaps.after);
-    if (!before || !after) return fail("NOT_UNDOABLE");
+    // Task 14 fix round 4: `before` and `after` are THE buffers that were hashed (one read each); never re-read.
+    if (typeof expectedHash !== "string" || shown.hash !== expectedHash) return fail("CHANGED");
+    const { before, after } = shown;
     const live = rediscover(project);
     const { path, bytes, id: schemaId } = readSchemaBytes(live);
     if (!Buffer.from(bytes).equals(after)) return fail("CONCURRENT");

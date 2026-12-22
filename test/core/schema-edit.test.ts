@@ -118,7 +118,7 @@ describe("brief: named behaviours", () => {
     const r = submit({ kind: "add", key: "STRIPE_KEY", description: "Stripe secret key" });
     expect(r.status).toBe("applied");
     expect(schema()).toBe(`${SCHEMA}\n# Stripe secret key\n# @sensitive\nSTRIPE_KEY=\n`);
-    expect(loadSchema(p(".env.schema")).find((i) => i.key === "STRIPE_KEY")!.sensitive).toBe(true);
+    expect(loadSchema(findProject(dir)).find((i) => i.key === "STRIPE_KEY")!.sensitive).toBe(true);
   });
 
   it("add with sensitive:true and an explicit builtin type is held (round 3); approval writes the exact block", () => {
@@ -523,7 +523,7 @@ describe("rulings", () => {
     expect(r.status).toBe("pending");
     approvePending(project, r.id, hashOf(project, r.id));
     expect(itemOf("K")!.sensitive).toBe(true);
-    expect(loadSchema(p(".env.schema")).find((i) => i.key === "K")!.sensitive).toBe(true);
+    expect(loadSchema(findProject(dir)).find((i) => i.key === "K")!.sensitive).toBe(true);
   });
 
   it("set-sensitive/set-constraint refuse a decorator sharing a line or in an inline comment (no in-line surgery)", () => {

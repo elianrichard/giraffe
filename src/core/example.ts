@@ -69,7 +69,7 @@ export function writeExampleReport(project: Project, opts: { force: boolean }): 
   const target = resolveExamplePath(project);
   let items: SchemaItem[];
   try {
-    items = loadSchema(project.schemaPath);
+    items = loadSchema(project); // reads <root>/.env.schema through the one secure read, never project.schemaPath
   } catch {
     throw new ExampleSchemaError();
   }

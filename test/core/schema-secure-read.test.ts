@@ -60,7 +60,7 @@ for (const [name, swap] of Object.entries(swaps)) {
     it("every reader refuses with the fixed NoSchemaError text (or fixed cannot-verify text); the secret never appears", () => {
       const project = findProject(dir);
       swap();
-      expect(() => loadSchema(project.schemaPath)).toThrow(NoSchemaError);
+      expect(() => loadSchema(project)).toThrow(NoSchemaError);
       expect(() => listEnvWithNotes(project)).toThrow(NoSchemaError);
       try {
         listEnvWithNotes(project);
