@@ -216,6 +216,8 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
 
   let uiModule: Promise<UiModule> | null = null;
   let store: RequestStore | null = null;
+  /** Per request: the keys that were NOT set when it was created. Only these are ever marked set by a file poll. */
+  const unsetAtCreate = new Map<string, Set<string>>();
   let ui: UiState | null = null;
   let uiStarting: Promise<UiState> | null = null;
   let closed = false;
@@ -494,6 +496,11 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     store ??= new mod.RequestStore({ now });
     const requests = store;
     const requestId = requests.create(keys);
+    for (const id of unsetAtCreate.keys()) if (!requests.keys(id)) unsetAtCreate.delete(id); // expired: forget
+    // A key that is ALREADY set when asked for (a re-entry) is completed only by the browser's own save: a file poll
+    // would read the old value as "set" and silently drop the row from the browser page.
+    const byKey = new Map(entries.map((e) => [e.key, e]));
+    unsetAtCreate.set(requestId, new Set(keys.filter((k) => byKey.get(k)?.masked.state !== "set")));
     let opened = false;
     try {
       const state = await ensureUi(mod, project, requests);
@@ -530,7 +537,9 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
     const deadline = performance.now() + t * 1000; // real time: the injectable clock is for the open() policy
     for (;;) {
       const status = statusOf(keys);
-      for (const [k, s] of status) if (s === "set") requests.markSet(id, k); // the browser stops asking; idle shutdown can resume
+      // a key that went from unset to set elsewhere (giraffe set): the browser stops asking; idle shutdown can resume
+      const watch = unsetAtCreate.get(id);
+      for (const [k, s] of status) if (s === "set" && watch?.has(k)) requests.markSet(id, k);
       const remaining = deadline - performance.now();
       if ([...status.values()].every((s) => s === "set") || remaining <= 0 || signal.aborted || closed) {
         const project = fresh();

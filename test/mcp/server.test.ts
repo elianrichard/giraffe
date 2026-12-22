@@ -439,6 +439,18 @@ describe("request_value and await_value", () => {
     expect(store.hasPending()).toBe(false);
   });
 
+  it("a re-entry request for an ALREADY-set key stays open in the browser: await_value reads \"set\" (file-based) but never marks it", async () => {
+    const fake = fakeUi();
+    const s = await connect({ startUi: fake.start });
+    const { requestId } = (await s.call("request_value", { keys: ["STRIPE_KEY", "MISSING_KEY"] })).json as { requestId: string };
+    const store = fake.state.deps[0]!.requests!;
+    expect((await s.call("await_value", { requestId, timeoutSeconds: 0.05 })).json).toEqual({ STRIPE_KEY: "set", MISSING_KEY: "not set" });
+    expect(store.openRequests()).toEqual([{ id: requestId, keys: ["STRIPE_KEY", "MISSING_KEY"], set: [] }]);
+    fs.appendFileSync(p(".env"), "MISSING_KEY=now-set\n");
+    await s.call("await_value", { requestId, timeoutSeconds: 0.05 });
+    expect(store.openRequests()).toEqual([{ id: requestId, keys: ["STRIPE_KEY", "MISSING_KEY"], set: ["MISSING_KEY"] }]);
+  });
+
   it("await_value: an unknown or malformed id and bad arguments get fixed text", async () => {
     const s = await connect();
     expect((await s.call("await_value", { requestId: "nope" })).text).toBe(MCP_TEXT.UNKNOWN_REQUEST);
@@ -711,6 +723,21 @@ describe("no writes, no leaks", () => {
     expect(out.keys.map((k) => k.key)).toEqual(expect.arrayContaining(["PORT", "STRIPE_KEY", "SHORT_PASS", "MISSING_KEY"]));
     expect((await s.call("describe_env", { key: "STRIPE_KEY" })).isError).toBe(false);
     expect((await s.call("await_value", { requestId: ((await s.call("request_value", { keys: ["STRIPE_KEY"] })).json as { requestId: string }).requestId, timeoutSeconds: 0 })).json).toEqual({ STRIPE_KEY: "set" });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// KNOWN ORACLE, PINNED AS CURRENT BEHAVIOUR (needs the controller's ruling; see the Task 14 report, concern 1).
+// Redacting text the AI itself can write (a description through propose_schema_change, a code path it creates) tells
+// the AI whether its guess equals a registered secret: a right guess comes back "[redacted]", a wrong one verbatim.
+// If the ruling is "AI-writable text is never redacted or checked", flip these expectations.
+describe("redaction of AI-writable text (known oracle, pinned)", () => {
+  it("a description holding a correct guess of a short secret comes back redacted; a wrong guess comes back verbatim", async () => {
+    const s = await connect();
+    const r = await s.call("propose_schema_change", { change: { kind: "set-description", key: "SHORT_PASS", description: `maybe ${SHORT_SECRET} or wrongguess1` } });
+    expect((r.json as { status: string }).status).toBe("applied");
+    const out = (await s.call("list_env")).json as { keys: Array<{ key: string; description: string }> };
+    expect(out.keys.find((k) => k.key === "SHORT_PASS")!.description).toBe("maybe [redacted] or wrongguess1");
   });
 });
 

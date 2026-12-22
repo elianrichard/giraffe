@@ -55,6 +55,18 @@ describe("AI renames never write a value file", () => {
     }
   });
 
+  it("a NON-sensitive key whose only line is in a file that is not applied (.env.bak, another env) is held too", () => {
+    for (const [file, text] of [[".env.bak", "MODE=x\n"], [".env.production", "MODE=x\n"], [".env.bak", "MODE=\n"]] as const) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.mkdirSync(dir);
+      fs.writeFileSync(p(".env.schema"), "# Mode\n# @sensitive=false\nMODE=\n");
+      fs.writeFileSync(p(file), text);
+      const before = fs.readFileSync(p(file));
+      expect(submitAiChange(findProject(dir), { kind: "rename", from: "MODE", to: "APP_MODE" }).status, `${file} ${text}`).toBe("pending");
+      expect(fs.readFileSync(p(file)).equals(before)).toBe(true);
+    }
+  });
+
   it("a rename of a sensitive key with no line in any value file is still applied (R1: the feature stays useful)", () => {
     fs.writeFileSync(p(".env.schema"), "# Secret\n# @sensitive\nSECRET=\n");
     fs.writeFileSync(p(".env"), "OTHER=1\n");
