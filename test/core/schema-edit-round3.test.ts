@@ -207,11 +207,14 @@ describe("behaviour matrix on a stock `varlock init` schema (pinned: the AI feat
     [{ kind: "remove", key: "UNUSED_SECRET" }, "applied"],
     [{ kind: "remove", key: "API_KEY" }, "pending"],
     [{ kind: "remove", key: "PORT" }, "pending"],
-    [{ kind: "set-sensitive", key: "PORT", sensitive: true }, "applied"],
+    // round 4 (N-3): PORT=3000 infers a number, which varlock refuses to load as sensitive: held, no longer applied
+    [{ kind: "set-sensitive", key: "PORT", sensitive: true }, "pending"],
     [{ kind: "set-sensitive", key: "API_KEY", sensitive: false }, "pending"],
     [{ kind: "set-constraint", key: "UNUSED_SECRET", decorator: "@required" }, "applied"],
     [{ kind: "set-constraint", key: "UNUSED_SECRET", decorator: "@type=string" }, "applied"],
     [{ kind: "set-constraint", key: "UNUSED_SECRET", decorator: "@example=x" }, "pending"],
+    // round 4 (N-3): a sensitive number is refused by varlock
+    [{ kind: "set-constraint", key: "UNUSED_SECRET", decorator: "@type=number" }, "pending"],
     [{ kind: "set-constraint", key: "API_KEY", decorator: "@required" }, "pending"],
     [{ kind: "set-constraint", key: "PORT", decorator: "@required=false" }, "pending"],
     [{ kind: "rename", from: "UNUSED_SECRET", to: "OTHER_SECRET" }, "applied"],
@@ -227,9 +230,12 @@ describe("behaviour matrix on a stock `varlock init` schema (pinned: the AI feat
       else expect(read(".env.schema")).not.toBe(STOCK);
     });
   }
-  it("set-sensitive true on PORT writes exactly the expected bytes", () => {
+  it("set-sensitive true on PORT is held (round 4, N-3); approving it writes exactly the expected bytes", () => {
     fresh();
-    submitAiChange(project, { kind: "set-sensitive", key: "PORT", sensitive: true });
+    const held = submitAiChange(project, { kind: "set-sensitive", key: "PORT", sensitive: true });
+    expect(held.status).toBe("pending");
+    expect(read(".env.schema")).toBe(STOCK);
+    approvePending(project, held.id);
     expect(read(".env.schema")).toBe(STOCK.replace("# @required\nPORT=", "# @required\n# @sensitive\nPORT="));
     // approving a held change applies the exact intended bytes
     const r = submitAiChange(project, { kind: "remove", key: "API_KEY" });

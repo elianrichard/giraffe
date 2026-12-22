@@ -56,6 +56,13 @@ export interface SchemaItem {
    * @sensitive is absent or a literal boolean (so `set-sensitive true` makes it plain). Absent: anything else.
    */
   sensitivityForm?: "plain" | "fixable";
+  /**
+   * Present when varlock would REFUSE to load this item if it were sensitive (checkSensitiveIsPlausible: a number or
+   * boolean coerced type), judged from the SCHEMA only: some `@type` is in NO_SENSITIVE_TYPES (or is not a name), or there
+   * is no `@type` and the schema value is neither absent nor a static string (a literal `3000` / `true`, or a function
+   * call whose inferred type giraffe does not model). Value-file values are never consulted.
+   */
+  sensitiveRefused?: true;
 }
 
 const BOM = [0xef, 0xbb, 0xbf] as const;
@@ -143,6 +150,18 @@ export const BUILTIN_TYPES: ReadonlySet<string> = new Set([
   "string", "number", "boolean", "simpleObject", "simple-object", "enum", "email", "url", "domain",
   "ip", "port", "semver", "isoDate", "timeZone", "uuid", "md5", "duration", "array", "record",
 ]);
+
+/**
+ * Built-in types whose coerced type is a number or boolean (varlock 1.26.0 frozen-boot-keys: number -> number/int,
+ * boolean -> boolean, port -> int, duration -> number). varlock refuses to load such an item when it is sensitive.
+ */
+export const NO_SENSITIVE_TYPES: ReadonlySet<string> = new Set(["number", "boolean", "port", "duration"]);
+
+/** The type NAME of a `@type` value (`number` for `number(min=1)`), or undefined when it is neither a name nor a call. */
+export function typeNameOf(v: unknown): string | undefined {
+  if (v instanceof ParsedEnvSpecFunctionCall) return v.name;
+  return v instanceof ParsedEnvSpecStaticValue && typeof v.value === "string" ? v.value : undefined;
+}
 
 /** True when a `@type` decorator value names a built-in type (`string` or `string(...)`). Any other form is not. */
 export function isBuiltinTypeValue(v: unknown): boolean {
@@ -321,6 +340,12 @@ function parseItem(it: ParsedEnvSpecConfigItem, defaultSensitive: boolean, heade
     item.sensitivityForm = "plain";
   } else if (allowedNames && sens.length <= 1 && sens.every((d) => isLiteralBool(d.value))) {
     item.sensitivityForm = "fixable";
+  }
+  const typeNames = named("type").map((d) => typeNameOf(d.value));
+  const v = it.value;
+  const plainStringValue = v === undefined || (v instanceof ParsedEnvSpecStaticValue && (v.value === undefined || typeof v.value === "string"));
+  if (typeNames.some((t) => t === undefined || NO_SENSITIVE_TYPES.has(t)) || (typeNames.length === 0 && !plainStringValue)) {
+    item.sensitiveRefused = true;
   }
   const example = staticString(named("example").at(-1));
   if (example !== undefined) item.example = example;

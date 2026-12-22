@@ -277,6 +277,7 @@ describe("loadSchema", () => {
       managed: false,
       unknownDecorators: [],
       sensitivityForm: "fixable",
+      sensitiveRefused: true, // @type=number: varlock refuses it sensitive
     });
     expect(expected.map((i) => i.key)).toContain("DB_URL");
 

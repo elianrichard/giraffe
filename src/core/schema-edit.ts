@@ -41,7 +41,7 @@ import {
 } from "./line-editor.js";
 import { valueShape } from "./parse-compare.js";
 import { projectAtRoot, refusedValueFileNames, resolveAllowedPath, type Project } from "./project.js";
-import { BUILTIN_TYPES, parseSchema, readSchemaDefaults, schemaHeaderIsModelled, stripBom, type SchemaItem } from "./schema.js";
+import { BUILTIN_TYPES, NO_SENSITIVE_TYPES, parseSchema, readSchemaDefaults, schemaHeaderIsModelled, stripBom, typeNameOf, type SchemaItem } from "./schema.js";
 import { isWithheldName, listEnvWithNotes, readValues, valueLayerReport } from "./status.js";
 import { isUnsafeText } from "./text-safety.js";
 
@@ -304,19 +304,28 @@ const decoratorName = (decorator: string) => /^@([A-Za-z]+)/.exec(decorator)?.[1
  * fail-closed keys-with-value). Everything outside the allowlist is widening and held for the user.
  * Allowed shapes:
  *  - add: always written with an explicit bare `# @sensitive` (+ description). sensitive:false or a type is widening;
- *    so is a key some decorator or value already references.
+ *    so is ANY add while some reference names a key the schema does not declare (uniform bit, see below).
  *  - remove: a plain item with no value in any layer.
- *  - rename: a plain source with no value, onto a target with no value that nothing references.
+ *  - rename: a plain source with no value, onto a target with no value; widening while any undeclared reference exists.
  *  - set-description: on a plain item (it stays plain).
  *  - set-sensitive: true on an item whose only sensitivity decorator is absent or one literal boolean, with no @public
- *    ("fixable": it becomes plain); false is always widening.
- *  - set-constraint: @required / @type (built-in) on a plain item with no value. Any other decorator is widening.
+ *    ("fixable": it becomes plain), unless varlock would then refuse to load it (SchemaItem.sensitiveRefused: a
+ *    number/boolean type or a non-string schema value); false is always widening.
+ *  - set-constraint: @required / @type (built-in, not number/boolean/port/duration: varlock refuses those on a
+ *    sensitive item) on a plain item with no value. Any other decorator is widening.
  * `items` passed by submitAiChange carry the EFFECTIVE sensitivity; when the layers cannot all be verified every key
  * counts as having a value.
  */
 export function classifyChange(items: SchemaItem[], keysWithValue: Set<string>, c: SchemaChange): "safe" | "widening" {
   if (items.some((i) => i.unmodelled === "header")) return "widening";
   const referencedNames = new Set(items.flatMap((i) => i.refs ?? []));
+  // UNIFORM BIT (round 4): an item references a name the schema does not declare. varlock resolves nothing for it
+  // today ("invalid dependency"); declaring it (add / rename) would make the referencing item draw the runtime value
+  // under ITS sensitivity. Holding only that NAME would be an oracle on the referencing value (an unquoted secret such as
+  // `p4$$tw0rd` parses into `ref(tw0rd)`), so EVERY add and rename is held, whatever the name. Root-header and
+  // value-file references are covered in prepare() (undeclaredReferencesExist).
+  const declared = new Set(items.map((i) => i.key));
+  const undeclaredRef = [...referencedNames].some((r) => !declared.has(r));
   const only = (k: string) => {
     const hits = items.filter((i) => i.key === k);
     return hits.length === 1 && !hits[0]!.referenced && !hits[0]!.unmodelled && !referencedNames.has(k) ? hits[0]! : undefined;
@@ -325,19 +334,34 @@ export function classifyChange(items: SchemaItem[], keysWithValue: Set<string>, 
   const W = (safe: boolean) => (safe ? "safe" : "widening");
   switch (c.kind) {
     case "add":
-      return W(c.sensitive !== false && c.type === undefined && !referencedNames.has(c.key));
+      return W(c.sensitive !== false && c.type === undefined && !undeclaredRef);
     case "remove":
       return W(plain(c.key) && !keysWithValue.has(c.key));
     case "rename":
-      return W(plain(c.from) && !keysWithValue.has(c.from) && !keysWithValue.has(c.to) && !referencedNames.has(c.to));
+      return W(plain(c.from) && !keysWithValue.has(c.from) && !keysWithValue.has(c.to) && !undeclaredRef);
     case "set-description":
       return W(plain(c.key));
     case "set-sensitive":
-      return W(c.sensitive && only(c.key)?.sensitivityForm !== undefined);
+      return W(c.sensitive && only(c.key)?.sensitivityForm !== undefined && !only(c.key)!.sensitiveRefused);
     case "set-constraint": {
       const name = decoratorName(c.decorator);
-      return W((name === "required" || name === "type") && plain(c.key) && !keysWithValue.has(c.key));
+      const typeOk = name !== "type" || constraintTypeAllowsSensitive(c.decorator);
+      return W((name === "required" || name === "type") && typeOk && plain(c.key) && !keysWithValue.has(c.key));
     }
+  }
+}
+
+/**
+ * N-3: false when `@type=...` names a type varlock refuses on a sensitive item (NO_SENSITIVE_TYPES), or cannot be read.
+ * A plain item is sensitive, so such a constraint would make varlock refuse to load: never auto-applied.
+ */
+function constraintTypeAllowsSensitive(decorator: string): boolean {
+  try {
+    const d = parseEnvSpecDotEnvFile(`# ${decorator}\nX=\n`).configItems[0]?.decoratorsArray[0];
+    const name = typeNameOf(d?.value);
+    return name !== undefined && !NO_SENSITIVE_TYPES.has(name);
+  } catch {
+    return false;
   }
 }
 
@@ -1134,6 +1158,63 @@ function rediscover(project: Project): Project {
 }
 
 /**
+ * True when `node` holds a `ref` (the only resolver varlock resolves dependencies through: `${X}`, `$X`, `ref(X)`, and
+ * expansions inside double-quoted, backtick and triple-quoted strings all parse into it; single-quoted strings do not)
+ * whose name is not in `declared`, or whose name is not a static string (fail closed). Nested calls (concat, fallback...),
+ * arrays, objects and key=value arguments are walked.
+ */
+function holdsUndeclaredRef(node: unknown, declared: ReadonlySet<string>): boolean {
+  if (node instanceof ParsedEnvSpecFunctionCall) {
+    if (node.name === "ref") {
+      const first = node.data.args.values[0];
+      if (!(first instanceof ParsedEnvSpecStaticValue) || typeof first.value !== "string" || !declared.has(first.value)) return true;
+    }
+    return (node.data.args.values as unknown[]).some((v) => holdsUndeclaredRef(v, declared));
+  }
+  if (node instanceof ParsedEnvSpecKeyValuePair) return holdsUndeclaredRef(node.value, declared);
+  if (node && typeof node === "object" && Array.isArray((node as { values?: unknown }).values)) {
+    return (node as { values: unknown[] }).values.some((v) => holdsUndeclaredRef(v, declared));
+  }
+  return false;
+}
+
+function fileHoldsUndeclaredRef(file: ReturnType<typeof parseEnvSpecDotEnvFile>, declared: ReadonlySet<string>): boolean {
+  const decorators = [
+    ...file.decoratorsArray,
+    ...file.orphanCommentBlocks.flatMap((b) => b.decoratorsArray),
+    ...file.configItems.flatMap((i) => i.decoratorsArray),
+  ];
+  return decorators.some((d) => holdsUndeclaredRef(d.value, declared)) || file.configItems.some((i) => holdsUndeclaredRef(i.value, declared));
+}
+
+/**
+ * UNIFORM BIT for add / rename (round 4): true when ANY reference anywhere (schema values and decorators, root header,
+ * detached blocks, and every value file's values and decorators, applied or not) names a key the schema `schemaBytes`
+ * does not declare (case-sensitive; refs to names defined only in value files and to VARLOCK_* builtins count too).
+ * varlock refuses to load such a reference today; declaring the name (add, rename) would let the referencing item draw
+ * the runtime value of that name under its OWN sensitivity, unapproved. The bit is deliberately independent of the
+ * proposed name: holding only the referenced name would confirm guessed fragments of secret values (`p4$$tw0rd` parses
+ * into `ref(tw0rd)`). Returns a boolean ONLY (never names or values; never logs). FAILS CLOSED (true) on any unreadable,
+ * refused or unparseable file.
+ */
+export function undeclaredReferencesExist(project: Project, schemaBytes: Uint8Array): boolean {
+  try {
+    const schema = parseEnvSpecDotEnvFile(stripBom(schemaBytes).text);
+    const declared = new Set(schema.configItems.map((i) => i.key));
+    if (fileHoldsUndeclaredRef(schema, declared)) return true;
+    const refused = refusedValueFileNames(project);
+    if (refused === null || refused.length > 0) return true;
+    for (const name of project.valueFiles) {
+      const file = parseEnvSpecDotEnvFile(stripBom(fs.readFileSync(resolveAllowedPath(project, name))).text);
+      if (fileHoldsUndeclaredRef(file, declared)) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * The byte-level half of the POSITIVE ALLOWLIST (see classifyChange), ANDed with it: true only when the schema header
  * is modelled before and after, every item the change leaves behind under a touched name (add, set-*, rename target)
  * is exactly one plain, unreferenced item, and every value file (applied or not) is readable, parses and carries no
@@ -1192,6 +1273,8 @@ function prepare(project: Project, c: SchemaChange, actor: "ai" | "user") {
   // add of a key listEnv does not list, or a rename onto such a name, is held whatever the name: the answer
   // must not depend on whether the hidden name exists (listEnv's note already says hidden entries exist).
   if (hidden && ((c.kind === "add" && !listed.has(c.key)) || (c.kind === "rename" && !listed.has(c.to)))) hold = true;
+  // N-1 / N-2: any reference to an undeclared name anywhere holds EVERY add and rename (a bit, not a per-name rule).
+  if ((c.kind === "add" || c.kind === "rename") && undeclaredReferencesExist(project, bytes)) hold = true;
   const layeredBefore = layeredSensitivity(project, bytes);
   const layeredAfter = layeredSensitivity(project, plan.edit.bytes);
   const secretOf = (m: Map<string, boolean> | null) => new Set<string>(unverifiable || !m ? allKeys : [...m].filter(([, v]) => v).map(([k]) => k));
