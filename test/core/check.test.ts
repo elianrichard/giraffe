@@ -50,6 +50,7 @@ const EMPTY: CheckReport = {
   hiddenUnknownDecorators: 0,
   shortSecrets: [],
   valueFileNotes: [],
+  oddValueFiles: 0,
   cannotVerify: [],
 };
 
@@ -615,5 +616,58 @@ describe("fix round 4: value-file decorator names are never printed unless they 
     const r = runCheck(findProject(dir));
     expect(r.gitignoreWarnings).toEqual(["an environment-specific value file is not ignored by git: it may hold secrets and could be committed."]);
     expect(formatCheck(r) + JSON.stringify(r)).not.toContain("zqprodenv");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Task 14 carry (after Task 13 rounds 3-4): the odd-value-file block that the browser and `giraffe set` enforce is
+// diagnosed by `giraffe check` too, through label() and a count, never the raw file name.
+describe("odd value-file names (case variants, non-ASCII)", () => {
+  const ODD_BASE = { ".env.schema": "# @sensitive=false\nA=\n", "src/a.ts": "process.env.A\n", ".env.example": "A=\n", ".env": "A=1\n" };
+  const BIDI = ".env.\u202Eevil";
+
+  it("a bidi-override file name is reported by label and count only, and the report cannot verify values", () => {
+    const r = runCheck(project({ ...ODD_BASE, [BIDI]: "A=2\n" }));
+    expect(r.oddValueFiles).toBe(1);
+    expect(r.cannotVerify.some((c) => c.includes("an unusually named value file") && c.startsWith("1 value file"))).toBe(true);
+    const formatted = formatCheck(r);
+    expect(formatted).toMatch(/^giraffe check: could not complete/);
+    expect(formatted).toContain("an unusually named value file");
+    for (const text of [formatted, JSON.stringify(r)]) {
+      expect(text).not.toContain("\u202E");
+      expect(text).not.toContain("evil");
+    }
+  });
+
+  it("case variants are counted per label (.ENV.LOCAL and .env.LOCAL)", () => {
+    const r = runCheck(project({ ...ODD_BASE, ".ENV.LOCAL": "A=2\n", ".env.LOCAL": "A=3\n" }));
+    // on a case-insensitive volume both names may be the same file: count what the directory lists
+    expect(r.oddValueFiles).toBeGreaterThanOrEqual(1);
+    expect(r.cannotVerify.join("\n")).toMatch(/\d value files? named with unusual letter case/);
+    expect(formatCheck(r) + JSON.stringify(r)).not.toMatch(/\.ENV\.LOCAL|\.env\.LOCAL/);
+  });
+
+  it("giraffe check exits 1 and prints the label and count, never the name", async () => {
+    project({ ...ODD_BASE, [BIDI]: "A=2\n" });
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCheckCommand(dir, [], { out: (s) => out.push(s), err: (s) => err.push(s) });
+    expect(code).toBe(1);
+    const text = out.join("\n") + err.join("\n");
+    expect(text).toContain("cannot verify: 1 value file named with unusual letter case or non-ASCII characters (an unusually named value file)");
+    expect(text).not.toContain("\u202E");
+  });
+
+  it("without odd names, nothing changes (count 0)", () => {
+    const r = runCheck(project(ODD_BASE));
+    expect(r.oddValueFiles).toBe(0);
+    expect(r.cannotVerify).toEqual([]);
+  });
+
+  it("gitignore: false skips the synchronous git check (the MCP server runs the async one)", () => {
+    project(ODD_BASE);
+    fs.writeFileSync(path.join(dir, ".gitignore"), "");
+    expect(runCheck(findProject(dir)).gitignoreWarnings.length).toBeGreaterThan(0);
+    expect(runCheck(findProject(dir), { gitignore: false }).gitignoreWarnings).toEqual([]);
   });
 });

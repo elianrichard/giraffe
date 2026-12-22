@@ -16,7 +16,7 @@ import { PathNotAllowedError, refusedValueFileNames, resolveAllowedPath, type Pr
 import { encodeValue } from "./quoting.js";
 import { scanCodeForKeys } from "./scan.js";
 import { ITEM_DECORATORS, isPrintableValueFileDecorator, loadSchema, schemaHeaderIssues, stripBom } from "./schema.js";
-import { ValueFileError, label, listEnvWithNotes, readValues, valueLayerUnknownDecorators } from "./status.js";
+import { ValueFileError, caseVariantValueFiles, label, listEnvWithNotes, readValues, valueLayerUnknownDecorators } from "./status.js";
 
 export interface CheckReport {
   /** Required schema keys with no value. */
@@ -45,6 +45,12 @@ export interface CheckReport {
   shortSecrets: string[];
   /** Count-only notes from the value listing (for example hidden entries with unusual names). */
   valueFileNotes: string[];
+  /**
+   * How many value files have an unusual name (a letter-case variant such as `.ENV.LOCAL`, or any non-ASCII character):
+   * varlock may load one in place of an expected file, so giraffe refuses value writes and reveals while one exists. A
+   * count only; the names appear in `cannotVerify` through label(), never raw (a planted name can hold bidi controls).
+   */
+  oddValueFiles: number;
   /** Checks that could not be completed. Non-empty means no value-derived list can be trusted. */
   cannotVerify: string[];
 }
@@ -112,7 +118,22 @@ function refusedValueFiles(project: Project): string[] {
   return names.map((n) => `${label(n)} is not an allowed project file (a link leaving the project, a directory or a broken link), so its values cannot be verified`);
 }
 
-export function runCheck(project: Project): CheckReport {
+/** Options for runCheck. `gitignore: false` skips the synchronous git check (a server runs gitignoreWarningsAsync itself). */
+export interface RunCheckOptions {
+  gitignore?: boolean;
+}
+
+/** One line per distinct label: the count and the label, never a raw file name. */
+function oddValueFileLines(names: string[]): string[] {
+  const byLabel = new Map<string, number>();
+  for (const n of names) byLabel.set(label(n), (byLabel.get(label(n)) ?? 0) + 1);
+  return [...byLabel].sort(([a], [b]) => (a < b ? -1 : 1)).map(
+    ([l, n]) =>
+      `${n} value file${n === 1 ? "" : "s"} named with unusual letter case or non-ASCII characters (${l}): varlock may load ${n === 1 ? "it" : "one"} in place of an expected file, so values cannot be verified; rename or remove ${n === 1 ? "it" : "them"}`,
+  );
+}
+
+export function runCheck(project: Project, options: RunCheckOptions = {}): CheckReport {
   const r: CheckReport = {
     missingValue: [],
     invalidValue: [],
@@ -129,6 +150,7 @@ export function runCheck(project: Project): CheckReport {
     hiddenUnknownDecorators: 0,
     shortSecrets: [],
     valueFileNotes: [],
+    oddValueFiles: 0,
     cannotVerify: [],
   };
 
@@ -164,12 +186,20 @@ export function runCheck(project: Project): CheckReport {
     r.exampleOutOfDate = example.size !== schemaKeys.size || [...schemaKeys].some((k) => !example.has(k));
   }
 
-  r.gitignoreWarnings = gitignoreWarnings(project, label); // env-specific file names are never printed
+  if (options.gitignore !== false) r.gitignoreWarnings = gitignoreWarnings(project, label); // env-specific file names are never printed
   r.exportLines = filesWithExportLines(project, r.cannotVerify);
 
   // Everything below derives from values: all of it or none of it.
   let values: Map<string, string> | undefined;
   const untrusted: string[] = refusedValueFiles(project);
+  // Odd value-file names (Task 13 blocks writes and reveals on them): counted and labelled, never named.
+  try {
+    const odd = caseVariantValueFiles(project);
+    r.oddValueFiles = odd.length;
+    untrusted.push(...oddValueFileLines(odd));
+  } catch {
+    untrusted.push("value file names could not be checked for unusual letter case");
+  }
   try {
     values = readValues(project);
   } catch (e) {

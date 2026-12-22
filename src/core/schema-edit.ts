@@ -1383,7 +1383,11 @@ function prepare(project: Project, c: SchemaChange, actor: "ai" | "user") {
   let hold = false;
   if (c.kind === "rename") {
     try {
-      planValueRenames(project, c.from, c.to); // refuse early (ambiguity, unparseable value file, collision)
+      // refuse early (ambiguity, unparseable value file, collision)
+      const touched = planValueRenames(project, c.from, c.to);
+      // Task 14: the MCP server never writes a value file. An AI rename that would rename a line in a value file is
+      // HELD, so that write happens only when the user approves it in the browser.
+      if (actor === "ai" && touched.length > 0) hold = true;
     } catch (e) {
       // R1: the AI path never acts on value files, so value-file content must never shape the AI's answer: every
       // planning failure (collision, ambiguity, unparseable, unreadable) is a HOLD. The user sees the real error on approval.

@@ -34,6 +34,8 @@ import type { Project } from "../core/project.js";
 import { pageAssets } from "./assets.js";
 import { writeLaunchFile, type LaunchFile } from "./launch-file.js";
 import { RequestStore } from "./requests.js";
+// Re-exported so the MCP server reaches the UI through ONE dynamic import (this module) and shares the store it awaits.
+export { RequestStore };
 import { API_ROUTES } from "./routes/index.js";
 import { field, type Reply, type Route } from "./routes/types.js";
 
