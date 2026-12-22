@@ -238,6 +238,8 @@ Log lives in `.giraffe/changes.jsonl` (mode 0600, structure only, never values);
 - [ ] **Step 4: Run** — expect PASS.
 - [ ] **Step 5: Commit:** `feat: hardened local ui server`.
 
+- **Carry (binding, after the Task 11 reviews):** `src/core/schema-edit.ts` takes `.giraffe/lock` with a blocking `Atomics.wait` (up to 1.5 s). Server code must not block the event loop: either add a non-blocking acquire, or fail fast with a fixed `busy, retry` response (HTTP 503) when the lock is held. Add a test that a held lock yields the fixed 503 text without stalling other requests. Pass `label` to `gitignoreWarnings` in every UI response (it prints raw env-specific value file names by default).
+
 ### Task 13: Browser form and `giraffe set`
 
 **Files:** Create `src/ui/public/{index.html,app.js,app.css}`, `src/cli/ui.ts`, `src/cli/set.ts`; Modify `src/ui/server.ts` (add API routes); Test `test/ui/api.test.ts`, `test/cli/set.test.ts`.
@@ -249,6 +251,8 @@ Log lives in `.giraffe/changes.jsonl` (mode 0600, structure only, never values);
 - [ ] **Step 3: Implement** server routes and the form. When `guardedWrite` returns `durable:false`, the UI must say "Saved, but your system could not confirm it reached disk." and never "save failed", because the bytes landed. Form rules: one labelled row per key showing its description under the label; secrets masked by default with a Show toggle; inline validation as the user types; a pending-changes panel showing a diff for widening changes with Approve and Reject; a change feed with Undo; keyboard-operable, visible focus, status messages in an `aria-live` region, and a contrast of at least 4.5:1. Exact copy: heading "Claude needs 2 values" (singular: "Claude needs 1 value"); helper "Only you can see these. Claude is told whether each is set, plus the last 4 characters of long secrets."; primary button "Save 2 values"; success "Saved. Claude can continue."; quoting warning "This value contains a space, # or quote. giraffe will quote it. `docker run --env-file` will read the quote marks as part of the value. Save anyway, or change the value."; managed key "Managed by varlock. Change it in your .env.schema." Never use the word "oops" or a bare "Error".
 - [ ] **Step 4: Run** — expect PASS. Then manual check in a real browser with the Chrome tools: tab order, screen-reader labels, and that the page loads no third-party resource.
 - [ ] **Step 5: Commit:** `feat: browser value form`.
+
+- **Carry (binding, after the Task 11 reviews):** (1) approval is bound to what the user saw: `GET /api/changes` returns a `hash` (SHA-256 of the canonical JSON of the pending change) with each entry; `POST /api/changes/:id/approve` requires the same `hash` and `approvePending(project, id, expectedHash)` (extend Task 11's function) refuses a mismatch with a fixed error, so a pending entry swapped between display and click is never applied; test it. (2) Value writes (`POST /api/value`, `giraffe set`) take `.giraffe/lock` around classification-sensitive read/write so a value cannot appear between an AI edit's classification and its write; test with an interleaving. (3) Approve/reject/undo are USER-ONLY and exist only behind the session token. (4) Use `resolveCreatablePath` for the first save (see ledger) and map guard error codes to fixed copy, never `err.message`.
 
 ### Task 14: MCP server
 
@@ -262,6 +266,8 @@ Log lives in `.giraffe/changes.jsonl` (mode 0600, structure only, never values);
 - [ ] **Step 4: Run** — expect PASS.
 - [ ] **Step 5: Commit:** `feat: secret-blind mcp server`.
 
+- **Carry (binding, after the Task 9-11 reviews):** (1) expose ONLY `submitAiChange` and `readChangeLog` from `src/core/schema-edit.ts`; `approvePending`, `rejectPending` and `undoChange` are user-only and must not be importable from `src/mcp/**` (add a source-level test over the MCP entry's import graph). (2) Re-run `projectAtRoot(project.root)` on every request; never reuse a `Project` snapshot across calls. (3) `check_env` must never relay `runCheck` output unfiltered: unknown value-file decorators appear only as counts or near-miss names of listed keys (already built into `runCheck`; assert it), `gitignoreWarnings` is called with `label`, and no varlock item error or validity message is ever surfaced for a sensitive key (varlock's per-item messages such as "only N characters long" or "a number is never redacted" are oracles on secrets). (4) `readChangeLog` for the AI collapses `rejected/STALE` and `applied` after an approved held rename into one status (or the one-bit leak is documented as accepted in docs/threat-model.md). (5) Output built only from safe fields; test that no tool output contains `.giraffe` state paths or the pending-file contents beyond ids/status/change structure.
+
 ### Task 15: Claude Code setup (`giraffe init`)
 
 **Files:** Create `src/agent/claude-setup.ts`, `src/cli/init.ts`; Test `test/agent/claude-setup.test.ts`.
@@ -273,6 +279,8 @@ Log lives in `.giraffe/changes.jsonl` (mode 0600, structure only, never values);
 - [ ] **Step 3: Implement.** Before writing the sandbox setting, fetch the current Claude Code settings reference and confirm the exact key for denying shell reads (the spike could not; the permissions docs list `Read` deny rules and sandbox `credentials`/`allowRead`). If it cannot be confirmed, leave it out and report "not configured". Limits statement printed by `init` and `check`: "Claude can still read .env with a shell command or a script if your sandbox allows it. A Read deny rule and sandbox settings narrow this; they are not a security boundary. Run `giraffe init --verify` to see what is in place." The command prompts before writing; `--yes` skips the prompt.
 - [ ] **Step 4: Run** — expect PASS.
 - [ ] **Step 5: Commit:** `feat: claude code setup`.
+
+- **Carry (binding, after the Task 11 reviews):** every Task 11 widening guarantee assumes the AI changes the schema only through `propose_schema_change`. The generated `.claude/settings.json` deny rules must therefore also deny the agent's OWN file tools (Edit, Write, MultiEdit, NotebookEdit) on `.env.schema`, `.giraffe/pending.json`, `.giraffe/changes.jsonl` and `.giraffe/snapshots/**` (a shell can still bypass; the threat model says so), in addition to Read denies for each actual value file. `SetupStatus` gains `writeDenyMissing: string[]`; add tests that the generated settings contain every write deny and that `verifyClaudeSetup` reports missing ones. Never use a `.env.*` glob that would also block `.env.schema` reads or `.env.example`.
 
 ### Task 16: Docker parity
 
