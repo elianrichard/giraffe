@@ -9,89 +9,12 @@ import type { Project } from "../../src/core/project.js";
 import { CSP, LAUNCH_CODE_TTL_MS, MAX_BODY_BYTES, SERVER_IDLE_MS, SESSION_IDLE_MS, startUi } from "../../src/ui/server.js";
 import type { UiHandle, UiLimits } from "../../src/ui/server.js";
 import { RequestStore } from "../../src/ui/requests.js";
+import { DUMMY_PROJECT, boot, closeAll, handles, type Fixture, type Resp } from "./harness.js";
 
-const project = { root: "/nonexistent-giraffe-test", schemaPath: "/nonexistent-giraffe-test/.env.schema", valueFiles: [] } as Project;
+const project = DUMMY_PROJECT;
 const MIN = 60_000;
-
-interface Resp {
-  status: number;
-  headers: http.IncomingHttpHeaders;
-  rawHeaders: string[];
-  body: string;
-  socket: net.Socket;
-}
-interface CallOpts {
-  method?: string;
-  path?: string;
-  headers?: Record<string, string>;
-  body?: string | Buffer;
-  host?: string | null;
-}
-
-interface Fixture {
-  handle: UiHandle;
-  port: number;
-  clock: { t: number };
-  urls: string[];
-  tick: () => void;
-  tty: { value: boolean };
-  requests: RequestStore;
-  origin: string;
-  call: (o?: CallOpts) => Promise<Resp>;
-  post: (p: string, body: unknown, headers?: Record<string, string>) => Promise<Resp>;
-  login: () => Promise<string>;
-  codeFromLastUrl: () => string;
-}
-
-const open: UiHandle[] = [];
-afterEach(async () => {
-  for (const h of open.splice(0)) await h.close();
-});
-
-async function boot(extra: { onClose?: () => void; limits?: Partial<UiLimits> } = {}): Promise<Fixture> {
-  const clock = { t: 1_000_000 };
-  const urls: string[] = [];
-  const ticks: Array<() => void> = [];
-  const tty = { value: false };
-  const requests = new RequestStore({ now: () => clock.t });
-  const handle = await startUi(project, {
-    opener: (u) => void urls.push(u),
-    now: () => clock.t,
-    requests,
-    schedule: (fn) => {
-      ticks.push(fn);
-      return () => ticks.splice(0);
-    },
-    isTTY: () => tty.value,
-    ...extra,
-  });
-  open.push(handle);
-  // The port is only learnt through the opener URL, which is exactly what a real caller sees.
-  handle.open();
-  const port = Number(new URL(urls[0]!).port);
-  const origin = `http://127.0.0.1:${port}`;
-  const call = (o: CallOpts = {}) =>
-    new Promise<Resp>((resolve, reject) => {
-      const headers: Record<string, string> = { ...(o.host === null ? {} : { Host: o.host ?? `127.0.0.1:${port}` }), ...o.headers };
-      const req = http.request({ host: "127.0.0.1", port, method: o.method ?? "GET", path: o.path ?? "/", headers, agent: false, setHost: false }, (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () => resolve({ status: res.statusCode!, headers: res.headers, rawHeaders: res.rawHeaders, body: Buffer.concat(chunks).toString("utf8"), socket: res.socket }));
-        res.on("error", reject);
-      });
-      req.on("error", reject);
-      req.end(o.body);
-    });
-  const post = (p: string, body: unknown, headers: Record<string, string> = {}) =>
-    call({ method: "POST", path: p, body: typeof body === "string" ? body : JSON.stringify(body), headers: { Origin: origin, "Content-Type": "application/json", ...headers } });
-  const codeFromLastUrl = () => new URL(urls[urls.length - 1]!).searchParams.get("code")!;
-  const login = async () => {
-    const r = await post("/api/session", { code: codeFromLastUrl() });
-    expect(r.status).toBe(200);
-    return (JSON.parse(r.body) as { token: string }).token;
-  };
-  return { handle, port, clock, urls, tick: () => ticks.forEach((f) => f()), tty, requests, origin, call, post, login, codeFromLastUrl };
-}
+const open = handles;
+afterEach(closeAll);
 
 /** Raw TCP, for requests node's http client will not build (HTTP/1.0, duplicate Host, CONNECT...). Resolves with whatever came back. */
 function raw(port: number, text: string): Promise<string> {
@@ -424,16 +347,27 @@ describe("no path or filename from a request is used", () => {
     expect((await f.post("/api/session", { code: "bad", file: "/etc/passwd", path: "../x" })).status).toBe(401);
   });
 
-  it("imports no fs, writes nothing to disk, and imports nothing from src/mcp", () => {
-    for (const file of ["src/ui/server.ts", "src/ui/requests.ts"]) {
+  it("imports no fs, writes nothing to disk itself, and nothing under src/ui imports src/mcp", () => {
+    // Task 13: server.ts additionally imports the redirect-page module and the route table (deliberate). The server
+    // and the route handlers never import fs: files are touched only by src/core (value-write, schema-edit) and by
+    // launch-file.ts, which writes only its own page under the OS temp directory.
+    const routeFiles = fs.readdirSync(path.resolve("src/ui/routes")).map((n) => `src/ui/routes/${n}`);
+    for (const file of ["src/ui/server.ts", "src/ui/requests.ts", ...routeFiles]) {
       const src = stripComments(fs.readFileSync(path.resolve(file), "utf8"));
       expect(src, file).not.toMatch(/node:fs|from "fs"|require\(["']fs/);
       expect(src, file).not.toMatch(/writeFile|appendFile|createWriteStream|mkdir|rename\(|unlink/);
-      expect(src, file).not.toMatch(/mcp\//);
-      const imports = [...src.matchAll(/from "([^"]+)"/g)].map((m) => m[1]!);
-      expect(imports.filter((i) => i.startsWith(".") && !/^\.\/requests\.js$|^\.\.\/core\/project\.js$/.test(i)), file).toEqual([]);
     }
+    for (const file of fs.readdirSync(path.resolve("src/ui"), { recursive: true }).map(String).filter((n) => n.endsWith(".ts"))) {
+      expect(stripComments(fs.readFileSync(path.resolve("src/ui", file), "utf8")), file).not.toMatch(/mcp\//);
+    }
+    const src = stripComments(fs.readFileSync(path.resolve("src/ui/server.ts"), "utf8"));
+    const imports = [...src.matchAll(/from "([^"]+)"/g)].map((m) => m[1]!);
+    expect(imports.filter((i) => i.startsWith(".")).sort()).toEqual(
+      ["../core/project.js", "./launch-file.js", "./requests.js", "./routes/index.js", "./routes/types.js"],
+    );
     expect(fs.readFileSync(path.resolve("src/ui/server.ts"), "utf8")).toMatch(/import type \{ Project \} from "\.\.\/core\/project\.js"/);
+    const launch = stripComments(fs.readFileSync(path.resolve("src/ui/launch-file.ts"), "utf8"));
+    expect(launch).not.toMatch(/from "\.\.?\//); // the page writer imports nothing from the project
   });
 
   it("has no top-level side effects: importing listens on nothing (startUi is the only entry)", () => {
