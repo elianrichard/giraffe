@@ -6,7 +6,10 @@ import * as path from "node:path";
 import { findProject, isValueFileName, type Project } from "../../src/core/project.js";
 import { listEnvWithNotes } from "../../src/core/status.js";
 import { isUnsafeText } from "../../src/core/text-safety.js";
-import { SchemaChangeError, approvePending, classifyCandidate, exposureIsModelled, submitAiChange, type SchemaChange } from "../../src/core/schema-edit.js";
+import { SchemaChangeError, approvePending, listPendingChanges, classifyCandidate, exposureIsModelled, submitAiChange, type SchemaChange } from "../../src/core/schema-edit.js";
+
+/** Task 13: approvePending requires the hash the UI showed; this is what GET /api/changes would return. */
+const hashOf = (pr: Project, id: string): string => listPendingChanges(pr).find((e) => e.id === id)?.hash ?? "0".repeat(64);
 
 let dir: string;
 let project: Project;
@@ -126,7 +129,7 @@ describe("I3b: names listEnv withholds for their VALUE or as bare keys never cha
     const r = submitAiChange(project, { kind: "add", key: "NEWK", description: "", type: "string" });
     expect(r.status).toBe("pending");
     expect(read(".env.schema")).toBe("# @sensitive\nDB_PASS=\n");
-    approvePending(findProject(dir), r.id);
+    approvePending(findProject(dir), r.id, hashOf(findProject(dir), r.id));
     expect(read(".env.schema")).toBe("# @sensitive\nDB_PASS=\n\n# @sensitive\n# @type=string\nNEWK=\n");
     expect(outcome({ kind: "rename", from: "DB_PASS", to: "DATABASE_PASSWORD" })).toBe("applied");
   });

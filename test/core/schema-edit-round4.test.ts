@@ -7,12 +7,16 @@ import { findProject, type Project } from "../../src/core/project.js";
 import {
   SchemaChangeError,
   approvePending,
+  listPendingChanges,
   classifyChange,
   submitAiChange,
   undeclaredReferencesExist,
   type SchemaChange,
 } from "../../src/core/schema-edit.js";
 import { parseSchema } from "../../src/core/schema.js";
+
+/** Task 13: approvePending requires the hash the UI showed; this is what GET /api/changes would return. */
+const hashOf = (pr: Project, id: string): string => listPendingChanges(pr).find((e) => e.id === id)?.hash ?? "0".repeat(64);
 
 let dir: string;
 let project: Project;
@@ -34,7 +38,7 @@ const heldThenApproved = (c: SchemaChange, approved: string) => {
   const r = submitAiChange(project, c);
   expect(r.status, JSON.stringify(c)).toBe("pending");
   expect(read(".env.schema")).toBe(before);
-  approvePending(project, r.id);
+  approvePending(project, r.id, hashOf(project, r.id));
   expect(read(".env.schema")).toBe(approved);
 };
 const applied = (c: SchemaChange) => {

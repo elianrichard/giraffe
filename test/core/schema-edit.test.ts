@@ -8,6 +8,7 @@ import { listEnv } from "../../src/core/status.js";
 import {
   SchemaChangeError,
   approvePending,
+  listPendingChanges,
   classifyCandidate,
   classifyChange,
   readChangeLog,
@@ -16,6 +17,9 @@ import {
   undoChange,
   type SchemaChange,
 } from "../../src/core/schema-edit.js";
+
+/** Task 13: approvePending requires the hash the UI showed; this is what GET /api/changes would return. */
+const hashOf = (pr: Project, id: string): string => listPendingChanges(pr).find((e) => e.id === id)?.hash ?? "0".repeat(64);
 
 // Failure injection for atomicWriteFile (same pattern as guarded-write.test.ts).
 const hook = vi.hoisted(() => ({ next: [] as Array<((p: string, d: Uint8Array) => void) | null> }));
@@ -118,7 +122,7 @@ describe("brief: named behaviours", () => {
     const r = submit({ kind: "add", key: "TOKEN", description: "", sensitive: true, type: "string(minLength=8)" });
     expect(r.status).toBe("pending");
     expect(schema()).toBe(SCHEMA);
-    approvePending(project, r.id);
+    approvePending(project, r.id, hashOf(project, r.id));
     expect(schema()).toBe(`${SCHEMA}\n# @sensitive\n# @type=string(minLength=8)\nTOKEN=\n`);
   });
 
@@ -156,7 +160,7 @@ describe("brief: named behaviours", () => {
     expect(r.status).toBe("pending");
     expect(schema()).toBe(SCHEMA);
     expect(read(".env")).toBe(ENV);
-    approvePending(project, r.id);
+    approvePending(project, r.id, hashOf(project, r.id));
     expect(schema()).toBe(SCHEMA.replace("API_KEY=", "STRIPE_KEY="));
     expect(read(".env")).toBe(ENV.replace("API_KEY=", "STRIPE_KEY="));
     expect(read(".env.local")).toBe(ENV_LOCAL.replace("API_KEY=", "STRIPE_KEY="));
@@ -167,7 +171,7 @@ describe("brief: named behaviours", () => {
     const r = submit({ kind: "rename", from: "BASE_URL", to: "PUBLIC_URL" });
     expect(r.status).toBe("pending");
     expect(read(".env")).toBe(ENV);
-    approvePending(project, r.id);
+    approvePending(project, r.id, hashOf(project, r.id));
     expect(read(".env")).toBe(ENV.replace("BASE_URL=", "PUBLIC_URL="));
     expect(schema()).toBe(SCHEMA.replace("BASE_URL=", "PUBLIC_URL="));
   });
@@ -219,7 +223,7 @@ describe("brief: named behaviours", () => {
     submit({ kind: "set-sensitive", key: "API_KEY", sensitive: false });
     submit({ kind: "set-constraint", key: "API_KEY", decorator: "@type=string(minLength=3)" });
     const r = submit({ kind: "rename", from: "API_KEY", to: "STRIPE_KEY" });
-    approvePending(project, r.id);
+    approvePending(project, r.id, hashOf(project, r.id));
     // an AI attempt to put the secret into the committed schema is rejected and not echoed
     expect(codeOf(() => submit({ kind: "set-description", key: "PORT", description: `${SECRET}\n# @sensitive=false` }))).toBe("INVALID_TEXT");
     const files = stateFiles().filter((f) => !f.includes(`${path.sep}snapshots${path.sep}`));
@@ -236,7 +240,7 @@ describe("anti-bypass", () => {
     const r = submit({ kind: "add", key: "PUBLIC_FLAG", description: "flag", sensitive: false });
     expect(r.status).toBe("pending");
     expect(schema()).toBe(SCHEMA);
-    approvePending(project, r.id);
+    approvePending(project, r.id, hashOf(project, r.id));
     expect(schema()).toBe(`${SCHEMA}\n# flag\n# @sensitive=false\nPUBLIC_FLAG=\n`);
     expect(itemOf("PUBLIC_FLAG")!.sensitive).toBe(false);
   });
@@ -249,7 +253,7 @@ describe("anti-bypass", () => {
       const r = submit({ kind: "set-constraint", key: "PORT", decorator: d });
       expect(r.status).toBe("pending");
       expect(schema()).toBe(SCHEMA);
-      approvePending(project, r.id);
+      approvePending(project, r.id, hashOf(project, r.id));
       expect(schema()).toBe(SCHEMA.replace("# @sensitive=false\nPORT=3000", `# @sensitive=false\n# ${d}\nPORT=3000`));
     }
     const refused = [
@@ -332,7 +336,7 @@ describe("anti-bypass", () => {
   it("remove then add of a key that has a value, with sensitive:false, is widening", () => {
     const removal = submit({ kind: "remove", key: "API_KEY" });
     expect(removal.status).toBe("pending"); // ruling R2: a secret key with a value
-    approvePending(project, removal.id);
+    approvePending(project, removal.id, hashOf(project, removal.id));
     const r = submit({ kind: "add", key: "API_KEY", description: "back", sensitive: false });
     expect(r.status).toBe("pending");
     // also: re-adding with a constraint on a key that has a value is held
@@ -371,7 +375,7 @@ describe("anti-bypass", () => {
     write(".env", `${ENV}OTHER_UNDECLARED=x\n`);
     const held = submit({ kind: "rename", from: "DB_PASS", to: "OTHER_UNDECLARED" });
     expect(held.status).toBe("pending");
-    expect(codeOf(() => approvePending(project, held.id))).toBe("STALE");
+    expect(codeOf(() => approvePending(project, held.id, hashOf(project, held.id)))).toBe("STALE");
   });
 });
 
@@ -514,7 +518,7 @@ describe("rulings", () => {
     // a detached block with decorators is a header giraffe cannot model (varlock rejects it): held; approved by the user
     const r = submit({ kind: "add", key: "K", description: "" });
     expect(r.status).toBe("pending");
-    approvePending(project, r.id);
+    approvePending(project, r.id, hashOf(project, r.id));
     expect(itemOf("K")!.sensitive).toBe(true);
     expect(loadSchema(p(".env.schema")).find((i) => i.key === "K")!.sensitive).toBe(true);
   });
@@ -533,7 +537,7 @@ describe("rulings", () => {
     refresh();
     const r = submit({ kind: "rename", from: "API_KEY", to: "TOKEN" });
     expect(r.status).toBe("pending");
-    approvePending(project, r.id);
+    approvePending(project, r.id, hashOf(project, r.id));
     expect(read(".env")).toBe(ENV.replace("API_KEY=", "TOKEN="));
     expect(read(".env.local")).toBe(ENV_LOCAL.replace("API_KEY=", "TOKEN="));
     expect(read(".env.prod")).toBe(`TOKEN="${SECRET}"\n`);
@@ -548,7 +552,7 @@ describe("rulings", () => {
     refresh();
     const r = submit({ kind: "rename", from: "API_KEY", to: "TOKEN" });
     hook.next = [null, failBefore]; // .env ok, .env.local fails before landing
-    expect(codeOf(() => approvePending(project, r.id))).toBe("GUARD");
+    expect(codeOf(() => approvePending(project, r.id, hashOf(project, r.id)))).toBe("GUARD");
     expect(read(".env")).toBe(ENV);
     expect(read(".env.local")).toBe(ENV_LOCAL);
     expect(schema()).toBe(SCHEMA);
@@ -560,13 +564,13 @@ describe("rulings", () => {
     refresh();
     const r = submit({ kind: "rename", from: "API_KEY", to: "TOKEN" });
     hook.next = [null, null, failBefore]; // both value files land, the schema fails
-    expect(codeOf(() => approvePending(project, r.id))).toBe("GUARD");
+    expect(codeOf(() => approvePending(project, r.id, hashOf(project, r.id)))).toBe("GUARD");
     expect(read(".env")).toBe(ENV);
     expect(read(".env.local")).toBe(ENV_LOCAL);
     expect(schema()).toBe(SCHEMA);
     expect(readChangeLog(project).some((e) => e.id === r.id && e.status === "applied")).toBe(false);
     // still pending (a transient failure): it can be approved later
-    approvePending(project, r.id);
+    approvePending(project, r.id, hashOf(project, r.id));
     expect(read(".env")).toBe(ENV.replace("API_KEY=", "TOKEN="));
   });
 
@@ -575,7 +579,7 @@ describe("rulings", () => {
     refresh();
     const r = submit({ kind: "rename", from: "API_KEY", to: "TOKEN" });
     hook.next = [null, failBefore, failBefore]; // .env lands, .env.local fails, rolling .env back fails
-    expect(codeOf(() => approvePending(project, r.id))).toBe("INCONSISTENT");
+    expect(codeOf(() => approvePending(project, r.id, hashOf(project, r.id)))).toBe("INCONSISTENT");
     const last = readChangeLog(project).at(-1)!;
     expect(last).toMatchObject({ id: r.id, reason: "INCONSISTENT" });
     expect(last.status).not.toBe("applied");
@@ -629,9 +633,9 @@ describe("rulings", () => {
   it("I: approve re-validates against the CURRENT schema; an incompatible change rejects the entry", () => {
     const r = submit({ kind: "set-sensitive", key: "DB_PASS", sensitive: false });
     write(".env.schema", SCHEMA.replace("# Database password\n# @sensitive\nDB_PASS=\n\n", ""));
-    expect(codeOf(() => approvePending(project, r.id))).toBe("STALE");
+    expect(codeOf(() => approvePending(project, r.id, hashOf(project, r.id)))).toBe("STALE");
     expect(readChangeLog(project).at(-1)).toMatchObject({ id: r.id, status: "rejected", reason: "STALE" });
-    expect(codeOf(() => approvePending(project, r.id))).toBe("NOT_FOUND");
+    expect(codeOf(() => approvePending(project, r.id, hashOf(project, r.id)))).toBe("NOT_FOUND");
   });
 
   it("I: approve never trusts a tampered pending file", () => {
@@ -640,7 +644,7 @@ describe("rulings", () => {
     const data = JSON.parse(fs.readFileSync(file, "utf8"));
     data.entries[0].change = { kind: "set-description", key: "DB_PASS", description: "x\n# @sensitive=false" };
     fs.writeFileSync(file, JSON.stringify(data));
-    expect(codeOf(() => approvePending(project, r.id))).toBe("STALE");
+    expect(codeOf(() => approvePending(project, r.id, hashOf(project, r.id)))).toBe("STALE");
     expect(schema()).toBe(SCHEMA);
   });
 
@@ -650,7 +654,7 @@ describe("rulings", () => {
     const data = JSON.parse(fs.readFileSync(file, "utf8"));
     data.entries[0].change = { kind: "set-constraint", key: "DB_PASS", decorator: "@sensitive=false" };
     fs.writeFileSync(file, JSON.stringify(data));
-    expect(codeOf(() => approvePending(project, r.id))).toBe("STALE");
+    expect(codeOf(() => approvePending(project, r.id, hashOf(project, r.id)))).toBe("STALE");
     expect(schema()).toBe(SCHEMA);
   });
 
@@ -658,7 +662,7 @@ describe("rulings", () => {
     const r = submit({ kind: "set-sensitive", key: "DB_PASS", sensitive: false });
     rejectPending(project, r.id);
     expect(readChangeLog(project).at(-1)).toMatchObject({ id: r.id, status: "rejected", actor: "user" });
-    expect(codeOf(() => approvePending(project, r.id))).toBe("NOT_FOUND");
+    expect(codeOf(() => approvePending(project, r.id, hashOf(project, r.id)))).toBe("NOT_FOUND");
     expect(codeOf(() => rejectPending(project, r.id))).toBe("NOT_FOUND");
   });
 
@@ -676,7 +680,7 @@ describe("rulings", () => {
   it("I: ids are validated (no path traversal into snapshots)", () => {
     for (const id of ["../../etc/passwd", "", "x".repeat(36), "00000000-0000-0000-0000-000000000000"]) {
       expect(codeOf(() => undoChange(project, id))).toBe("NOT_FOUND");
-      expect(codeOf(() => approvePending(project, id))).toBe("NOT_FOUND");
+      expect(codeOf(() => approvePending(project, id, hashOf(project, id)))).toBe("NOT_FOUND");
     }
   });
 

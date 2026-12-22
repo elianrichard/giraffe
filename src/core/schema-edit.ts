@@ -87,6 +87,7 @@ export type SchemaChangeCode =
   | "STALE"
   | "STATE_UNSAFE"
   | "LOCKED"
+  | "CHANGED"
   | "RESTORE_FAILED"
   | "LOG_FAILED";
 
@@ -108,6 +109,7 @@ const MESSAGES: Record<SchemaChangeCode, string> = {
   STALE: "The change no longer applies to the current schema; it was rejected.",
   STATE_UNSAFE: "giraffe's state directory (.giraffe) is not a plain directory of plain files; nothing was changed.",
   LOCKED: "Another giraffe process is changing the schema; try again.",
+  CHANGED: "This change is not the one you reviewed, so it was not applied. Review it again.",
   RESTORE_FAILED: "A write failed and the original could not be restored; the schema or value files may be inconsistent. Check them.",
   LOG_FAILED: "The change log could not be written; the change itself may have been made. Check the schema and .giraffe.",
 };
@@ -864,6 +866,12 @@ function writePending(dir: string, entries: PendingEntry[]): void {
   }
 }
 
+/** How a caller waits for `.giraffe/lock`. `wait: false` never sleeps: a held lock fails LOCKED at once (servers). */
+export interface LockOptions {
+  /** Default true: wait up to 1.5 s (blocking the thread; CLI and MCP tool calls). */
+  wait?: boolean;
+}
+
 const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 function lockIsStale(content: string): boolean {
@@ -885,7 +893,7 @@ function lockIsStale(content: string): boolean {
  * schema, pending.json and the log: everything that reads-modifies-writes them runs under this lock. A lock older than
  * 30 s or whose process is gone is taken over. Residual race: two processes taking over the same stale lock at once.
  */
-function withLock<T>(project: Project, fn: (dir: string) => T): T {
+function withLock<T>(project: Project, fn: (dir: string) => T, opts: LockOptions = {}): T {
   const dir = stateDir(project, true)!;
   const path = stateFile(dir, "lock");
   // Every state file must be usable BEFORE anything is written: a log that cannot be appended after a write would hide it.
@@ -913,7 +921,7 @@ function withLock<T>(project: Project, fn: (dir: string) => T): T {
       if (readState(path)?.toString("utf8") === held) fs.rmSync(path, { force: true });
       continue;
     }
-    if (Date.now() > deadline) return fail("LOCKED");
+    if (opts.wait === false || Date.now() > deadline) return fail("LOCKED");
     sleep(25);
   }
   try {
@@ -925,6 +933,61 @@ function withLock<T>(project: Project, fn: (dir: string) => T): T {
       // best effort
     }
   }
+}
+
+/**
+ * Run `fn` holding `.giraffe/lock`, the lock every schema read-modify-write takes. Value writes (src/core/value-write.ts)
+ * take it too, so a value cannot appear between an AI edit's classification and its write. Creates `.giraffe/` (0700,
+ * git-ignored) if needed. Throws SchemaChangeError LOCKED (held; immediately with `wait: false`) or STATE_UNSAFE.
+ */
+export function withStateLock<T>(project: Project, fn: () => T, opts: LockOptions = {}): T {
+  return withLock(project, () => fn(), opts);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Approval binding: the hash of what the user saw
+
+/** Deterministic JSON: object keys sorted (recursively), arrays in order, no whitespace. */
+function canonicalJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+  if (typeof v === "object" && v !== null) {
+    const o = v as Record<string, unknown>;
+    const keys = Object.keys(o).filter((k) => o[k] !== undefined).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(o[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v) ?? "null";
+}
+
+/**
+ * THE approval hash (the only place it is computed): SHA-256 hex of the canonical JSON of a pending change, `{id,
+ * change}`. The UI shows the change with this hash and sends it back on approve; approvePending recomputes it from what
+ * is stored at that moment, so an entry swapped between display and click is never applied.
+ */
+export function changeHash(entry: { id: string; change: unknown }): string {
+  return crypto.createHash("sha256").update(canonicalJson({ id: entry.id, change: entry.change }), "utf8").digest("hex");
+}
+
+/** The stored change as it is shown and hashed: re-validated by parseChange, or null when it no longer parses. */
+function shownChange(raw: unknown): SchemaChange | null {
+  try {
+    return parseChange(raw);
+  } catch {
+    return null;
+  }
+}
+const hashOfStored = (e: PendingEntry) => {
+  const shown = shownChange(e.change);
+  return changeHash({ id: e.id, change: shown ?? e.change });
+};
+
+/**
+ * The held changes, oldest first, each with its approval hash (changeHash). `change` is null when the stored entry no
+ * longer parses (it can still be rejected). Read-only, takes no lock. Throws SchemaChangeError STATE_UNSAFE.
+ */
+export function listPendingChanges(project: Project): Array<{ id: string; at: string; change: SchemaChange | null; hash: string }> {
+  const dir = stateDir(project, false);
+  if (!dir) return [];
+  return readPending(dir).map((e) => ({ id: e.id, at: typeof e.at === "string" ? e.at : "", change: shownChange(e.change), hash: hashOfStored(e) }));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1350,14 +1413,17 @@ const STALE_CODES = new Set<SchemaChangeCode>(["INVALID_INPUT", "INVALID_TEXT", 
  * USER-ONLY (never expose through MCP). Apply a held change as the user. Nothing stored is trusted: the change is
  * re-validated and re-planned against the CURRENT schema. If it no longer fits (key gone, now exists, cannot be edited
  * safely, input invalid) the entry is REJECTED (removed, logged `rejected` reason STALE) and STALE is thrown. Transient
- * failures (I/O, concurrent modification, lock) leave it pending.
+ * failures (I/O, concurrent modification, lock) leave it pending. `expectedHash` (REQUIRED) is the changeHash the user
+ * was shown: if the stored entry no longer hashes to it, CHANGED is thrown and nothing is applied or removed.
  */
-export function approvePending(project: Project, id: string): void {
+export function approvePending(project: Project, id: string, expectedHash: string, opts: LockOptions = {}): void {
   if (typeof id !== "string" || !ID.test(id)) fail("NOT_FOUND");
   withLock(project, (dir) => {
     const pending = readPending(dir);
     const entry = pending.find((e) => e.id === id);
     if (!entry) return fail("NOT_FOUND");
+    // Bound to what the user saw: checked before anything else, and a mismatch keeps the entry pending (not STALE).
+    if (typeof expectedHash !== "string" || hashOfStored(entry) !== expectedHash) return fail("CHANGED");
     const drop = () => writePending(dir, pending.filter((e) => e.id !== id));
     let change: SchemaChange;
     let prepared: ReturnType<typeof prepare>;
@@ -1380,11 +1446,11 @@ export function approvePending(project: Project, id: string): void {
     }
     apply(live, dir, id, "user", change, prepared.path, prepared.bytes, prepared.plan);
     drop();
-  });
+  }, opts);
 }
 
 /** USER-ONLY (never expose through MCP). Discard a held change and log the rejection. */
-export function rejectPending(project: Project, id: string): void {
+export function rejectPending(project: Project, id: string, opts: LockOptions = {}): void {
   if (typeof id !== "string" || !ID.test(id)) fail("NOT_FOUND");
   withLock(project, (dir) => {
     const pending = readPending(dir);
@@ -1398,7 +1464,7 @@ export function rejectPending(project: Project, id: string): void {
       change = { kind: "remove", key: "" };
     }
     appendLog(project, { id, at: new Date().toISOString(), actor: "user", change, status: "rejected", reason: "USER_REJECTED" });
-  });
+  }, opts);
 }
 
 /**
@@ -1407,7 +1473,7 @@ export function rejectPending(project: Project, id: string): void {
  * status is `applied`. Undoing a rename also renames the key back in the value files (value files first, schema last,
  * with rollback).
  */
-export function undoChange(project: Project, id: string): void {
+export function undoChange(project: Project, id: string, opts: LockOptions = {}): void {
   if (typeof id !== "string" || !ID.test(id)) fail("NOT_FOUND");
   withLock(project, (dir) => {
     const history = readChangeLog(project).filter((e) => e.id === id);
@@ -1454,5 +1520,5 @@ export function undoChange(project: Project, id: string): void {
       throw err;
     }
     appendLog(project, { id, at: new Date().toISOString(), actor: "user", change: c, status: "undone", ...(durable ? {} : { durable: false }) });
-  });
+  }, opts);
 }

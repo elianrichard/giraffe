@@ -5,8 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { findProject, type Project } from "../../src/core/project.js";
 import { listEnv } from "../../src/core/status.js";
-import { SchemaChangeError, approvePending, classifyChange, submitAiChange, type SchemaChange } from "../../src/core/schema-edit.js";
+import { SchemaChangeError, approvePending, listPendingChanges, classifyChange, submitAiChange, type SchemaChange } from "../../src/core/schema-edit.js";
 import { parseSchema } from "../../src/core/schema.js";
+
+/** Task 13: approvePending requires the hash the UI showed; this is what GET /api/changes would return. */
+const hashOf = (pr: Project, id: string): string => listPendingChanges(pr).find((e) => e.id === id)?.hash ?? "0".repeat(64);
 
 let dir: string;
 let project: Project;
@@ -235,11 +238,11 @@ describe("behaviour matrix on a stock `varlock init` schema (pinned: the AI feat
     const held = submitAiChange(project, { kind: "set-sensitive", key: "PORT", sensitive: true });
     expect(held.status).toBe("pending");
     expect(read(".env.schema")).toBe(STOCK);
-    approvePending(project, held.id);
+    approvePending(project, held.id, hashOf(project, held.id));
     expect(read(".env.schema")).toBe(STOCK.replace("# @required\nPORT=", "# @required\n# @sensitive\nPORT="));
     // approving a held change applies the exact intended bytes
     const r = submitAiChange(project, { kind: "remove", key: "API_KEY" });
-    approvePending(project, r.id);
+    approvePending(project, r.id, hashOf(project, r.id));
     expect(read(".env.schema")).not.toContain("API_KEY=");
   });
 });

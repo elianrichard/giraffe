@@ -10,11 +10,15 @@ import { isUnsafeText } from "../../src/core/text-safety.js";
 import {
   SchemaChangeError,
   approvePending,
+  listPendingChanges,
   classifyCandidate,
   readChangeLog,
   submitAiChange,
   type SchemaChange,
 } from "../../src/core/schema-edit.js";
+
+/** Task 13: approvePending requires the hash the UI showed; this is what GET /api/changes would return. */
+const hashOf = (pr: Project, id: string): string => listPendingChanges(pr).find((e) => e.id === id)?.hash ?? "0".repeat(64);
 
 const hook = vi.hoisted(() => ({ next: [] as Array<((p: string, d: Uint8Array) => void) | null> }));
 vi.mock("../../src/core/atomic-write.js", async (orig) => {
@@ -88,7 +92,7 @@ describe("C1: the project is re-discovered under the lock; rename targets inheri
     const serverProject = findProject(dir);
     write(".env.local", `STRIPE_KEY=${SECRET}\n`);
     const r = submit({ kind: "remove", key: "STRIPE_KEY" }, serverProject);
-    approvePending(serverProject, r.id);
+    approvePending(serverProject, r.id, hashOf(serverProject, r.id));
     expect(outcome({ kind: "rename", from: "BASE_URL", to: "STRIPE_KEY" }, serverProject)).toBe("pending");
     expect(entry("STRIPE_KEY")!.sensitive).toBe(true);
     expect(read(".env.schema")).not.toContain("STRIPE_KEY=");
@@ -110,7 +114,7 @@ describe("C1: the project is re-discovered under the lock; rename targets inheri
     const r = submit({ kind: "rename", from: "A", to: "B" }, serverProject);
     expect(r.status).toBe("pending");
     write(".env.local", "A=2\n");
-    approvePending(serverProject, r.id);
+    approvePending(serverProject, r.id, hashOf(serverProject, r.id));
     expect(read(".env")).toBe("B=1\n");
     expect(read(".env.local")).toBe("B=2\n");
   });
@@ -128,7 +132,7 @@ describe("I1: 'secret' includes the layered (value-file) sensitivity", () => {
     expect(r.status).toBe("pending");
     expect(outcome({ kind: "set-description", key: "PORT", description: "port" })).toBe("pending");
     expect(read(".env.schema")).toBe(SCHEMA);
-    approvePending(findProject(dir), r.id);
+    approvePending(findProject(dir), r.id, hashOf(findProject(dir), r.id));
     expect(read(".env.schema")).toBe("# @sensitive=false\nPORT=\n\n# other\n# @sensitive=false\nOTHER=\n");
     write(".env.schema", SCHEMA);
     expect(entry("PORT")!.sensitive).toBe(true);
@@ -181,7 +185,7 @@ describe("I2: decorators are replaced in place; @sensitive/@public order never c
     const r = submit({ kind: "set-constraint", key: "K", decorator: "@type=url" });
     expect(r.status).toBe("pending");
     expect(read(".env.schema")).toBe("# token\n# @type=string\n# @required\nK=\n");
-    approvePending(findProject(dir), r.id);
+    approvePending(findProject(dir), r.id, hashOf(findProject(dir), r.id));
     expect(read(".env.schema")).toBe("# token\n# @type=url\n# @required\nK=\n");
     expect(order(read(".env.schema"))).toEqual(["type", "required"]);
   });
@@ -342,7 +346,7 @@ describe("minors", () => {
     // .env ok, .env.local ok, schema fails, rollback of .env.local fails, rollback of .env must still run
     hook.next = [null, null, failBefore, failBefore];
     try {
-      approvePending(project, r.id);
+      approvePending(project, r.id, hashOf(project, r.id));
       throw new Error("expected a throw");
     } catch (e) {
       expect((e as SchemaChangeError).code).toBe("INCONSISTENT");
