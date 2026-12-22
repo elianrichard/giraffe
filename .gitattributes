@@ -1,0 +1,4 @@
+# Check out text with LF on every OS, so tests that compare bytes behave the same on Windows.
+* text=auto eol=lf
+# Fixtures are byte-exact test data (CRLF, BOM): never convert them.
+test/fixtures/** -text

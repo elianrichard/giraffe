@@ -1,0 +1,26 @@
+# gitleaks findings reviewed as FAKE test values (sentinels and made-up tokens that prove giraffe never leaks them).
+# Reviewed 2026-12-23. Format: commit:file:rule:line. Never add a real credential here: remove it from history instead.
+288cdeb879974aec3aa2ae173738172645bbd4b9:test/core/check-parity.test.ts:generic-api-key:30
+2a951e5de8c7ae02c1f07e21b19f94ce97a12351:test/core/status.test.ts:generic-api-key:549
+2a951e5de8c7ae02c1f07e21b19f94ce97a12351:test/core/status.test.ts:generic-api-key:558
+2a951e5de8c7ae02c1f07e21b19f94ce97a12351:test/core/status.test.ts:private-key:494
+3eefed10a0519ec9cc85575ac99fef864a791db5:test/core/schema.test.ts:generic-api-key:467
+3eefed10a0519ec9cc85575ac99fef864a791db5:test/core/status.test.ts:stripe-access-token:706
+3eefed10a0519ec9cc85575ac99fef864a791db5:test/core/status.test.ts:stripe-access-token:709
+3eefed10a0519ec9cc85575ac99fef864a791db5:test/core/status.test.ts:stripe-access-token:710
+3eefed10a0519ec9cc85575ac99fef864a791db5:test/core/status.test.ts:stripe-access-token:716
+4898eba65915d1f28cf6582e4e53a7386a16a30f:test/core/schema-secure-read-window.test.ts:generic-api-key:18
+5c5d7a18ff12b4d239a1f816c1e3ce952139e998:test/ui/api.test.ts:generic-api-key:373
+5c5d7a18ff12b4d239a1f816c1e3ce952139e998:test/ui/api.test.ts:stripe-access-token:28
+7e769d7e9f651544bb2a7e2c35c48f6ac4fd4119:test/core/schema-edit-round3.test.ts:stripe-access-token:197
+7e8beabd91771525e87edb2f3b723b7c17e19192:test/core/schema-edit-fixes.test.ts:generic-api-key:35
+a060f9581f9a1cd6e25bda3b598afcbca04d5ae9:test/core/fix-round4.test.ts:generic-api-key:32
+b6f0c2ed72fb5f5d800c5bc40dc84db8b3651755:test/core/check.test.ts:github-pat:525
+b6f0c2ed72fb5f5d800c5bc40dc84db8b3651755:test/core/check.test.ts:stripe-access-token:526
+c8aa4009922c65419b2148e85ad04bf6efa4f281:test/core/schema-secure-read.test.ts:generic-api-key:18
+c8aa4009922c65419b2148e85ad04bf6efa4f281:test/mcp/fix2.test.ts:generic-api-key:124
+c8aa4009922c65419b2148e85ad04bf6efa4f281:test/mcp/fix2.test.ts:generic-api-key:15
+d3f06c3351b4c287b9b49752fab474d5d7e9e268:test/core/schema-edit.test.ts:generic-api-key:38
+d726cf6bf312d70b875c2135c72f30a39dcf8a27:test/core/example.test.ts:stripe-access-token:37
+d726cf6bf312d70b875c2135c72f30a39dcf8a27:test/core/example.test.ts:stripe-access-token:75
+e25e745b19d40f3ad9903e1ce688c703b84039d1:test/core/guarded-write.test.ts:generic-api-key:35

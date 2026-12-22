@@ -1,0 +1,57 @@
+name: Bug report
+description: Something in giraffe does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste a real secret value, a `.env` file, or output that could contain one. Use a made-up value that
+        shows the problem. `giraffe check` output is safe to share: it never prints values.
+        Security problems go through SECURITY.md, not an issue.
+  - type: input
+    id: giraffe-version
+    attributes:
+      label: giraffe version
+      description: Output of `giraffe --version`.
+    validations:
+      required: true
+  - type: input
+    id: node-version
+    attributes:
+      label: Node version
+      description: Output of `node --version`.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      description: For example macOS 26.2, Ubuntu 24.04, Windows 11.
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: AI agent and version
+      description: For example Claude Code 2.x (from `claude --version`), or "none" if you used only the CLI or browser page.
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The command you ran and what it printed (with any values replaced).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: schema
+    attributes:
+      label: A minimal .env.schema that shows it (optional)
+      description: Keys, decorators and comments only. Leave values empty or made up.
+      render: shell
