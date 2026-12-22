@@ -159,3 +159,46 @@ describe("RequestStore", () => {
     expect(JSON.stringify(await s.await(id, 0))).toBe('{"A":"set"}');
   });
 });
+
+describe("RequestStore: Task 13 additions", () => {
+  it("openRequests lists live requests that still have unset keys (ids and key names only)", () => {
+    let t = 0;
+    const s = new RequestStore({ now: () => t });
+    const a = s.create(["A", "B"]);
+    const b = s.create(["C"]);
+    expect(s.openRequests()).toEqual([
+      { id: a, keys: ["A", "B"], set: [] },
+      { id: b, keys: ["C"], set: [] },
+    ]);
+    s.markSet(b, "C");
+    s.markSet(a, "A");
+    expect(s.openRequests()).toEqual([{ id: a, keys: ["A", "B"], set: ["A"] }]);
+    t += 60 * 60 * 1000;
+    expect(s.openRequests()).toEqual([]);
+  });
+
+  it("markKeySet marks the key in every live request that contains it, and returns how many", async () => {
+    const s = new RequestStore();
+    const a = s.create(["A", "B"]);
+    const b = s.create(["A"]);
+    const c = s.create(["C"]);
+    expect(s.markKeySet("A")).toBe(2);
+    expect(await s.await(b, 0)).toEqual({ A: "set" });
+    expect(await s.await(a, 0)).toEqual({ A: "set", B: "not set" });
+    expect(await s.await(c, 0)).toEqual({ C: "not set" });
+    expect(s.markKeySet("Z")).toBe(0);
+  });
+
+  it("prototype-named keys are plain data in requests and await results (read with Object.hasOwn)", async () => {
+    const s = new RequestStore();
+    const id = s.create(["__proto__", "constructor"]);
+    s.markKeySet("__proto__");
+    const r = await s.await(id, 0);
+    expect(Object.hasOwn(r, "__proto__")).toBe(true);
+    expect(Object.hasOwn(r, "constructor")).toBe(true);
+    expect(Object.getPrototypeOf(r)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(r, "__proto__")?.value).toBe("set");
+    expect(Object.getOwnPropertyDescriptor(r, "constructor")?.value).toBe("not set");
+    expect(Object.hasOwn(r, "toString")).toBe(false);
+  });
+});

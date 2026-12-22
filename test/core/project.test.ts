@@ -9,6 +9,7 @@ import {
   findProject,
   gitignoreWarnings,
   NoSchemaError,
+  projectAtRoot,
   resolveAllowedPath,
   resolveCreatablePath,
   VALUE_FILE_LOAD_ORDER,
@@ -368,5 +369,20 @@ describe("gitignoreWarnings", () => {
 
   it("does nothing when there are no value files", () => {
     expect(gitignoreWarnings(findProject(dir))).toEqual([]);
+  });
+});
+
+describe("projectAtRoot (Task 13: the UI server re-reads the project on every request)", () => {
+  it("an absent schema is the plain NoSchemaError; a present but unacceptable one is the refused variant", () => {
+    expect(projectAtRoot(dir).root).toBe(root);
+    fs.rmSync(path.join(dir, ".env.schema"));
+    const absent = thrown(() => projectAtRoot(dir)) as NoSchemaError;
+    expect(absent).toBeInstanceOf(NoSchemaError);
+    expect(absent.refused).toBe(false);
+    fs.symlinkSync(path.join(outside, "x"), path.join(dir, ".env.schema"));
+    expect((thrown(() => projectAtRoot(dir)) as NoSchemaError).refused).toBe(true);
+    fs.rmSync(path.join(dir, ".env.schema"));
+    fs.mkdirSync(path.join(dir, ".env.schema"));
+    expect((thrown(() => projectAtRoot(dir)) as NoSchemaError).refused).toBe(true);
   });
 });

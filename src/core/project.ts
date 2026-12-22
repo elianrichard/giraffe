@@ -138,7 +138,15 @@ export function projectAtRoot(root: string): Project {
     throw new NoSchemaError();
   }
   const schemaPath = allowedRealPath(dir, SCHEMA_NAME);
-  if (schemaPath === undefined) throw new NoSchemaError(true);
+  if (schemaPath === undefined) {
+    let present = true;
+    try {
+      lstatSync(join(dir, SCHEMA_NAME));
+    } catch {
+      present = false;
+    }
+    throw new NoSchemaError(present); // absent: "run varlock init"; present but unacceptable: refused
+  }
   return { root: dir, schemaPath, valueFiles: listValueFiles(dir) };
 }
 

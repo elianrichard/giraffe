@@ -132,6 +132,29 @@ export class RequestStore {
     });
   }
 
+  /** Live requests that still have an unset key, oldest first: ids and key names only (for the browser form). */
+  openRequests(): Array<{ id: string; keys: string[]; set: string[] }> {
+    this.#purge();
+    const out: Array<{ id: string; keys: string[]; set: string[] }> = [];
+    for (const [id, e] of this.#entries) {
+      if (e.set.size < e.keys.length) out.push({ id, keys: e.keys.slice(), set: e.keys.filter((k) => e.set.has(k)) });
+    }
+    return out;
+  }
+
+  /** Marks `key` set in every live request that asks for it (a saved value completes them all). Returns how many. */
+  markKeySet(key: string): number {
+    this.#purge();
+    let n = 0;
+    for (const id of [...this.#entries.keys()]) {
+      const e = this.#entries.get(id);
+      if (!e || !e.keys.includes(key)) continue;
+      this.markSet(id, key);
+      n++;
+    }
+    return n;
+  }
+
   /** True while any live request still has a key not set. The UI server stays up while this is true. */
   hasPending(): boolean {
     this.#purge();
