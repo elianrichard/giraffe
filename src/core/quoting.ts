@@ -58,13 +58,30 @@ function editorAccepts(text: string): boolean {
   }
 }
 
+/**
+ * Which consumers misread the display fallback `"..."` (only `"` escaped). Observed in Task 16 with docker 29.8.2 and
+ * docker compose v5.5.0 (the varlock column is @env-spec/parser 0.6.4, varlock's parser, not the varlock CLI):
+ *  - docker run --env-file keeps the quotes and the backslashes: always a misread.
+ *  - compose, in double quotes, interpolates `$NAME` / `${...}`, turns `$$` into `$` and reads backslash escapes;
+ *    it leaves `$` before a digit, a trailing `$` and backticks alone (`"it's $5"` and `"it's a \"test\""` read exactly).
+ *  - varlock: whatever its parser reads back.
+ * A value with a line break keeps all three (the fallback text itself breaks the line).
+ */
+function fallbackMisreadBy(value: string, text: string): Consumer[] {
+  if (/[\r\n]/.test(value)) return [...ALL];
+  const out: Consumer[] = [];
+  if (parserReads(text) !== value) out.push("varlock");
+  if (/\\/.test(value) || /\$[A-Za-z_{$]/.test(value)) out.push("compose");
+  out.push("docker-run");
+  return out;
+}
+
 export function encodeValue(value: string): EncodedValue {
-  const fallback: EncodedValue = {
-    text: `"${value.replaceAll('"', '\\"')}"`,
-    misreadBy: [...ALL],
-    representable: false,
+  const fallback = (): EncodedValue => {
+    const text = `"${value.replaceAll('"', '\\"')}"`;
+    return { text, misreadBy: fallbackMisreadBy(value, text), representable: false };
   };
-  if (/[\r\n]/.test(value)) return fallback;
+  if (/[\r\n]/.test(value)) return fallback();
   for (const form of FORMS) {
     if (!form.applies(value)) continue;
     const text = form.wrap(value);
@@ -72,5 +89,5 @@ export function encodeValue(value: string): EncodedValue {
       return { text, misreadBy: [...form.misreadBy], representable: true };
     }
   }
-  return fallback;
+  return fallback();
 }

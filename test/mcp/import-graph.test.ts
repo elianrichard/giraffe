@@ -85,7 +85,7 @@ describe("MCP import graph", () => {
     const reach = closure(mcpFiles(), (e) => !e.dynamic);
     expect(reach.has("src/mcp/server.ts")).toBe(true);
     expect([...reach].filter((f) => f.startsWith("src/ui/"))).toEqual([]);
-    for (const banned of ["src/core/scan.ts", "src/core/value-write.ts", "src/core/check.ts", "src/core/gitignore-sync.ts"]) expect(reach.has(banned), banned).toBe(false);
+    for (const banned of ["src/core/scan.ts", "src/core/value-write.ts", "src/core/check.ts", "src/core/gitignore-sync.ts", "src/core/docker-parity.ts"]) expect(reach.has(banned), banned).toBe(false);
   });
 
   it("exactly one dynamic import reaches src/ui, and it is src/ui/server.ts", () => {

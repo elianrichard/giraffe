@@ -1,16 +1,63 @@
 import { LIMITS_STATEMENT } from '../agent/limits.js';
-import { formatCheck, hasProblems, runCheck } from '../core/check.js';
+import { formatCheck, hasProblems, runCheck, type ParityFeed } from '../core/check.js';
 import { NoSchemaError, findProject } from '../core/project.js';
 import type { Command, Io } from './index.js';
 
-/** `giraffe check`: exit 0 when nothing is wrong, 1 on any problem or when a check could not be completed, 2 on bad arguments. */
+const USAGE = 'Usage: giraffe check [--docker [--file <value file>] [--image <local image>]]';
+
+interface CheckArgs {
+  docker: boolean;
+  file: string;
+  image?: string;
+}
+
+function parseArgs(args: string[]): CheckArgs | null {
+  const out: CheckArgs = { docker: false, file: '.env' };
+  let fileGiven = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--docker' && !out.docker) out.docker = true;
+    else if ((a === '--file' || a === '--image') && i + 1 < args.length) {
+      const v = args[++i]!;
+      if (a === '--file') {
+        if (fileGiven) return null;
+        fileGiven = true;
+        out.file = v;
+      } else {
+        if (out.image !== undefined) return null;
+        out.image = v;
+      }
+    } else return null;
+  }
+  if (!out.docker && (fileGiven || out.image !== undefined)) return null;
+  return out;
+}
+
+/**
+ * `giraffe check`: exit 0 when nothing is wrong, 1 on any problem or when a check could not be completed, 2 on bad arguments.
+ * `--docker` (Task 16, CLI only) also runs the value-blind docker parity of one value file (default `.env`): varlock,
+ * docker compose and, with `--image <local image>`, docker run. docker-parity is loaded only then, with import().
+ */
 export async function runCheckCommand(cwd: string, args: string[], io: Io): Promise<number> {
-  if (args.length > 0) {
-    io.err('Usage: giraffe check');
+  const parsed = parseArgs(args);
+  if (parsed === null) {
+    io.err(USAGE);
     return 2;
   }
   try {
-    const report = runCheck(findProject(cwd));
+    const project = findProject(cwd);
+    let parity: ParityFeed | undefined;
+    if (parsed.docker) {
+      const { ParityRefusedError, runParityReport } = await import('../core/docker-parity.js');
+      try {
+        parity = runParityReport(project, parsed.file, { image: parsed.image });
+      } catch (e) {
+        // ParityRefusedError carries fixed text only; anything else gets fixed text too.
+        io.err(`giraffe check --docker: ${e instanceof ParityRefusedError ? e.message : 'cannot run parity checks (unexpected error)'}`);
+        return 1;
+      }
+    }
+    const report = runCheck(project, parity ? { parity } : {});
     io.out(`${formatCheck(report)}\n\n${LIMITS_STATEMENT}`);
     return hasProblems(report) ? 1 : 0;
   } catch (e) {

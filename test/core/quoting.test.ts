@@ -57,11 +57,19 @@ describe("encodeValue", () => {
     expect(encodeValue("#").text).toBe("'#'");
   });
 
-  it("value with a single quote and another special is representable false and misreadBy lists all three", () => {
+  // Task 16 (observed with docker 29.8.2, compose v5.5.0; the varlock column is @env-spec/parser 0.6.4, not the CLI):
+  // the display fallback `"it's a \"test\""` is read exactly by varlock and compose; only docker run keeps the quotes.
+  it("value with a single quote and another special is representable false; misreadBy lists the consumers really observed to misread the fallback", () => {
     const r = encodeValue(`it's a "test"`);
     expect(r.representable).toBe(false);
+    expect(r.misreadBy).toEqual(["docker-run"]);
+    expect(r.text).toBe(`"it's a \\"test\\""`);
+  });
+
+  it("it's $HOME stays representable false, and all three are listed (compose and varlock's parser expand $HOME in double quotes)", () => {
+    const r = encodeValue("it's $HOME");
+    expect(r.representable).toBe(false);
     expect([...r.misreadBy].sort()).toEqual(["compose", "docker-run", "varlock"]);
-    expect(r.text.startsWith('"')).toBe(true);
   });
 
   it.each(["Bob's Shop", "p@ss'w0rd#1"])("apostrophe value %s is double-quoted and docker-run misreads it", (v) => {
@@ -73,10 +81,10 @@ describe("encodeValue", () => {
     expect(findKeyLines(set.bytes, "Z")).toEqual([2]);
   });
 
-  it("it's $5 stays representable false", () => {
+  it("it's $5 stays representable false; only docker run misreads the fallback (compose leaves $5 alone)", () => {
     const r = encodeValue("it's $5");
     expect(r.representable).toBe(false);
-    expect([...r.misreadBy].sort()).toEqual(["compose", "docker-run", "varlock"]);
+    expect(r.misreadBy).toEqual(["docker-run"]);
   });
 
   it("the empty string is plain and representable", () => {
@@ -135,7 +143,8 @@ describe("encodeValue", () => {
     for (const v of TRICKY) {
       const r = encodeValue(v);
       if (r.representable) expect(parsedValue(r.text)).toBe(v);
-      else expect([...r.misreadBy].sort()).toEqual(["compose", "docker-run", "varlock"]);
+      else if (parsedValue(r.text) !== v) expect([...r.misreadBy].sort()).toEqual(["compose", "docker-run", "varlock"]);
+      else expect(r.misreadBy).toContain("docker-run");
     }
   });
 

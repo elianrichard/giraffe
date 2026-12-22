@@ -7,6 +7,9 @@
 // COUNT only: naming the key would reveal that the secret holds a space, `#`, a quote or `$`.
 // FAIL CLOSED: anything that makes a value-derived fact untrustworthy goes to `cannotVerify`, the value
 // lists are left empty, and the formatted report never says that all is well.
+// DOCKER PARITY (Task 16, `giraffe check --docker` only): observed per-consumer statuses arrive through
+// RunCheckOptions.parity (this module never imports docker-parity: the MCP server imports this module). A key is named
+// only when it is NON-sensitive and listed; a sensitive, undeclared or withheld key is a count, like secretParserWarnings.
 
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -16,7 +19,7 @@ import { PathNotAllowedError, readSchemaFile, refusedValueFileNames, resolveAllo
 import { encodeValue } from "./quoting.js";
 import { scanCodeForKeys } from "./scan.js";
 import { ITEM_DECORATORS, isPrintableValueFileDecorator, parseSchema, schemaHeaderIssues, stripBom } from "./schema.js";
-import { ValueFileError, caseVariantValueFiles, label, listEnvWithNotes, readValues, valueLayerUnknownDecorators } from "./status.js";
+import { ValueFileError, caseVariantValueFiles, label, listEnvWithNotes, readValues, secretKeyNames, valueLayerUnknownDecorators } from "./status.js";
 
 export interface CheckReport {
   /** Required schema keys with no value. */
@@ -57,6 +60,27 @@ export interface CheckReport {
   oddValueFiles: number;
   /** Checks that could not be completed. Non-empty means no value-derived list can be trusted. */
   cannotVerify: string[];
+  /** Only with `giraffe check --docker` (RunCheckOptions.parity): the observed docker parity, value-blind. */
+  parity?: ParitySummary;
+}
+
+/**
+ * Observed docker parity of one value file, as `giraffe check --docker` gets it from src/core/docker-parity.ts.
+ * Structural on purpose: this module never imports docker-parity (the MCP server imports this module).
+ */
+export interface ParityFeed {
+  results: ReadonlyArray<{ key: string; varlock: string; compose: string; dockerRun: string; agree: boolean }>;
+  /** Fixed-category notes from docker-parity (never consumer output, a value or a key name). */
+  notes: readonly string[];
+}
+
+export interface ParitySummary {
+  /** `KEY: consumer status, ...` for NON-sensitive keys check lists, naming only the consumers that misread it. */
+  mismatches: string[];
+  /** Sensitive, undeclared or withheld keys some consumer misreads: a count only (a name would disclose the content). */
+  secretMismatches: number;
+  /** Printed, but not problems: what was skipped, or that every consumer agrees. */
+  notes: string[];
 }
 
 const SHORT_BUCKETS: ReadonlySet<string> = new Set(["<8", "8-15"]);
@@ -127,7 +151,20 @@ function refusedValueFiles(project: Project): string[] {
 /** Options for runCheck. `gitignore: false` skips the synchronous git check (a server runs gitignoreWarningsAsync itself). */
 export interface RunCheckOptions {
   gitignore?: boolean;
+  /** Observed docker parity to fold into the report (CLI `--docker` only). */
+  parity?: ParityFeed;
 }
+
+const PARITY_BAD: ReadonlySet<string> = new Set(["differs", "missing", "error"]);
+/** What counts as docker run MISREADING a value (an error is a whole-file failure with its own note, not a misread). */
+const PARITY_MISREAD: ReadonlySet<string> = new Set(["differs", "missing"]);
+const PARITY_CONSUMERS = [
+  ["compose", "compose"],
+  ["dockerRun", "docker run"],
+  ["varlock", "varlock"],
+] as const;
+export const PARITY_ALL_AGREE = "varlock, compose and docker run read every key the same";
+export const PARITY_DROPPED = "docker parity results are not shown because the values cannot be verified";
 
 /** One line per distinct label: the count and the label, never a raw file name. */
 function oddValueFileLines(names: string[]): string[] {
@@ -227,6 +264,7 @@ export function runCheck(project: Project, options: RunCheckOptions = {}): Check
   if (values === undefined || untrusted.length > 0) {
     r.valueFileNotes = [];
     r.cannotVerify.push(...untrusted);
+    if (options.parity) r.parity = { mismatches: [], secretMismatches: 0, notes: [...options.parity.notes, PARITY_DROPPED] }; // fail closed
     return r;
   }
 
@@ -248,15 +286,46 @@ export function runCheck(project: Project, options: RunCheckOptions = {}): Check
   r.parserSensitive = sorted(
     entries.filter((e) => !e.sensitive && e.masked.full !== undefined && misreadByDockerRun(e.masked.full)).map((e) => e.key),
   );
-  r.secretParserWarnings = entries.filter((e) => {
-    if (!e.sensitive || e.masked.state !== "set" || e.managed) return false;
-    const v = values.get(e.key); // the key came from listEnvWithNotes; the value never leaves this function
-    return v !== undefined && v !== "" && misreadByDockerRun(v);
-  }).length;
+  const secretMisread = new Set(
+    entries
+      .filter((e) => {
+        if (!e.sensitive || e.masked.state !== "set" || e.managed) return false;
+        const v = values.get(e.key); // the key came from listEnvWithNotes; the value never leaves this function
+        return v !== undefined && v !== "" && misreadByDockerRun(v);
+      })
+      .map((e) => e.key),
+  );
+  if (options.parity) {
+    // Observed parity (Task 16). Only a NON-sensitive key check lists is named; everything else is a count.
+    const byKey = new Map(entries.map((e) => [e.key, e]));
+    // Sensitive anywhere: the schema, or ANY value file's marker (also files not applied now, such as another
+    // environment's file `--file` may name), or undeclared. Such a key is never named.
+    const secretAnywhere = new Set(secretKeyNames(project));
+    const summary: ParitySummary = { mismatches: [], secretMismatches: 0, notes: [...options.parity.notes] };
+    const plainDockerRun = new Set(r.parserSensitive);
+    for (const p of options.parity.results) {
+      const bad = PARITY_CONSUMERS.filter(([field]) => PARITY_BAD.has(p[field])).map(([field, name]) => `${name} ${p[field]}`);
+      if (bad.length === 0) continue;
+      const e = byKey.get(p.key);
+      if (e === undefined || e.sensitive || e.undeclared || secretAnywhere.has(e.key)) {
+        summary.secretMismatches++;
+        if (e !== undefined && PARITY_MISREAD.has(p.dockerRun)) secretMisread.add(e.key);
+        continue;
+      }
+      summary.mismatches.push(`${e.key}: ${bad.join(", ")}`);
+      if (PARITY_MISREAD.has(p.dockerRun)) plainDockerRun.add(e.key);
+    }
+    summary.mismatches.sort();
+    if (options.parity.results.length > 0 && options.parity.results.every((p) => p.agree)) summary.notes.push(PARITY_ALL_AGREE);
+    r.parserSensitive = sorted(plainDockerRun);
+    r.parity = summary;
+  }
+  r.secretParserWarnings = secretMisread.size;
   return r;
 }
 
-export function formatCheck(r: CheckReport): string {
+/** The report's problem lines (everything that makes `giraffe check` exit 1). */
+function problemLines(r: CheckReport): string[] {
   const lines: string[] = [];
   for (const c of r.cannotVerify) lines.push(`cannot verify: ${c}`);
   for (const k of r.missingValue) lines.push(`missing value: ${k} (required)`);
@@ -278,14 +347,27 @@ export function formatCheck(r: CheckReport): string {
   for (const n of r.valueFileNotes) lines.push(n.replace(/\.$/, ""));
   if (r.exampleOutOfDate) lines.push(".env.example keys differ from .env.schema");
   for (const w of r.gitignoreWarnings) lines.push(w);
-
-  if (lines.length === 0) return "giraffe check: no problems found";
-  const count = `${lines.length} problem${lines.length === 1 ? "" : "s"} found`;
-  const header = r.cannotVerify.length > 0 ? `giraffe check: could not complete; ${count}` : `giraffe check: ${count}`;
-  return [header, ...lines.map((l) => `- ${l}`), "Run giraffe ui to fix values."].join("\n");
+  for (const m of r.parity?.mismatches ?? []) lines.push(`docker parity: ${m}`);
+  if ((r.parity?.secretMismatches ?? 0) > 0) {
+    lines.push(`${r.parity!.secretMismatches} secret values are misread by varlock, compose or docker run (names withheld)`);
+  }
+  return lines;
 }
 
-/** True when `giraffe check` should exit 1. */
+export function formatCheck(r: CheckReport): string {
+  const lines = problemLines(r);
+  const notes = (r.parity?.notes ?? []).map((n) => `docker parity note: ${n}`);
+  let body: string;
+  if (lines.length === 0) body = "giraffe check: no problems found";
+  else {
+    const count = `${lines.length} problem${lines.length === 1 ? "" : "s"} found`;
+    const header = r.cannotVerify.length > 0 ? `giraffe check: could not complete; ${count}` : `giraffe check: ${count}`;
+    body = [header, ...lines.map((l) => `- ${l}`), "Run giraffe ui to fix values."].join("\n");
+  }
+  return notes.length === 0 ? body : [body, ...notes].join("\n");
+}
+
+/** True when `giraffe check` should exit 1. Parity notes (what was skipped) are not problems. */
 export function hasProblems(r: CheckReport): boolean {
-  return formatCheck(r) !== "giraffe check: no problems found";
+  return problemLines(r).length > 0;
 }
