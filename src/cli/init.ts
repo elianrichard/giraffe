@@ -118,6 +118,9 @@ export async function runInitCommand(cwd: string, args: string[], io: Io, term: 
         "",
         "Next: start Claude Code in this project's root (the folder with .env.schema) and approve the giraffe MCP server when it asks (or run /mcp).",
         "Run `giraffe init` again whenever you add a value file.",
+        ...((env?.platform ?? process.platform) === "linux"
+          ? ["On Linux and WSL2, sandbox entries for files or folders that do not exist yet (a new .env.<name>, .giraffe/) have no effect: re-run `giraffe init` after adding a value file, and restart Claude Code once .giraffe/ exists."]
+          : []),
         "",
         LIMITS_STATEMENT,
       ].join("\n"),

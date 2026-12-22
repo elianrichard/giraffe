@@ -139,6 +139,22 @@ describe("merge", () => {
     expect(s.sandbox.filesystem.denyRead).toContain("./.env");
   });
 
+  it("never adds the .env.example carve-out when an existing Edit rule already denies .env.example (it would undo that rule)", () => {
+    // the last matching Edit rule decides: a `!` rule reopens what earlier rules in the same file denied
+    const lastEditFor = (d: string[], name: string) =>
+      d.filter((r) => r.startsWith("Edit(") && (ruleMatches(r, "Edit", name) || (r.startsWith("Edit(!") && ruleMatches(`Edit(${r.slice(6)}`, "Edit", name)))).at(-1);
+    for (const existing of ["Edit(./.env.example)", "Edit(.env*)"]) {
+      fs.rmSync(p(".claude"), { recursive: true, force: true });
+      const proj = project({ ...BASIC, ".claude/settings.json": JSON.stringify({ permissions: { deny: [existing] } }) });
+      planClaudeSetup(proj, { env }).apply();
+      const d = deny();
+      expect(d[0]).toBe(existing);
+      expect(d).toContain("Edit(./.env.*)");
+      expect(d, existing).not.toContain("Edit(!.env.example)");
+      expect(lastEditFor(d, ".env.example")!.startsWith("Edit(!"), existing).toBe(false);
+    }
+  });
+
   it("plan shows a diff and writes nothing until apply is called", () => {
     const proj = project(BASIC);
     const plan = planClaudeSetup(proj, { env });

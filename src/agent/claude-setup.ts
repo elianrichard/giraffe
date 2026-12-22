@@ -259,7 +259,7 @@ function wanted(project: Project, env: Required<SetupEnv>): Wanted {
     lit("./.env.schema"),
     lit(STATE_DIR),
     ...safe.map((n) => ({ value: `./${n}`, display: shown(`./${n}`, n, "entry") })),
-    { value: NEW_ENV_WRITE, display: `${NEW_ENV_WRITE}  (new .env files; a wildcard works here on macOS only)` },
+    { value: NEW_ENV_WRITE, display: `${NEW_ENV_WRITE}  (new .env files, and .env.example too; a wildcard works here on macOS only)` },
   ];
   return { deny, denyRead, denyWrite, uncoverable, launch };
 }
@@ -332,7 +332,11 @@ export function planClaudeSetup(project: Project, opts: { enableSandbox?: boolea
   const sb = isObj(s.sandbox) ? s.sandbox : undefined;
   const fsys = sb && isObj(sb.filesystem) ? sb.filesystem : undefined;
 
-  const addDeny = missing((perms?.deny as string[] | undefined) ?? [], w.deny);
+  const haveDeny = (perms?.deny as string[] | undefined) ?? [];
+  let addDeny = missing(haveDeny, w.deny);
+  // `Edit(!.env.example)` carves .env.example out of EVERY earlier Edit rule in this file, the user's too: if the existing
+  // list already denies editing .env.example, keep that and add the wildcard without the carve-out.
+  if (listCovers(haveDeny, "Edit", ".env.example", false)) addDeny = addDeny.filter((e) => e.value !== NEW_ENV_EDIT_CARVE);
   const addRead = missing((fsys?.denyRead as string[] | undefined) ?? [], w.denyRead);
   const addWrite = missing((fsys?.denyWrite as string[] | undefined) ?? [], w.denyWrite);
   const hasEnabled = sb !== undefined && own(sb, "enabled");
@@ -402,7 +406,11 @@ export function planClaudeSetup(project: Project, opts: { enableSandbox?: boolea
 
   const sandboxProposal =
     !opts.enableSandbox && sandboxKeys.length
-      ? ["Separately, giraffe can turn the Claude Code sandbox on for this project (asked on its own; --yes alone never does this):", ...sandboxKeys.map((e) => `    + ${e.display}`)].join("\n")
+      ? [
+          "Separately, giraffe can turn the Claude Code sandbox on for this project (asked on its own; --yes alone never does this):",
+          ...sandboxKeys.map((e) => `    + ${e.display}`),
+          "  With the sandbox on, commands Claude runs (tests, dev servers) cannot read or write the value files either, and strict mode stops Claude from retrying a blocked command outside the sandbox.",
+        ].join("\n")
       : null;
 
   const settingsNext = Buffer.from(`${JSON.stringify(s, null, indentOf(settings.bytes))}\n`, "utf8");
@@ -471,7 +479,7 @@ function patternMatches(pattern: string, rel: string): boolean {
 }
 
 /** Whether one settings file's deny list covers `rel` for `tool`: the last matching rule decides (a `!` rule carves out). */
-function listCovers(rules: readonly string[], tool: "Read" | "Edit", rel: string): boolean {
+function listCovers(rules: readonly string[], tool: "Read" | "Edit", rel: string, literalEditOnly = true): boolean {
   let covered = false;
   const prefix = `${tool}(`;
   for (const r of rules) {
@@ -479,7 +487,7 @@ function listCovers(rules: readonly string[], tool: "Read" | "Edit", rel: string
     const body = r.slice(prefix.length, -1);
     // Edit rules also limit sandboxed writes, and on Linux/WSL2 only a trailing /** works there: for Edit, count only
     // rules whose one wildcard is a trailing /** (so `Edit(./.env.*)` never stands in for an explicit entry).
-    if (tool === "Edit" && /[*?[]/.test(body.replace(/\/\*\*$/, ""))) continue;
+    if (literalEditOnly && tool === "Edit" && /[*?[]/.test(body.replace(/\/\*\*$/, ""))) continue;
     if (body.startsWith("!")) {
       if (covered && patternMatches(body.slice(1), rel)) covered = false;
     } else if (patternMatches(body, rel)) covered = true;
