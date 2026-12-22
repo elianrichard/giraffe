@@ -103,7 +103,9 @@ export async function runInitCommand(cwd: string, args: string[], io: Io, term: 
         if (sb.changed) {
           io.out(sb.diff);
           sb.apply();
-          io.out("Sandbox settings written. On Linux and WSL2, install bubblewrap and socat first (see Claude Code's sandbox docs).");
+          io.out(
+            "Sandbox settings written. Restart Claude Code so it picks them up (on Linux and WSL2 a sandbox path must exist when Claude Code starts, and bubblewrap and socat must be installed).",
+          );
         }
       } else {
         io.out("The sandbox was not turned on. Run `giraffe init --sandbox`, or use /sandbox in Claude Code, to turn it on.");

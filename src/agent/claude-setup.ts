@@ -3,13 +3,18 @@
 // - `.claude/settings.json` (shared project settings): `permissions.deny` Read rules for each value file, the
 //   atomic-write temp files (`..env*`) and `.giraffe/**`; Edit rules (Edit covers Write, NotebookEdit and legacy
 //   MultiEdit: a `Write(path)` rule matches nothing, so none is written) for the schema, giraffe's state files and the
-//   value files; `sandbox.filesystem.denyRead` / `denyWrite` entries. `sandbox.enabled` and strict mode
-//   (`sandbox.allowUnsandboxedCommands: false`) are written ONLY with their own explicit consent (`enableSandbox`).
+//   value files (`.env` ALWAYS, present or not, so creating it is denied too) and Claude Code's own config files;
+//   project-relative `sandbox.filesystem.denyRead` / `denyWrite` entries.
+// - `.claude/settings.local.json` (the user's own, git-ignored file; at the git repository root when Claude Code keeps it
+//   there), ONLY with the explicit sandbox consent (`enableSandbox`, never implied by --yes): `sandbox.enabled`, strict
+//   mode (`sandbox.allowUnsandboxedCommands: false`) and the per-user absolute launch-folder denyRead entry. Nothing
+//   per-user or per-machine goes into the shared, committed file. The launch folder is created (mode 0700) so the entry
+//   has an effect on Linux, and the local file is added to .gitignore when git does not ignore it yet.
 // - `.mcp.json`: `mcpServers.giraffe`. Never a pre-approval key (`enabledMcpjsonServers`, `enableAllProjectMcpServers`):
 //   the user approves the server in Claude Code's own prompt.
 //
 // Merging: existing keys and list entries are never replaced or removed, unknown keys are kept in order, new entries
-// are appended. User settings and `.claude/settings.local.json` are never written. Files are strict JSON (Claude Code
+// are appended. User settings are never written. Files are strict JSON (Claude Code
 // rejects comments and trailing commas), so anything that does not parse, or has the wrong shape, is refused with fixed
 // text and left alone. Every read refuses links; every write goes through guardedWrite (no symlink target, the same
 // file as planned, atomic rename).
@@ -21,13 +26,15 @@
 // sandboxing.md, sandbox-setup.md, sandbox-reference.md, mcp.md. See src/agent/limits.ts for what this does not do.
 
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { gitIgnores, gitTopLevel } from "../core/gitignore-sync.js";
 import { WriteGuardError, guardedWrite } from "../core/guarded-write.js";
 import { refusedValueFileNames, type Project } from "../core/project.js";
 import { readRegularNoFollow } from "../core/secure-read.js";
 import { label } from "../core/status.js";
-import { launchParentName } from "../ui/launch-file.js";
+import { ensureLaunchParent, launchParentName } from "../ui/launch-file.js";
 
 /** The one place the MCP server command lives. `giraffe` must be on PATH (or edit the command in .mcp.json). */
 export const MCP_SERVER_NAME = "giraffe";
@@ -42,9 +49,11 @@ export type SandboxState = "configured" | "not-configured" | "unverified";
 export interface SetupStatus {
   /** The Read deny rules present in the project's settings files (project + local). */
   readDeny: string[];
-  /** Value file names (raw: pass through label() before printing) that no Read deny rule covers. */
+  /** Value file names (raw: pass through label() before printing; `.env` always counts) and the fixed `.giraffe/**` /
+   * `..env*` entries that no Read deny rule covers. */
   readDenyMissing: string[];
-  /** Paths (`.env.schema`, `.giraffe/...`, value file names; raw) that no Edit deny rule covers. */
+  /** Paths (`.env.schema`, `.giraffe/...`, config files, value file names; raw) that no Edit deny rule covers. An
+   * absolute path is the repository-root `.claude/settings.local.json` of a nested project. */
   writeDenyMissing: string[];
   /** `configured`: settings say `sandbox.enabled: true` and the denyRead entries are present. Never "running". */
   sandboxReadDeny: SandboxState;
@@ -58,7 +67,7 @@ export interface SetupStatus {
   mcpDifferentCommand: boolean;
   /** Value file names no rule can name exactly (glob or unusual characters): rename them. Raw. */
   uncoverable: string[];
-  /** Fixed-text problems (a settings file that cannot be read, ...). */
+  /** Fixed-text problems (a settings file that cannot be read, sandbox.excludedCommands, ...). */
   problems: string[];
 }
 
@@ -68,6 +77,10 @@ export interface SetupEnv {
   userSettingsPath?: string | null;
   platform?: NodeJS.Platform;
   tmpDir?: string;
+  /** TEST SEAM: the git work tree root (null: none). Default: `git rev-parse --show-toplevel`. */
+  gitRoot?: string | null;
+  /** TEST SEAM: the owner the launch folder must have. Default: this process's uid. */
+  uid?: number;
 }
 
 export interface ClaudeSetupPlan {
@@ -115,7 +128,15 @@ const isObj = (v: unknown): v is Json => v !== null && typeof v === "object" && 
 const isStrArr = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
 const own = (o: Json, k: string) => Object.hasOwn(o, k);
 
-function resolveEnv(env: SetupEnv = {}): Required<SetupEnv> {
+interface Env {
+  userSettingsPath: string | null;
+  platform: NodeJS.Platform;
+  tmpDir: string;
+  gitRoot: string | null | undefined;
+  uid: number | undefined;
+}
+
+function resolveEnv(env: SetupEnv = {}): Env {
   let user: string | null = null;
   if (env.userSettingsPath !== undefined) user = env.userSettingsPath;
   else {
@@ -125,7 +146,13 @@ function resolveEnv(env: SetupEnv = {}): Required<SetupEnv> {
       user = null;
     }
   }
-  return { userSettingsPath: user, platform: env.platform ?? process.platform, tmpDir: env.tmpDir ?? tmpdir() };
+  return {
+    userSettingsPath: user,
+    platform: env.platform ?? process.platform,
+    tmpDir: env.tmpDir ?? tmpdir(),
+    gitRoot: env.gitRoot,
+    uid: env.uid ?? process.getuid?.(),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -212,10 +239,13 @@ function valueFileNames(project: Project): { names: string[]; listed: boolean } 
   return { names: [...new Set([...project.valueFiles, ...(refused ?? [])])].sort(), listed: refused !== null };
 }
 
+/** The names rules must cover: `.env` ALWAYS (creating it must be denied too; `.env.*` wildcards do not match it), then the rest. */
+const ruleNames = (names: readonly string[]) => [".env", ...names.filter((n) => n !== ".env")];
+
 /** How a rule or entry naming a value file is shown: the literal text for .env / .env.local, else the label. */
 const shown = (value: string, name: string, kind: string) => (label(name) === name ? value : `${kind} for ${label(name)}`);
 
-function launchDirs(env: Required<SetupEnv>): string[] {
+function launchDirs(env: Env): string[] {
   if (env.platform === "win32") return [];
   const out: string[] = [];
   let real: string | undefined;
@@ -233,19 +263,55 @@ function launchDirs(env: Required<SetupEnv>): string[] {
   return out;
 }
 
+const isInside = (outer: string, inner: string) => inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : outer + sep);
+
+/**
+ * Where Claude Code keeps `.claude/settings.local.json` (docs/settings.md, "Where Claude Code keeps the local file in a
+ * git repository"): the repository root, except outside git, on Windows, when the repository root is the home folder,
+ * or when the repository root or its .git or .claude entry is not owned by this user; then next to .claude/settings.json.
+ */
+function localSettingsDir(root: string, env: Env): string {
+  if (env.platform === "win32") return root;
+  const top = env.gitRoot !== undefined ? env.gitRoot : gitTopLevel(root);
+  if (top === null) return root;
+  let real: string;
+  try {
+    real = realpathSync.native(top);
+  } catch {
+    return root;
+  }
+  if (real === root || !isInside(real, root)) return root;
+  try {
+    if (real === realpathSync.native(homedir())) return root;
+  } catch {
+    // no home folder: keep going
+  }
+  const uid = process.getuid?.();
+  for (const p of [real, join(real, ".git"), join(real, ".claude")]) {
+    try {
+      if (uid !== undefined && lstatSync(p).uid !== uid) return root;
+    } catch {
+      // absent: fine
+    }
+  }
+  return real;
+}
+
+/** `Edit(//abs)` is an absolute path in a permission rule; a sandbox entry uses the plain absolute path. */
+const absEditRule = (abs: string) => `Edit(/${abs})`;
+
 interface Wanted {
   deny: Entry[];
   denyRead: Entry[];
   denyWrite: Entry[];
   uncoverable: string[];
-  launch: string[];
 }
 
-function wanted(project: Project, env: Required<SetupEnv>): Wanted {
+/** The shared, committed file: project-relative entries only. */
+function wanted(project: Project): Wanted {
   const { names } = valueFileNames(project);
-  const safe = names.filter((n) => SAFE_NAME.test(n));
+  const safe = ruleNames(names.filter((n) => SAFE_NAME.test(n)));
   const uncoverable = names.filter((n) => !SAFE_NAME.test(n));
-  const launch = launchDirs(env);
   const lit = (value: string): Entry => ({ value, display: value });
   const deny: Entry[] = [
     ...safe.map((n) => ({ value: `Read(./${n})`, display: shown(`Read(./${n})`, n, "Read rule") })),
@@ -261,7 +327,6 @@ function wanted(project: Project, env: Required<SetupEnv>): Wanted {
     ...safe.map((n) => ({ value: `./${n}`, display: shown(`./${n}`, n, "entry") })),
     lit(TEMP_READ),
     lit(STATE_DIR),
-    ...launch.map((d) => ({ value: d, display: `${d}  (giraffe's browser launch folder for this user on this machine)` })),
   ];
   const denyWrite: Entry[] = [
     lit("./.env.schema"),
@@ -270,7 +335,7 @@ function wanted(project: Project, env: Required<SetupEnv>): Wanted {
     ...safe.map((n) => ({ value: `./${n}`, display: shown(`./${n}`, n, "entry") })),
     { value: NEW_ENV_WRITE, display: `${NEW_ENV_WRITE}  (new .env files, and .env.example too; a wildcard works here on macOS only)` },
   ];
-  return { deny, denyRead, denyWrite, uncoverable, launch };
+  return { deny, denyRead, denyWrite, uncoverable };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -281,7 +346,8 @@ function missing(have: readonly string[], want: Entry[]): Entry[] {
   const set = new Set(have);
   const out = want.filter((e) => !set.has(e.value));
   if (out.some((e) => e.value === NEW_ENV_EDIT) && !out.some((e) => e.value === NEW_ENV_EDIT_CARVE)) {
-    out.push(want.find((e) => e.value === NEW_ENV_EDIT_CARVE)!);
+    const carve = want.find((e) => e.value === NEW_ENV_EDIT_CARVE);
+    if (carve) out.push(carve);
   }
   return out;
 }
@@ -297,80 +363,95 @@ const lineCount = (b: Buffer | Uint8Array) => {
   return b.length > 0 && b[b.length - 1] !== 0x0a ? n + 1 : n;
 };
 
-function writeFile(path: string, rel: string, loaded: Loaded, next: Buffer): void {
+const changedAfterPlan = (rel: string) =>
+  new ClaudeSetupError(`giraffe init: ${rel} changed after the changes were shown, so nothing more was written. Run giraffe init again.`);
+
+/** Write `next` over the file read as `loaded`, refusing if its bytes differ now. `span` defaults to the whole file. */
+function writeFile(path: string, rel: string, loaded: Loaded, next: Buffer, span?: { start: number; oldLines: number; newLines: number }): void {
   try {
     guardedWrite(
       path,
       (original) => {
-        if (!Buffer.from(original).equals(loaded.bytes)) {
-          throw new ClaudeSetupError(`giraffe init: ${rel} changed after the changes were shown, so nothing more was written. Run giraffe init again.`);
-        }
-        return { bytes: next, span: { start: 0, oldLines: lineCount(original), newLines: lineCount(next) } };
+        if (!Buffer.from(original).equals(loaded.bytes)) throw changedAfterPlan(rel);
+        return { bytes: next, span: span ?? { start: 0, oldLines: lineCount(original), newLines: lineCount(next) } };
       },
       loaded.exists ? { identity: loaded.id } : { createIfMissing: true },
     );
   } catch (e) {
     if (e instanceof ClaudeSetupError) throw e;
-    if (e instanceof WriteGuardError && e.code === "CONCURRENT_MODIFICATION") {
-      throw new ClaudeSetupError(`giraffe init: ${rel} changed after the changes were shown, so nothing more was written. Run giraffe init again.`);
-    }
+    if (e instanceof WriteGuardError && e.code === "CONCURRENT_MODIFICATION") throw changedAfterPlan(rel);
     throw new ClaudeSetupError(`giraffe init: could not write ${rel} (it is a link, or the write failed).`);
   }
 }
 
+function ensureClaudeDir(dir: string): void {
+  if (checkClaudeDir(dir) === "absent") {
+    try {
+      mkdirSync(join(dir, ".claude"), { mode: 0o755 });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw new ClaudeSetupError("giraffe init: could not create the .claude folder.");
+    }
+    checkClaudeDir(dir);
+  }
+}
+
+const EMPTY = (): Loaded => ({ exists: false, bytes: Buffer.alloc(0), json: {} });
+
+/** A settings file read for planning: strict JSON, the right shape, not a link. `.claude` absent: an empty file. */
+function loadSettings(dir: string, file: string, rel: string): Loaded {
+  if (checkClaudeDir(dir) === "absent") return EMPTY();
+  const l = readConfig(join(dir, ".claude", file), rel);
+  checkSettingsShape(l.json, rel);
+  return l;
+}
+
+/** Push `entries` onto `obj[key]` (an array), creating the array (and parents) only when there is something to add. */
+function pushList(obj: Json, path: string[], entries: Entry[]): void {
+  if (!entries.length) return;
+  let o = obj;
+  for (const k of path.slice(0, -1)) o = isObj(o[k]) ? (o[k] as Json) : (o[k] = {} as Json);
+  const last = path[path.length - 1]!;
+  (isStrArr(o[last]) ? (o[last] as string[]) : (o[last] = [] as string[])).push(...entries.map((e) => e.value));
+}
+
+const listAt = (obj: Json, path: string[]): string[] => {
+  let o: unknown = obj;
+  for (const k of path) o = isObj(o) && own(o, k) ? o[k] : undefined;
+  return isStrArr(o) ? o : [];
+};
+
+const sandboxHas = (j: Json, key: string) => isObj(j.sandbox) && own(j.sandbox, key);
+
+const GITIGNORE_LINE = "/.claude/settings.local.json";
+
 /**
- * Work out the changes to `.claude/settings.json` and `.mcp.json` without writing. `enableSandbox` (its own explicit
- * consent, never implied by --yes) adds `sandbox.enabled: true` and strict mode when those keys are absent; an existing
- * value is never changed. Throws ClaudeSetupError (fixed text) for a config file that is a link, not strict JSON, or the
- * wrong shape.
+ * Work out the changes without writing. Shared `.claude/settings.json` and `.mcp.json` always; with `enableSandbox` (its
+ * own explicit consent, never implied by --yes) also the user's `.claude/settings.local.json` (sandbox switch, strict
+ * mode, launch-folder entry; never changing a key that is already set) and a `.gitignore` line for it. Throws
+ * ClaudeSetupError (fixed text) for a config file that is a link, not strict JSON, or the wrong shape.
  */
 export function planClaudeSetup(project: Project, opts: { enableSandbox?: boolean; env?: SetupEnv } = {}): ClaudeSetupPlan {
   const env = resolveEnv(opts.env);
   const root = project.root;
-  const dirState = checkClaudeDir(root);
   const settingsPath = join(root, ".claude", "settings.json");
   const mcpPath = join(root, MCP_REL);
-  const settings = dirState === "dir" ? readConfig(settingsPath, SETTINGS_REL) : { exists: false, bytes: Buffer.alloc(0), json: {} as Json };
-  checkSettingsShape(settings.json, SETTINGS_REL);
+  const settings = loadSettings(root, "settings.json", SETTINGS_REL);
   const mcp = readConfig(mcpPath, MCP_REL);
   checkMcpShape(mcp.json);
 
-  const w = wanted(project, env);
+  const w = wanted(project);
   const s = settings.json;
-  const perms = isObj(s.permissions) ? s.permissions : undefined;
-  const sb = isObj(s.sandbox) ? s.sandbox : undefined;
-  const fsys = sb && isObj(sb.filesystem) ? sb.filesystem : undefined;
-
-  const haveDeny = (perms?.deny as string[] | undefined) ?? [];
+  const haveDeny = listAt(s, ["permissions", "deny"]);
   let addDeny = missing(haveDeny, w.deny);
   // `Edit(!.env.example)` carves .env.example out of EVERY earlier Edit rule in this file, the user's too: if the existing
   // list already denies editing .env.example, keep that and add the wildcard without the carve-out.
   if (listCovers(haveDeny, "Edit", ".env.example", false)) addDeny = addDeny.filter((e) => e.value !== NEW_ENV_EDIT_CARVE);
-  const addRead = missing((fsys?.denyRead as string[] | undefined) ?? [], w.denyRead);
-  const addWrite = missing((fsys?.denyWrite as string[] | undefined) ?? [], w.denyWrite);
-  const hasEnabled = sb !== undefined && own(sb, "enabled");
-  const hasStrict = sb !== undefined && own(sb, "allowUnsandboxedCommands");
-  const sandboxKeys: Entry[] = [];
-  if (!hasEnabled) sandboxKeys.push({ value: "enabled", display: "sandbox.enabled: true  (turns on Bash sandboxing for this project)" });
-  if (!hasStrict) sandboxKeys.push({ value: "allowUnsandboxedCommands", display: "sandbox.allowUnsandboxedCommands: false  (strict mode: no retries outside the sandbox)" });
-  const addSandboxKeys = opts.enableSandbox ? sandboxKeys : [];
-
-  // build the merged settings (mutates the freshly parsed object; the plan owns it)
-  if (addDeny.length) {
-    const p = isObj(s.permissions) ? s.permissions : (s.permissions = {} as Json);
-    const d = isStrArr(p.deny) ? p.deny : (p.deny = [] as string[]);
-    d.push(...addDeny.map((e) => e.value));
-  }
-  if (addRead.length || addWrite.length || addSandboxKeys.length) {
-    const box = isObj(s.sandbox) ? s.sandbox : (s.sandbox = {} as Json);
-    for (const k of addSandboxKeys) box[k.value] = k.value === "enabled";
-    if (addRead.length || addWrite.length) {
-      const f = isObj(box.filesystem) ? box.filesystem : (box.filesystem = {} as Json);
-      if (addRead.length) (isStrArr(f.denyRead) ? f.denyRead : (f.denyRead = [] as string[])).push(...addRead.map((e) => e.value));
-      if (addWrite.length) (isStrArr(f.denyWrite) ? f.denyWrite : (f.denyWrite = [] as string[])).push(...addWrite.map((e) => e.value));
-    }
-  }
-  const settingsChanged = addDeny.length + addRead.length + addWrite.length + addSandboxKeys.length > 0;
+  const addRead = missing(listAt(s, ["sandbox", "filesystem", "denyRead"]), w.denyRead);
+  const addWrite = missing(listAt(s, ["sandbox", "filesystem", "denyWrite"]), w.denyWrite);
+  pushList(s, ["permissions", "deny"], addDeny);
+  pushList(s, ["sandbox", "filesystem", "denyRead"], addRead);
+  pushList(s, ["sandbox", "filesystem", "denyWrite"], addWrite);
+  const settingsChanged = addDeny.length + addRead.length + addWrite.length > 0;
 
   const servers = isObj(mcp.json.mcpServers) ? mcp.json.mcpServers : undefined;
   const hasGiraffe = servers !== undefined && own(servers, MCP_SERVER_NAME);
@@ -380,68 +461,157 @@ export function planClaudeSetup(project: Project, opts: { enableSandbox?: boolea
   }
   const mcpChanged = !hasGiraffe;
 
+  // the user's own local file (sandbox consent only)
+  const localDir = localSettingsDir(root, env);
+  const nested = localDir !== root;
+  const localRel = nested ? "the repository root's .claude/settings.local.json" : LOCAL_REL;
+  const localPath = join(localDir, ".claude", "settings.local.json");
+  let local: Loaded | undefined; // read strictly only with consent; a soft read decides what to propose otherwise
+  if (opts.enableSandbox) local = loadSettings(localDir, "settings.local.json", localRel);
+  let softLocal: Json = {};
+  if (!local) {
+    try {
+      softLocal = loadSettings(localDir, "settings.local.json", localRel).json;
+    } catch {
+      softLocal = {};
+    }
+  }
+  const lj = local?.json ?? softLocal;
+  const launch = launchDirs(env);
+  const keys: Entry[] = [];
+  if (!sandboxHas(s, "enabled") && !sandboxHas(lj, "enabled")) keys.push({ value: "enabled", display: "sandbox.enabled: true  (turns on Bash sandboxing for this project)" });
+  if (!sandboxHas(s, "allowUnsandboxedCommands") && !sandboxHas(lj, "allowUnsandboxedCommands")) {
+    keys.push({ value: "allowUnsandboxedCommands", display: "sandbox.allowUnsandboxedCommands: false  (strict mode: no retries outside the sandbox)" });
+  }
+  const localRead = missing(
+    listAt(lj, ["sandbox", "filesystem", "denyRead"]),
+    launch.map((d) => ({ value: d, display: `${d}  (giraffe's browser launch folder for you on this machine)` })),
+  );
+  const repoLocalAbs = join(localDir, ".claude", "settings.local.json");
+  const localDeny = nested ? missing(listAt(lj, ["permissions", "deny"]), [{ value: absEditRule(repoLocalAbs), display: `${absEditRule(repoLocalAbs)}  (this file)` }]) : [];
+  const localWrite = nested ? missing(listAt(lj, ["sandbox", "filesystem", "denyWrite"]), [{ value: repoLocalAbs, display: `${repoLocalAbs}  (this file)` }]) : [];
+  const localWanted = keys.length + localRead.length + localDeny.length + localWrite.length > 0;
+
+  let localChanged = false;
+  let ignore: { path: string; loaded: Loaded; next: Buffer; span: { start: number; oldLines: number; newLines: number } } | undefined;
+  if (opts.enableSandbox && local) {
+    const lo = local.json;
+    if (keys.length) {
+      const box = isObj(lo.sandbox) ? lo.sandbox : (lo.sandbox = {} as Json);
+      for (const k of keys) box[k.value] = k.value === "enabled";
+    }
+    pushList(lo, ["permissions", "deny"], localDeny);
+    pushList(lo, ["sandbox", "filesystem", "denyRead"], localRead);
+    pushList(lo, ["sandbox", "filesystem", "denyWrite"], localWrite);
+    localChanged = localWanted;
+    // keep the local file out of commits (Claude Code adds it to git excludes only when it creates the file itself)
+    if (gitIgnores(localDir, ".claude/settings.local.json") === false) {
+      const gpath = join(localDir, ".gitignore");
+      let g: Loaded;
+      try {
+        const r = readRegularNoFollow(gpath);
+        g = { exists: true, bytes: r.bytes, id: { dev: r.dev, ino: r.ino }, json: {} };
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw unreadable(nested ? "the repository root's .gitignore" : ".gitignore");
+        g = EMPTY();
+      }
+      const n = lineCount(g.bytes);
+      const open = g.bytes.length > 0 && g.bytes[g.bytes.length - 1] !== 0x0a;
+      const next = Buffer.concat([g.bytes, Buffer.from(`${open ? "\n" : ""}${GITIGNORE_LINE}\n`)]);
+      ignore = { path: gpath, loaded: g, next, span: open ? { start: n - 1, oldLines: 1, newLines: 2 } : { start: n, oldLines: 0, newLines: 1 } };
+    }
+  }
+
   const lines: string[] = [];
   const section = (title: string, entries: Entry[]) => {
     if (!entries.length) return;
     lines.push(`  ${title}:`, ...entries.map((e) => `    + ${e.display}`));
   };
   if (settingsChanged) {
-    lines.push(`Proposed changes to ${SETTINGS_REL} (merged: existing keys and entries are kept):`);
+    lines.push(`Proposed changes to ${SETTINGS_REL} (shared with your team; merged: existing keys and entries are kept):`);
     section("permissions.deny (Claude's file tools; Edit rules also cover Write and NotebookEdit)", addDeny);
     if (addRead.length || addWrite.length) {
       lines.push("", "Sandbox filesystem entries (these apply only while the Claude Code sandbox is on):");
       section("sandbox.filesystem.denyRead", addRead);
       section("sandbox.filesystem.denyWrite", addWrite);
     }
-    if (addSandboxKeys.length) {
-      lines.push("", "Turning the sandbox on (you agreed to this separately):");
-      section("sandbox", addSandboxKeys);
-    }
   }
   if (mcpChanged) {
     if (lines.length) lines.push("");
     lines.push(`Proposed changes to ${MCP_REL}:`, "  mcpServers:", `    + giraffe: ${JSON.stringify(MCP_SERVER_ENTRY)}  (\`giraffe\` must be on your PATH)`);
   }
+  if (localChanged) {
+    if (lines.length) lines.push("");
+    lines.push(`Turning the sandbox on (you agreed to this separately): changes to ${localRel} (your own file, not committed):`);
+    if (keys.length) section("sandbox", keys);
+    section("permissions.deny", localDeny);
+    section("sandbox.filesystem.denyRead", localRead);
+    section("sandbox.filesystem.denyWrite", localWrite);
+  }
+  if (ignore) {
+    if (lines.length) lines.push("");
+    lines.push(`Proposed change to ${nested ? "the repository root's .gitignore" : ".gitignore"} (so the local file is never committed):`, `    + ${GITIGNORE_LINE}`);
+  }
   if (w.uncoverable.length) {
     if (lines.length) lines.push("");
     lines.push(`Not covered: ${describeNames(w.uncoverable)} (the name has characters a rule would read as a pattern; rename it).`);
   }
-
   const notes: string[] = [];
-  if (opts.enableSandbox && hasEnabled && sb!.enabled !== true) notes.push(`sandbox.enabled is already set to ${JSON.stringify(sb!.enabled)} in ${SETTINGS_REL}; giraffe leaves it as it is.`);
-  if (opts.enableSandbox && hasStrict && sb!.allowUnsandboxedCommands !== false) notes.push(`sandbox.allowUnsandboxedCommands is already set in ${SETTINGS_REL}; giraffe leaves it as it is.`);
+  if (opts.enableSandbox) {
+    for (const [j, where] of [[s, SETTINGS_REL], [lj, localRel]] as const) {
+      if (sandboxHas(j, "enabled") && (j.sandbox as Json).enabled !== true) notes.push(`sandbox.enabled is already set to ${JSON.stringify((j.sandbox as Json).enabled)} in ${where}; giraffe leaves it as it is.`);
+      if (sandboxHas(j, "allowUnsandboxedCommands") && (j.sandbox as Json).allowUnsandboxedCommands !== false) notes.push(`sandbox.allowUnsandboxedCommands is already set in ${where}; giraffe leaves it as it is.`);
+    }
+  }
   if (hasGiraffe && !sameEntry(servers![MCP_SERVER_NAME])) notes.push(`${MCP_REL} already has a "giraffe" server with a different command; giraffe leaves it as it is.`);
   if (notes.length) lines.push(...(lines.length ? [""] : []), ...notes);
 
   const sandboxProposal =
-    !opts.enableSandbox && sandboxKeys.length
+    !opts.enableSandbox && localWanted
       ? [
-          "Separately, giraffe can turn the Claude Code sandbox on for this project (asked on its own; --yes alone never does this):",
-          ...sandboxKeys.map((e) => `    + ${e.display}`),
-          "  With the sandbox on, commands Claude runs (tests, dev servers) cannot read or write the value files either, and strict mode stops Claude from retrying a blocked command outside the sandbox.",
+          `Separately, giraffe can turn the Claude Code sandbox on for this project (asked on its own; --yes alone never does this). It writes to ${localRel}, your own file (git-ignored: giraffe adds it to .gitignore if needed), never to the shared ${SETTINGS_REL}:`,
+          ...keys.map((e) => `    + ${e.display}`),
+          ...localRead.map((e) => `    + sandbox.filesystem.denyRead: ${e.display}`),
+          ...(nested ? [`    + a rule protecting ${localRel} itself`] : []),
+          "  With the sandbox on, commands Claude runs (tests, dev servers) cannot read or write the value files either, and strict mode stops Claude from retrying a blocked command outside the sandbox. Restart Claude Code afterwards.",
         ].join("\n")
       : null;
 
   const settingsNext = Buffer.from(`${JSON.stringify(s, null, indentOf(settings.bytes))}\n`, "utf8");
   const mcpNext = Buffer.from(`${JSON.stringify(mcp.json, null, indentOf(mcp.bytes))}\n`, "utf8");
+  const localNext = local ? Buffer.from(`${JSON.stringify(local.json, null, indentOf(local.bytes))}\n`, "utf8") : undefined;
 
   return {
     diff: lines.join("\n"),
-    changed: settingsChanged || mcpChanged,
+    changed: settingsChanged || mcpChanged || localChanged || ignore !== undefined,
     sandboxProposal,
     apply: () => {
-      if (settingsChanged) {
-        if (checkClaudeDir(root) === "absent") {
-          try {
-            mkdirSync(join(root, ".claude"), { mode: 0o755 });
-          } catch (e) {
-            if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw new ClaudeSetupError("giraffe init: could not create the .claude folder.");
-          }
-          checkClaudeDir(root);
+      // the launch folder first: on Linux its sandbox entry has no effect unless the folder exists; refuse before writing
+      if (localChanged && launch.length) {
+        let real = env.tmpDir;
+        try {
+          real = realpathSync.native(env.tmpDir);
+        } catch {
+          // ensureLaunchParent reports the failure
         }
+        try {
+          ensureLaunchParent(real, env.uid);
+        } catch {
+          throw new ClaudeSetupError(
+            "giraffe init: giraffe's browser launch folder in the temp directory is a link, is not owned by you, or cannot be made private, so the sandbox settings were not written.",
+          );
+        }
+      }
+      if (settingsChanged) {
+        ensureClaudeDir(root);
         writeFile(settingsPath, SETTINGS_REL, settings, settingsNext);
       }
       if (mcpChanged) writeFile(mcpPath, MCP_REL, mcp, mcpNext);
+      if (localChanged && local && localNext) {
+        ensureClaudeDir(localDir);
+        writeFile(localPath, localRel, local, localNext);
+      }
+      if (ignore) writeFile(ignore.path, ".gitignore", ignore.loaded, ignore.next, ignore.span);
     },
   };
 }
@@ -522,6 +692,11 @@ function describeNames(names: readonly string[]): string {
   return [...counts].map(([l, c]) => (c > 1 ? `${l} (${c} files)` : l)).join(", ");
 }
 
+const READ_FIXED: ReadonlyArray<{ target: string; probe: string }> = [
+  { target: ".giraffe/**", probe: ".giraffe/\u0001probe" },
+  { target: "..env*", probe: "..env.\u0001probe.tmp" },
+];
+
 /** What is in place now, from the project's settings files (and the user file when it can be read safely). */
 export function verifyClaudeSetup(project: Project, envIn?: SetupEnv): SetupStatus {
   const env = resolveEnv(envIn);
@@ -540,40 +715,69 @@ export function verifyClaudeSetup(project: Project, envIn?: SetupEnv): SetupStat
   if (proj.state === "bad") problems.push(`${SETTINGS_REL} cannot be read or is not valid settings JSON.`);
   if (local.state === "bad" && claudeDirOk) problems.push(`${LOCAL_REL} cannot be read or is not valid settings JSON.`);
 
-  const { names, listed } = valueFileNames(project);
+  // a project below the git repository root: Claude Code keeps the local file at the repository root (it wins there)
+  const localDir = localSettingsDir(root, env);
+  const nested = localDir !== root;
+  const repoLocalAbs = join(localDir, ".claude", "settings.local.json");
+  let repoLocal: Read = { state: "absent" };
+  if (nested) {
+    let ok = true;
+    try {
+      checkClaudeDir(localDir);
+    } catch {
+      ok = false;
+    }
+    repoLocal = ok ? readForVerify(repoLocalAbs, "repository settings.local.json", checkSettingsShape) : { state: "bad" };
+    if (repoLocal.state === "bad") problems.push("The repository root's .claude/settings.local.json cannot be read or is not valid settings JSON.");
+  }
+
+  const { names: listedNames, listed } = valueFileNames(project);
   if (!listed) problems.push("The project folder could not be listed, so value files may be missing from this report.");
+  const names = ruleNames(listedNames);
   const uncoverable = names.filter((n) => !SAFE_NAME.test(n));
 
-  const projectFiles = [proj, local].flatMap((r) => (r.state === "ok" ? [r.json] : []));
-  const denyLists = projectFiles.map((j) => (isObj(j.permissions) && isStrArr(j.permissions.deny) ? j.permissions.deny : []));
+  const ruleFiles = [proj, local, repoLocal].flatMap((r) => (r.state === "ok" ? [r.json] : []));
+  const denyLists = ruleFiles.map((j) => listAt(j, ["permissions", "deny"]));
   const covers = (tool: "Read" | "Edit", rel: string) => denyLists.some((l) => listCovers(l, tool, rel));
 
   const readDeny = [...new Set(denyLists.flat().filter((r) => r.startsWith("Read(")))];
-  const readDenyMissing = names.filter((n) => !covers("Read", n));
+  const readDenyMissing = [...names.filter((n) => !covers("Read", n)), ...READ_FIXED.filter((f) => !covers("Read", f.probe)).map((f) => f.target)];
   const snapProbe = ".giraffe/snapshots/\u0001probe";
   const writeDenyMissing = [
     ...WRITE_DENY_FIXED.filter((t) => !covers("Edit", t === ".giraffe/snapshots/**" ? snapProbe : t)),
     ...names.filter((n) => !covers("Edit", n)),
   ];
+  if (nested && repoLocal.state !== "absent" && !denyLists.some((l) => l.includes(absEditRule(repoLocalAbs)))) writeDenyMissing.push(repoLocalAbs);
 
-  // sandbox: precedence local > project > user (managed settings are not visible to giraffe)
-  const scopes: Read[] = [local, proj, user];
-  const resolve = (key: string): { value: unknown; known: boolean } => {
+  // sandbox: precedence repository-root local > project local > project > user (managed settings are not visible)
+  const scopes: Read[] = [repoLocal, local, proj, user];
+  const resolve = (path: string[]): { value: unknown; known: boolean } => {
     for (const r of scopes) {
       if (r.state === "bad") return { value: undefined, known: false };
-      if (r.state === "ok" && isObj(r.json.sandbox) && own(r.json.sandbox, key)) return { value: r.json.sandbox[key], known: true };
+      if (r.state !== "ok") continue;
+      let o: unknown = r.json.sandbox;
+      let found = true;
+      for (const k of path) {
+        if (isObj(o) && own(o, k)) o = o[k];
+        else {
+          found = false;
+          break;
+        }
+      }
+      if (found) return { value: o, known: true };
     }
     return { value: undefined, known: true };
   };
-  const enabled = resolve("enabled");
-  const strict = resolve("allowUnsandboxedCommands");
+  const enabled = resolve(["enabled"]);
+  const strict = resolve(["allowUnsandboxedCommands"]);
+  const fsDisabled = resolve(["filesystem", "disabled"]);
+  const excluded = [repoLocal, local, proj, user].some((r) => r.state === "ok" && isObj(r.json.sandbox) && Array.isArray(r.json.sandbox.excludedCommands) && r.json.sandbox.excludedCommands.length > 0);
+  if (excluded) problems.push("sandbox.excludedCommands lists commands that run outside the sandbox, so the sandbox entries do not apply to them.");
   const sandboxEntries = (list: "denyRead" | "denyWrite"): Set<string> => {
     const out = new Set<string>();
-    for (const r of [proj, local, user]) {
-      if (r.state !== "ok" || !isObj(r.json.sandbox) || !isObj(r.json.sandbox.filesystem)) continue;
-      const l = r.json.sandbox.filesystem[list];
-      if (!isStrArr(l)) continue;
-      for (const e of l) {
+    for (const r of [proj, local, repoLocal, user]) {
+      if (r.state !== "ok") continue;
+      for (const e of listAt(r.json, ["sandbox", "filesystem", list])) {
         const n = normSandbox(e, root);
         if (r === user && !n.startsWith("/")) continue; // `./` in user settings means ~/.claude
         out.add(n);
@@ -584,14 +788,14 @@ export function verifyClaudeSetup(project: Project, envIn?: SetupEnv): SetupStat
   const safe = names.filter((n) => SAFE_NAME.test(n));
   const state = (list: "denyRead" | "denyWrite", required: string[], anyOf: string[][] = []): SandboxState => {
     if (env.platform !== "darwin" && env.platform !== "linux") return "unverified";
-    if (proj.state === "bad" || local.state === "bad" || !enabled.known) return "unverified";
-    if (enabled.value !== true) return "not-configured";
+    if (proj.state === "bad" || local.state === "bad" || repoLocal.state === "bad" || !enabled.known || !fsDisabled.known) return "unverified";
+    if (enabled.value !== true || fsDisabled.value === true) return "not-configured";
     const have = sandboxEntries(list);
     const ok = required.every((e) => have.has(normSandbox(e, root))) && anyOf.every((alts) => alts.some((a) => have.has(a)));
     return ok ? "configured" : "not-configured";
   };
   const launch = launchDirs(env);
-  const sandboxReadDeny = state("denyRead", [...safe.map((n) => `./${n}`), STATE_DIR], launch.length ? [launch] : []);
+  const sandboxReadDeny = state("denyRead", [...safe.map((n) => `./${n}`), TEMP_READ, STATE_DIR], launch.length ? [launch] : []);
   const sandboxWriteDeny = state("denyWrite", ["./.env.schema", STATE_DIR, ...CONFIG_EDIT_TARGETS.map((t) => `./${t}`), ...safe.map((n) => `./${n}`)]);
 
   const mcp = readForVerify(join(root, MCP_REL), MCP_REL, checkMcpShape);
@@ -621,26 +825,31 @@ export function setupIncomplete(s: SetupStatus): boolean {
 
 const SANDBOX_TEXT: Record<SandboxState, string> = {
   configured: "set in your settings files (sandbox.enabled is true and the entries are there). giraffe cannot tell whether the sandbox is running: check /sandbox or /status in Claude Code.",
-  "not-configured": "not set (the sandbox is off in your settings, or giraffe's entries are missing).",
+  "not-configured": "not set (the sandbox or its filesystem isolation is off in your settings, or giraffe's entries are missing).",
   unverified: "unverified (a settings file could not be read, or this platform has no Bash sandbox).",
 };
+
+/** How a fixed (non value file) path is named in output. */
+const fixedText = (x: string) => (x.startsWith("/") ? "the repository root's .claude/settings.local.json" : x);
 
 /** Plain-language status for `giraffe init --verify`. Value file names go through label(); never a value. */
 export function formatSetupStatus(s: SetupStatus): string {
   const out: string[] = ["Claude Code setup for this project:"];
+  const split = (xs: string[], fixed: readonly string[]) => {
+    const f = xs.filter((x) => fixed.includes(x) || x.startsWith("/"));
+    const files = xs.filter((x) => !f.includes(x));
+    return [...f.map(fixedText), ...(files.length ? [describeNames(files)] : [])].join(", ");
+  };
   out.push(
     s.readDenyMissing.length
-      ? `- Read deny rules: MISSING for ${describeNames(s.readDenyMissing)}. Run \`giraffe init\` again after adding a value file.`
-      : "- Read deny rules: every value file has one.",
+      ? `- Read deny rules: MISSING for ${split(s.readDenyMissing, READ_FIXED.map((f) => f.target))}. Run \`giraffe init\` (again after adding a value file).`
+      : "- Read deny rules: in place for every value file (and .env), the temp files and .giraffe/.",
   );
-  if (s.writeDenyMissing.length) {
-    const fixed = s.writeDenyMissing.filter((x) => WRITE_DENY_FIXED.includes(x));
-    const files = s.writeDenyMissing.filter((x) => !fixed.includes(x));
-    const parts = [...fixed, ...(files.length ? [describeNames(files)] : [])];
-    out.push(`- Edit deny rules (they also cover Write and NotebookEdit): MISSING for ${parts.join(", ")}. Run \`giraffe init\` to add them.`);
-  } else {
-    out.push("- Edit deny rules (they also cover Write and NotebookEdit): in place for .env.schema, giraffe's state files, the Claude Code config files that hold this setup and every value file.");
-  }
+  out.push(
+    s.writeDenyMissing.length
+      ? `- Edit deny rules (they also cover Write and NotebookEdit): MISSING for ${split(s.writeDenyMissing, WRITE_DENY_FIXED)}. Run \`giraffe init\` to add them.`
+      : "- Edit deny rules (they also cover Write and NotebookEdit): in place for .env.schema, giraffe's state files, the Claude Code config files that hold this setup and every value file.",
+  );
   if (s.uncoverable.length) out.push(`- No rule can name ${describeNames(s.uncoverable)} exactly (its name has pattern characters); rename it.`);
   out.push(`- Sandbox read deny: ${SANDBOX_TEXT[s.sandboxReadDeny]}`);
   out.push(`- Sandbox write deny: ${SANDBOX_TEXT[s.sandboxWriteDeny]}`);

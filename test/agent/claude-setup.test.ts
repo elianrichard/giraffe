@@ -24,6 +24,7 @@ const p = (...n: string[]) => path.join(dir, ...n);
 const settingsPath = () => p(".claude", "settings.json");
 const readJson = (f: string) => JSON.parse(fs.readFileSync(f, "utf8")) as Record<string, any>;
 const settings = () => readJson(settingsPath());
+const local = () => readJson(p(".claude", "settings.local.json"));
 const deny = () => settings().permissions.deny as string[];
 
 function project(files: Record<string, string>) {
@@ -278,7 +279,9 @@ describe("sandbox", () => {
     expect(s.sandbox.enabled).toBeUndefined();
     expect(s.sandbox.allowUnsandboxedCommands).toBeUndefined();
     const fsys = s.sandbox.filesystem;
-    for (const e of ["./.env", "./.env.local", "./.env.production", "./..env*", "./.giraffe/**", launch()]) expect(fsys.denyRead, e).toContain(e);
+    for (const e of ["./.env", "./.env.local", "./.env.production", "./..env*", "./.giraffe/**"]) expect(fsys.denyRead, e).toContain(e);
+    expect(fsys.denyRead).not.toContain(launch()); // per-user path: never in the shared file (fix round 1, I1)
+    expect(fs.existsSync(p(".claude", "settings.local.json"))).toBe(false);
     for (const e of ["./.env.schema", "./.giraffe/**", "./.env", "./.env.local", "./.env.production", "./.env.*"]) expect(fsys.denyWrite, e).toContain(e);
     expect(fsys.denyRead.some((e: string) => /^\.\/\.env\*?$/.test(e) && e.endsWith("*"))).toBe(false); // no read glob hiding the schema
     const st = verifyClaudeSetup(findProject(dir), env);
@@ -293,8 +296,9 @@ describe("sandbox", () => {
     const plan = planClaudeSetup(findProject(dir), { env, enableSandbox: true });
     expect(plan.diff).toContain("sandbox.enabled");
     plan.apply();
-    expect(settings().sandbox.enabled).toBe(true);
-    expect(settings().sandbox.allowUnsandboxedCommands).toBe(false);
+    expect(settings().sandbox.enabled).toBeUndefined();
+    expect(local().sandbox.enabled).toBe(true);
+    expect(local().sandbox.allowUnsandboxedCommands).toBe(false);
     const st = verifyClaudeSetup(findProject(dir), env);
     expect(st.sandboxReadDeny).toBe("configured");
     expect(st.sandboxWriteDeny).toBe("configured");
@@ -307,15 +311,16 @@ describe("sandbox", () => {
     const plan = planClaudeSetup(proj, { env, enableSandbox: true });
     plan.apply();
     expect(settings().sandbox.enabled).toBe(false);
+    expect(local().sandbox.enabled).toBeUndefined();
     expect(verifyClaudeSetup(findProject(dir), env).sandboxReadDeny).toBe("not-configured");
   });
 
   it("reads .claude/settings.local.json too (the /sandbox command writes there); local wins over project", () => {
     const proj = project(BASIC);
     planClaudeSetup(proj, { env }).apply();
-    fs.writeFileSync(p(".claude", "settings.local.json"), '{"sandbox": {"enabled": true}}');
+    fs.writeFileSync(p(".claude", "settings.local.json"), JSON.stringify({ sandbox: { enabled: true, filesystem: { denyRead: [launch()] } } }));
     expect(verifyClaudeSetup(findProject(dir), env).sandboxReadDeny).toBe("configured");
-    fs.writeFileSync(p(".claude", "settings.local.json"), '{"sandbox": {"enabled": false}}');
+    fs.writeFileSync(p(".claude", "settings.local.json"), JSON.stringify({ sandbox: { enabled: false, filesystem: { denyRead: [launch()] } } }));
     const s = JSON.parse(fs.readFileSync(settingsPath(), "utf8"));
     s.sandbox.enabled = true;
     fs.writeFileSync(settingsPath(), JSON.stringify(s));
@@ -330,7 +335,7 @@ describe("sandbox", () => {
     fs.symlinkSync(path.join(home, "real.json"), path.join(home, "settings.json"));
     expect(verifyClaudeSetup(findProject(dir), env).sandboxReadDeny).toBe("unverified");
     fs.rmSync(path.join(home, "settings.json"));
-    fs.writeFileSync(path.join(home, "settings.json"), '{"sandbox": {"enabled": true}}');
+    fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ sandbox: { enabled: true, filesystem: { denyRead: [launch()] } } }));
     expect(verifyClaudeSetup(findProject(dir), env).sandboxReadDeny).toBe("configured");
   });
 
@@ -338,7 +343,7 @@ describe("sandbox", () => {
     const proj = project({ ...BASIC, ".claude/settings.json": "{ // no\n}" });
     const st = verifyClaudeSetup(proj, env);
     expect(st.sandboxReadDeny).toBe("unverified");
-    expect(st.readDenyMissing.length).toBe(3);
+    expect(st.readDenyMissing.length).toBe(5); // 3 value files + the fixed .giraffe/** and ..env* entries
     expect(st.problems.length).toBeGreaterThan(0);
   });
 });
@@ -365,7 +370,7 @@ describe("verify", () => {
   });
 
   it("accepts equivalent rules the user wrote (bare name, project-anchored, a one-segment glob)", () => {
-    const proj = project({ ".env.schema": "A=\n", ".env": "A=1\n", ".env.local": "A=2\n", ".claude/settings.json": JSON.stringify({ permissions: { deny: ["Read(.env)", "Read(/.env.local)"] } }) });
+    const proj = project({ ".env.schema": "A=\n", ".env": "A=1\n", ".env.local": "A=2\n", ".claude/settings.json": JSON.stringify({ permissions: { deny: ["Read(.env)", "Read(/.env.local)", "Read(/.giraffe/**)", "Read(..env*)"] } }) });
     expect(verifyClaudeSetup(proj, env).readDenyMissing).toEqual([]);
   });
 

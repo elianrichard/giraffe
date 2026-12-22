@@ -37,3 +37,39 @@ export function gitignoreWarnings(project: Project, display: (name: string) => s
     return ["Cannot verify .gitignore coverage of the value files."];
   }
 }
+
+/** Run git synchronously with the same hardening as gitignoreWarnings. Throws on any failure. */
+function gitSync(cwd: string, args: string[]): string {
+  return execFileSync("git", ["-c", "core.fsmonitor=false", ...args], {
+    cwd,
+    timeout: GIT_TIMEOUT_MS,
+    stdio: ["ignore", "pipe", "ignore"],
+    env: gitEnv(),
+    encoding: "utf8",
+  });
+}
+
+/** The work tree root of the git repository holding `cwd` (`git rev-parse --show-toplevel`), or null. Never throws. */
+export function gitTopLevel(cwd: string): string | null {
+  try {
+    const out = gitSync(cwd, ["rev-parse", "--show-toplevel"]).replace(/\r?\n$/, "");
+    return out === "" ? null : out;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether git ignores `rel` (relative to `cwd`): true, false, or null when that cannot be checked. Never throws. */
+export function gitIgnores(cwd: string, rel: string): boolean | null {
+  try {
+    execFileSync("git", ["-c", "core.fsmonitor=false", "check-ignore", "-q", "--no-index", "--", rel], {
+      cwd,
+      timeout: GIT_TIMEOUT_MS,
+      stdio: "ignore",
+      env: gitEnv(),
+    });
+    return true;
+  } catch (e) {
+    return (e as { status?: number }).status === 1 ? false : null;
+  }
+}

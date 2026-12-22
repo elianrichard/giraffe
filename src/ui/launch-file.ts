@@ -66,6 +66,26 @@ export function launchHtml(url: string): string {
 }
 
 /**
+ * Create (if needed) and check the FIXED per-user parent `<baseDir>/giraffe-launch-<uid>`, so a sandbox can deny a single
+ * path: a real directory (never a link), owned by `expectUid` (this user), mode 0700. Returns its path. Throws
+ * LaunchFileError (fixed text) otherwise. Also used by `giraffe init` (Task 15), because on Linux a sandbox entry for a
+ * folder that does not exist yet has no effect. `expectUid` is a test seam only.
+ */
+export function ensureLaunchParent(baseDir: string, expectUid: number | undefined = process.getuid?.()): string {
+  try {
+    const parent = join(baseDir, launchParentName());
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    const pst = lstatSync(parent);
+    if (pst.isSymbolicLink() || !pst.isDirectory() || (expectUid !== undefined && pst.uid !== expectUid)) throw new LaunchFileError();
+    if ((pst.mode & 0o777) !== 0o700) chmodSync(parent, 0o700);
+    if ((lstatSync(parent).mode & 0o777) !== 0o700) throw new LaunchFileError();
+    return parent;
+  } catch {
+    throw new LaunchFileError();
+  }
+}
+
+/**
  * Write the redirect page for `url`. Throws LaunchFileError (fixed text) when the page cannot be created safely,
  * including when the temp directory lies inside `projectRoot`. Never leaves a partial file behind.
  */
@@ -88,15 +108,8 @@ export function writeLaunchFile(url: string, projectRoot: string, baseDir: strin
       root = projectRoot;
     }
     if (inside(root, base)) throw new LaunchFileError();
-    // One FIXED per-user parent, so a sandbox can deny a single path: <tmp>/giraffe-launch-<uid>, a real directory (never
-    // a link), owned by this user, mode 0700. Each launch gets its own unguessable subdirectory inside it.
-    const parent = join(base, launchParentName());
-    mkdirSync(parent, { recursive: true, mode: 0o700 });
-    const pst = lstatSync(parent);
-    const uid = process.getuid?.();
-    if (pst.isSymbolicLink() || !pst.isDirectory() || (uid !== undefined && pst.uid !== uid)) throw new LaunchFileError();
-    if ((pst.mode & 0o777) !== 0o700) chmodSync(parent, 0o700);
-    if ((lstatSync(parent).mode & 0o777) !== 0o700) throw new LaunchFileError();
+    // Each launch gets its own unguessable subdirectory inside the fixed per-user parent.
+    const parent = ensureLaunchParent(base);
     dir = mkdtempSync(join(parent, `${randomBytes(9).toString("base64url")}-`));
     chmodSync(dir, 0o700);
     const st = lstatSync(dir);

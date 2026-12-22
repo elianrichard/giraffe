@@ -13,6 +13,7 @@ let home: string;
 let env: SetupEnv;
 const p = (...n: string[]) => path.join(dir, ...n);
 const settings = () => JSON.parse(fs.readFileSync(p(".claude", "settings.json"), "utf8")) as Record<string, any>;
+const local = () => JSON.parse(fs.readFileSync(p(".claude", "settings.local.json"), "utf8")) as Record<string, any>;
 
 beforeEach(() => {
   dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-init-")));
@@ -59,11 +60,14 @@ describe("giraffe init", () => {
     let r = await run(["--yes"], term(["y", "y"], true));
     expect(r.code).toBe(0);
     expect(settings().sandbox.enabled).toBeUndefined();
+    expect(fs.existsSync(p(".claude", "settings.local.json"))).toBe(false);
     expect(r.out).toMatch(/--sandbox/);
     r = await run(["--yes", "--sandbox"]);
     expect(r.code).toBe(0);
-    expect(settings().sandbox.enabled).toBe(true);
-    expect(settings().sandbox.allowUnsandboxedCommands).toBe(false);
+    expect(settings().sandbox.enabled).toBeUndefined();
+    expect(local().sandbox.enabled).toBe(true);
+    expect(local().sandbox.allowUnsandboxedCommands).toBe(false);
+    expect(r.out).toMatch(/[Rr]estart Claude Code/);
   });
 
   it("prompts before writing: no writes nothing; yes writes; the sandbox needs a second, separate yes", async () => {
@@ -77,10 +81,10 @@ describe("giraffe init", () => {
     expect(r.code).toBe(0);
     expect(t.prompts.length).toBe(2);
     expect(t.prompts[1]).toMatch(/sandbox/i);
-    expect(settings().sandbox.enabled).toBeUndefined();
+    expect(fs.existsSync(p(".claude", "settings.local.json"))).toBe(false);
     t = term(["y"]);
     r = await run([], t);
-    expect(settings().sandbox.enabled).toBe(true);
+    expect(local().sandbox.enabled).toBe(true);
     expect(r.out.trimEnd().endsWith(LIMITS_STATEMENT)).toBe(true);
   });
 
