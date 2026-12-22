@@ -3,6 +3,7 @@
 // the import closure of src/ui). Servers use gitignoreWarningsAsync in project.ts.
 import { execFileSync } from "node:child_process";
 import { realpathSync } from "node:fs";
+import * as path from "node:path";
 import { GIT_TIMEOUT_MS, gitEnv, type Project } from "./project.js";
 
 /**
@@ -51,23 +52,37 @@ function gitSync(cwd: string, args: string[]): string {
 }
 
 /**
- * The git work tree holding `cwd`: its root, and whether it is a LINKED worktree (`git worktree add`), i.e. its git dir
- * differs from the common git dir. Null when `cwd` is not in a work tree or git fails. Never throws.
+ * Parse `git rev-parse --show-toplevel --git-dir --git-common-dir` output, run in `cwd`. Pure. Accepts only exactly 3
+ * non-empty lines, none starting with `-` (old git, before 2.31, echoes an unknown flag back as an output line, which
+ * would shift the lines); anything else is null. `--git-dir` / `--git-common-dir` may be relative to `cwd`, so both are
+ * resolved against it. A linked worktree (`git worktree add`) has a git dir that differs from the common git dir; a
+ * submodule does not (both are .git/modules/<name>).
+ */
+export function parseGitLayout(stdout: string, cwd: string): { top: string; linkedWorktree: boolean } | null {
+  const lines = stdout.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (lines.length !== 3) return null;
+  if (lines.some((l) => l === "" || l.startsWith("-"))) return null;
+  const [top, gitDirLine, commonDirLine] = lines as [string, string, string];
+  const real = (p: string) => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      return p;
+    }
+  };
+  const gitDir = real(path.resolve(cwd, gitDirLine));
+  const commonDir = real(path.resolve(cwd, commonDirLine));
+  return { top, linkedWorktree: gitDir !== commonDir };
+}
+
+/**
+ * The git work tree holding `cwd`: its root, and whether it is a LINKED worktree. Null when `cwd` is not in a work
+ * tree, git fails, or its output is not the expected shape. Never throws.
  */
 export function gitLayout(cwd: string): { top: string; linkedWorktree: boolean } | null {
   try {
-    const [top, gitDir, commonDir] = gitSync(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])
-      .split(/\r?\n/)
-      .filter((l) => l !== "");
-    if (!top || !gitDir || !commonDir) return null;
-    const real = (p: string) => {
-      try {
-        return realpathSync.native(p);
-      } catch {
-        return p;
-      }
-    };
-    return { top, linkedWorktree: real(gitDir) !== real(commonDir) };
+    return parseGitLayout(gitSync(cwd, ["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"]), cwd);
   } catch {
     return null;
   }
