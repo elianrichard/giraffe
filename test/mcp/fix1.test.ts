@@ -368,11 +368,18 @@ describe("p11b / C1: sensitivity only ratchets up inside one MCP process", () =>
     for (const h of handles) await h.close();
   });
 
-  it("a NEW process (restart) starts from the schema as it is: the flip the user made in their editor takes effect", async () => {
-    fs.writeFileSync(p(".env.schema"), SCHEMA.replace("# @sensitive\nSTRIPE_KEY=", "# @sensitive=false\nSTRIPE_KEY="));
+  it("a restart lifts the hold: a NEW process starts from the schema as it is now", async () => {
+    fs.writeFileSync(p(".env.schema"), SCHEMA);
     fs.writeFileSync(p(".env"), `STRIPE_KEY=${SENTINEL}\n`);
-    const s = await connect();
-    expect(entry((await s.call("list_env")).json, "STRIPE_KEY").masked).toEqual({ state: "set", length: 30, full: SENTINEL });
+    const a = await connect();
+    fs.writeFileSync(p(".env.schema"), SCHEMA.replace("# @sensitive\nSTRIPE_KEY=", "# @sensitive=false\nSTRIPE_KEY=")); // the user's own flip
+    const held = (await a.call("list_env")).json;
+    expect(entry(held, "STRIPE_KEY").masked).toEqual({ state: "set", length: 30, last4: "5Gc0" });
+    expect(held.heldSensitive.keys).toEqual(["STRIPE_KEY"]);
+    const b = await connect(); // giraffe mcp restarted
+    const after = (await b.call("list_env")).json;
+    expect(entry(after, "STRIPE_KEY").masked).toEqual({ state: "set", length: 30, full: SENTINEL });
+    expect(after.heldSensitive).toBeUndefined();
   });
 
   it("the user's approval in the in-process browser page lifts the ratchet for exactly that key", async () => {
