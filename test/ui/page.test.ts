@@ -138,7 +138,7 @@ describe("copy: the page renders the strings in src/ui/copy.ts", () => {
   });
 
   it("the plan's exact strings are unchanged", () => {
-    expect(page.COPY.HELPER).toBe("Claude is told whether each is set, plus the last 4 characters of long secrets. Values that are not secret are shown to Claude in full.");
+    expect(page.COPY.HELPER).toBe("Claude is told whether each is set. For a secret it also sees the length (a range if it is under 20 characters) and, for long ones, the last 4 characters. Values that are not secret are shown to Claude in full.");
     expect(page.COPY.SAVED).toBe("Saved. Claude can continue.");
     expect(page.COPY.MANAGED).toBe("Managed by varlock. Change it in your .env.schema.");
     for (const v of Object.values(copy)) {

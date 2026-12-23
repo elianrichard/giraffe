@@ -15,7 +15,7 @@
 
 /** Fixed copy. Each entry equals the export of the same name in src/ui/copy.ts (pinned by test/ui/page.test.ts). */
 export const COPY = Object.freeze({
-  HELPER: "Claude is told whether each is set, plus the last 4 characters of long secrets. Values that are not secret are shown to Claude in full.",
+  HELPER: "Claude is told whether each is set. For a secret it also sees the length (a range if it is under 20 characters) and, for long ones, the last 4 characters. Values that are not secret are shown to Claude in full.",
   SAVED: "Saved. Claude can continue.",
   QUOTING_WARNING:
     "This value contains a space, # or quote. giraffe will quote it. `docker run --env-file` will read the quote marks as part of the value. Save anyway, or change the value.",
@@ -42,7 +42,7 @@ export const COPY = Object.freeze({
   REJECT: "Reject",
   UNDO: "Undo",
   PENDING_HEADING: "Schema changes waiting for you",
-  PENDING_HELP: "Claude proposed these changes. They widen what Claude can see, so nothing changes until you approve.",
+  PENDING_HELP: "Claude proposed these changes. giraffe holds any change that could widen what Claude can see, and some only as a precaution. Nothing changes until you approve.",
   NO_PENDING: "No changes are waiting.",
   LOG_HEADING: "Recent schema changes",
   NO_LOG: "No schema changes yet.",

@@ -11,7 +11,8 @@
     "giraffe": "dist/cli/main.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "NOTICE"
   ],
   "repository": {
     "type": "git",

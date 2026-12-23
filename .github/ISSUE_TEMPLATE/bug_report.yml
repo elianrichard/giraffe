@@ -6,7 +6,8 @@ body:
     attributes:
       value: |
         Never paste a real secret value, a `.env` file, or output that could contain one. Use a made-up value that
-        shows the problem. `giraffe check` output is safe to share: it never prints values.
+        shows the problem. `giraffe check` never prints values, but read its output before posting: a secret pasted as a
+        key name can appear.
         Security problems go through SECURITY.md, not an issue.
   - type: input
     id: giraffe-version

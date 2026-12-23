@@ -29,7 +29,7 @@ giraffe is:
 - a local browser page for entering values, with each key's description next to its input;
 - an MCP server for Claude Code that lists keys, proposes schema changes and asks you for values, without returning a
   whole secret;
-- a `.env.example` generator and a drift check across your schema, value files, code and Docker files.
+- a `.env.example` generator and a drift check across your schema, value files, code and `.env.example`.
 
 giraffe is not:
 
@@ -74,7 +74,7 @@ In plain words:
   input masked with `-webkit-text-security: disc`, where browsers support it.
 - **Docker.** `giraffe check --docker` hands a value file to your local docker daemon; see [Docker](#docker).
 - **Detection on older git.** `giraffe init --verify` detects linked worktrees correctly on git 2.13 or newer. On older
-  git it reports the sandbox as "unverified", never "configured".
+  git, or when git is missing or does not answer, it reports the sandbox as "unverified", never "configured".
 
 The full list, with what each rule covers, is in [docs/threat-model.md](docs/threat-model.md). `giraffe init --verify`
 prints the Claude Code part of it for your project.
@@ -120,9 +120,10 @@ giraffe set STRIPE_SECRET_KEY   # or type one value at a hidden terminal prompt
 giraffe check                   # missing, unused and drifted keys; never prints a value
 ```
 
-Add `.env` and `.env.*` (except `.env.schema` and `.env.example`) to `.gitignore`; `giraffe check` warns when a value
-file is not ignored. Run `giraffe example` to write a `.env.example` from the schema. Start Claude Code in the same
-folder and approve the giraffe MCP server when it asks.
+Add `.env`, `.env.*` (except `.env.schema` and `.env.example`) and `..env*` to `.gitignore`; `giraffe check` warns when
+a value file is not ignored. The last pattern covers giraffe's own temp files (`..env.<random>.tmp`), which can hold
+secrets if a save is cut off by a crash. Run `giraffe example` to write a `.env.example` from the schema. Start Claude
+Code in the same folder and approve the giraffe MCP server when it asks.
 
 ## What the AI can see
 
@@ -136,8 +137,10 @@ What giraffe's MCP server tells the agent about each value:
 | Not set | That it is not set |
 | A key in a value file but not in the schema | Treated as secret. Its name is listed, unless the name looks like a pasted token (best effort) |
 
-Length counts Unicode code points. The agent never gets a whole secret, a prefix, a hash or a fingerprint. No MCP tool
-writes a value: only you do, in the browser page or with `giraffe set`.
+Length counts Unicode code points. For a key treated as secret, giraffe's MCP server never returns the whole value, a
+prefix, a hash or a fingerprint. A secret that is part of a value that is not secret (a password in a URL, for example)
+is caught only when it is also the value of a secret key and is 8 characters or longer. No MCP tool writes a value: only
+you do, in the browser page or with `giraffe set`.
 
 The agent can propose schema changes (add, remove or rename a key, edit a description or a constraint). A change that
 widens what the agent can learn, such as marking a key not secret or changing the validation of a secret that has a

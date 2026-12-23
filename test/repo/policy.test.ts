@@ -78,7 +78,7 @@ describe("dependencies and package metadata", () => {
   it("package.json has a repository field and a files whitelist", () => {
     expect(pkg.repository?.type).toBe("git");
     expect(pkg.repository?.url).toMatch(/^git\+https:\/\/github\.com\/[^/]+\/giraffe\.git$/);
-    expect(pkg.files).toEqual(["dist"]);
+    expect(pkg.files).toEqual(["dist", "NOTICE"]);
     expect(pkg.license).toBe("Apache-2.0");
   });
 
@@ -288,7 +288,8 @@ describe("docs carry the limits", () => {
       /only tighten/,
       /JSON-escaped/,
       /NFC\/NFD/,
-      /redact before serialising/i,
+      /withholds the whole field/i,
+      /8 code points/,
       /readValues/,
       /fail(s)? closed/i,
       /autocomplete=off/,

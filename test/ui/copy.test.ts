@@ -7,7 +7,7 @@ describe("copy", () => {
   it("has the exact brief strings", () => {
     expect(copy.heading(2)).toBe("Claude needs 2 values");
     expect(copy.heading(1)).toBe("Claude needs 1 value");
-    expect(copy.HELPER).toBe("Claude is told whether each is set, plus the last 4 characters of long secrets. Values that are not secret are shown to Claude in full.");
+    expect(copy.HELPER).toBe("Claude is told whether each is set. For a secret it also sees the length (a range if it is under 20 characters) and, for long ones, the last 4 characters. Values that are not secret are shown to Claude in full.");
     expect(copy.saveButton(2)).toBe("Save 2 values");
     expect(copy.saveButton(1)).toBe("Save 1 value");
     expect(copy.SAVED).toBe("Saved. Claude can continue.");

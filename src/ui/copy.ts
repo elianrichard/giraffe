@@ -7,7 +7,7 @@ import type { ValueWriteRefusal } from "../core/value-write.js";
 import { GITIGNORE_CAPPED_NOTE } from "../core/project.js";
 
 export const heading = (n: number) => (n === 1 ? "Claude needs 1 value" : `Claude needs ${n} values`);
-export const HELPER = "Claude is told whether each is set, plus the last 4 characters of long secrets. Values that are not secret are shown to Claude in full.";
+export const HELPER = "Claude is told whether each is set. For a secret it also sees the length (a range if it is under 20 characters) and, for long ones, the last 4 characters. Values that are not secret are shown to Claude in full.";
 export const saveButton = (n: number) => (n === 1 ? "Save 1 value" : `Save ${n} values`);
 export const SAVED = "Saved. Claude can continue.";
 export const SAVED_NOT_DURABLE = "Saved, but your system could not confirm it reached disk.";
@@ -129,7 +129,7 @@ export const APPROVE = "Approve";
 export const REJECT = "Reject";
 export const UNDO = "Undo";
 export const PENDING_HEADING = "Schema changes waiting for you";
-export const PENDING_HELP = "Claude proposed these changes. They widen what Claude can see, so nothing changes until you approve.";
+export const PENDING_HELP = "Claude proposed these changes. giraffe holds any change that could widen what Claude can see, and some only as a precaution. Nothing changes until you approve.";
 export const NO_PENDING = "No changes are waiting.";
 export const LOG_HEADING = "Recent schema changes";
 export const NO_LOG = "No schema changes yet.";

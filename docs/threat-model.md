@@ -24,7 +24,7 @@ your sandbox allows it.
 | The AI agent through MCP | No: it may follow injected instructions | Masked output only, uniform errors, no value-writing tool, widening changes held for your approval. |
 | The AI agent through its shell | No | Claude Code deny rules and sandbox settings from `giraffe init`. These narrow; they are not a boundary. |
 | Web pages in your browser | No | The local UI binds 127.0.0.1, checks Host, Origin and Sec-Fetch-Site, sends no CORS headers, uses a strict CSP and a session token in a header (never a cookie). |
-| A cloned repository's files (schema, value files, code) | No: data, never instructions | Files are read through an allowlist from a fixed project root; symlinks and odd names are refused. Text still reaches the model as written (see below). |
+| A cloned repository's files (schema, value files, code) | No: data, never instructions | Files are read through an allowlist from a fixed project root; symlinks out of the project are refused; a value file that is a symlink to another file inside the project is still read for listings, and only writes, reveals and docker checks refuse it. Odd names are refused for writes. Text still reaches the model as written (see below). |
 | Other processes running as your OS user | Out of scope | They can read your files directly. No local tool can prevent that. |
 | Your docker daemon and the varlock CLI | Yours to trust | Used only by `giraffe check --docker`, and varlock only with `--varlock`. See [Docker](#docker). |
 
@@ -39,10 +39,11 @@ What giraffe's MCP server returns about each value:
 | Secret, under 20 characters | Set, and a length range (under 8, 8-15, 16-19) |
 | Not set | Not set |
 
-Length counts Unicode code points. Never returned: a whole secret, a prefix, a hash or fingerprint, or anything derived
-from a value beyond the above. No success or error message echoes a value. An unknown key and an off-limits key get
-the same error text, and errors from lower layers are replaced with fixed text. No MCP tool writes a value;
-`request_value` returns a request id and `await_value` returns only "set" or "not set".
+Length counts Unicode code points. Never returned for a secret key: the whole value, a prefix, a hash or fingerprint, or
+anything derived from it beyond the above. The same secret inside a value that is NOT secret has a weaker check: see
+[Secrets inside other values](#secrets-inside-other-values). No success or error message echoes a value. An unknown key
+and an off-limits key get the same error text, and errors from lower layers are replaced with fixed text. No MCP tool
+writes a value; `request_value` returns a request id and `await_value` returns only "set" or "not set".
 
 Non-sensitive values are shown in full to the AI. The browser page says so next to the inputs ("Values that are not
 secret are shown to Claude in full").
@@ -86,10 +87,10 @@ agent that can edit the schema can mark a key `@sensitive=false`, and any non-se
 `giraffe init` writes an Edit deny for `.env.schema` (Claude's file tools) and a sandbox write deny (shell commands,
 only while the sandbox is on).
 
-Inside one MCP process, sensitivity only ratchets up, and only for keys the process has already seen as secret. Once
-a key was secret or undeclared in any listing, it stays masked in MCP output, and its value stays registered for
-redaction, until you approve making it non-secret in the browser page that process opened, or the process restarts.
-The limits of that:
+Inside one MCP process, sensitivity only ratchets up, and only for keys the process has already seen as secret. Once a
+key was secret or undeclared in any listing, it stays masked in MCP output, and its value stays on the list that other
+fields are checked against (a match is withheld), until you approve making it non-secret in the browser page that
+process opened, or the process restarts. The limits of that:
 
 - A key that a shell write declares `@sensitive=false` before any value exists has never been seen as secret, so its
   value is shown in full once you later add one.
@@ -97,29 +98,33 @@ The limits of that:
 - Tampering before the MCP server starts is not caught: the server starts from the schema as it is.
 - A legitimate change you make in your own editor that marks a key non-secret needs an MCP restart before the agent
   sees the value. This direction fails safe: the value stays hidden until then.
+- If a value file is itself moved onto the name `.env.schema`, there is one name and one link, so giraffe cannot tell it
+  from a real schema and reads its text as schema text. Only the write deny on `.env.schema` covers this.
 
 Widening schema changes proposed through MCP (marking a secret non-secret, loosening masking, adding a secret to what
 a service receives, or changing any validation constraint on a secret that has a value) are decided by their effect,
 held, and applied only after you approve them in the browser. Every AI-made change is logged with an undo.
 
-## Redaction
+## Secrets inside other values
 
-Redaction is a safety net, not a guarantee. giraffe registers each secret's resolved value and its text as written in
-the file, and scrubs log output, error messages, stacks, causes and error fields, longest secret first, including a
-secret split across output chunks. Secrets shorter than 3 characters are not redacted. Not registered, so not caught:
+giraffe has no log output to scrub: it logs no values, and its error messages are fixed text. What remains is a secret
+that also appears inside something giraffe does show, such as a database URL that is not marked secret. For that,
+giraffe's MCP server compares text that comes from value files with the secret values it knows, as resolved and as
+written in the file, and withholds the whole field when one appears in it (the agent then sees only that the key is
+set). This is a safety net, not a guarantee:
 
-- JSON-escaped forms of a secret (for example with `\"` or `\n` inside);
-- single lines of a multi-line secret;
-- Unicode normalization (NFC/NFD) and case variants of a secret.
-
-So giraffe's own code paths redact before serialising: text is scrubbed before it is turned into JSON, never after.
+- The check starts at secrets of 8 code points. A shorter one is not looked for: a URL that is not marked secret and
+  contains a 7-character password is shown in full. Mark such a URL `@sensitive`.
+- It does not catch JSON-escaped forms of a secret (for example with `\"` or `\n` inside), single lines of a multi-line
+  secret, or Unicode normalization (NFC/NFD) and case variants of a secret.
+- Text from the schema and code paths is not checked at all: the agent can already read and write it.
 
 ## Fail-closed reads
 
 When a value file that varlock would apply cannot be read or parsed, giraffe does not fall back to lower layers:
 `readValues` fails closed (it throws, with the file's label and fixed text only), because a stale lower-layer value
-would be wrong. Listings show such keys as set without details, with a note. A value file that is a symlink, a hard
-link, or has an unusual name (a case variant such as `.ENV.LOCAL`, or any non-ASCII `.env*` name) is refused for
+would be wrong. Listings show such keys as set without details, with a note. A value file that is a symlink,
+or has an unusual name (a case variant such as `.ENV.LOCAL`, or any non-ASCII `.env*` name) is refused for
 writes.
 
 ## The shell limit and the Claude Code setup
@@ -150,7 +155,7 @@ What the Claude Code setup does not do, as `giraffe init --verify` prints it:
 
 - Rules and sandbox entries match paths. A command that can write the project folder can move or link a value file to a name no rule lists and read it there; path rules only narrow this.
 
-- Local MCP servers, including giraffe's own (`giraffe mcp`), and hooks run outside the sandbox with your access, so the sandbox does not restrict them. Claude Code's docs do not say whether Read and Edit deny rules apply to MCP server processes. giraffe's MCP server is trusted code that never returns a whole secret value: Claude sees whether each secret is set and, for long ones, the last 4 characters. Values that are not secret are shown in full.
+- Local MCP servers, including giraffe's own (`giraffe mcp`), and hooks run outside the sandbox with your access, so the sandbox does not restrict them. Claude Code's docs do not say whether Read and Edit deny rules apply to MCP server processes. giraffe's MCP server is trusted code that never returns a whole secret value: Claude sees whether each secret is set, its length (a range if it is under 20 characters) and, for long ones, the last 4 characters. Values that are not secret are shown in full.
 
 - The shared .claude/settings.json holds only project-relative rules. The sandbox switch, strict mode and the entry for giraffe's browser launch folder (an absolute path for you on this machine) go to your own .claude/settings.local.json, which giraffe adds to .gitignore; each teammate runs `giraffe init --sandbox` themselves. Managed (organisation) settings can override all of this, and giraffe does not see them.
 
@@ -171,7 +176,8 @@ More about the setup and its checks:
   starting-folder file an earlier version left there, and that the main checkout's file wins on single-value keys.
   giraffe has not confirmed this in a real session, which is why it reports a worktree's sandbox as unverified.
 - **Detection limits.** `giraffe init --verify` detects linked worktrees and the git layout correctly on git 2.13 or
-  newer. Older git degrades to "unverified", never "configured". Managed settings (organisation policy) are not read.
+  newer. With older git, or when git is missing or does not answer, the result is
+  "unverified", never "configured". Managed settings (organisation policy) are not read.
   `sandbox.filesystem.disabled` counts only when it is in your user settings file, where Claude Code reads it.
 
 ## The browser page and password managers

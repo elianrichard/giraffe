@@ -161,7 +161,7 @@ describe("I2: the MCP sentence is accurate", () => {
   it("LIMITS_DETAILS carries the exact text and not the old claim", () => {
     const all = LIMITS_DETAILS.join("\n");
     expect(all).toContain(
-      "giraffe's MCP server is trusted code that never returns a whole secret value: Claude sees whether each secret is set and, for long ones, the last 4 characters. Values that are not secret are shown in full.",
+      "giraffe's MCP server is trusted code that never returns a whole secret value: Claude sees whether each secret is set, its length (a range if it is under 20 characters) and, for long ones, the last 4 characters. Values that are not secret are shown in full.",
     );
     expect(all).not.toContain("never returns stored values");
   });

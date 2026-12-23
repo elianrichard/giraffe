@@ -45,8 +45,8 @@ describe("package budgets", () => {
     const [packed] = JSON.parse(out) as [{ unpackedSize: number; files: { path: string; size: number }[] }];
     const files = packed.files.map((f) => f.path);
     for (const f of ["dist/cli/main.js", "dist/mcp/server.js", "dist/ui/public/app.js"]) expect(files).toContain(f);
-    // "files" is a whitelist: dist/ plus the documents npm always adds
-    expect(files.filter((f) => !f.startsWith("dist/")).sort()).toEqual(["LICENSE", "README.md", "package.json"]);
+    // "files" is a whitelist: dist/ and NOTICE, plus the documents npm always adds
+    expect(files.filter((f) => !f.startsWith("dist/")).sort()).toEqual(["LICENSE", "NOTICE", "README.md", "package.json"]);
     expect(packed.unpackedSize).toBe(packed.files.reduce((n, f) => n + f.size, 0));
     expect(packed.unpackedSize).toBeGreaterThan(0);
     expect(packed.unpackedSize).toBeLessThanOrEqual(MAX_UNPACKED_BYTES);
