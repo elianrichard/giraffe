@@ -68,9 +68,14 @@ fake and add its fingerprint with a comment.
 
 ## Linux and Windows
 
-Development happened on macOS. The full suite was also run once on Linux in a `node:24-alpine` container; the result
-is recorded below. Windows has never been run: expect failures there on the first CI run (for example, the docker test
-shims are shebang scripts and some tests use POSIX file modes), and please report what you see.
+Development happened on macOS. Windows has never been run: expect failures there on the first CI run (for example, the
+docker test shims are shebang scripts and some tests use POSIX file modes), and please report what you see.
+
+Linux, run once on 2026-12-23 at commit df4626a: a throwaway `git archive` copy piped into a local `node:24-alpine`
+container (Node 24.24.0, git 2.56.1 added with `apk`, no bash or python3), `npm ci --ignore-scripts`, tests as the
+non-root `node` user. Result: 1422 passed, 38 skipped, 0 failed; lint and typecheck clean. The 38 skips are the 32
+real-terminal tests (no python3 or bash in that image) and the 6 real docker tests (no docker inside the container).
+So the real-terminal tests have not yet run on Linux; the first Ubuntu CI run will be their first.
 
 
 ## Reporting security problems
