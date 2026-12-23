@@ -8,6 +8,7 @@ import { LIMITS_STATEMENT } from "../../src/agent/limits.js";
 import { formatCheck, runCheck, startsWithExport, type CheckReport } from "../../src/core/check.js";
 import { findProject, type Project } from "../../src/core/project.js";
 import { scanCodeForKeys } from "../../src/core/scan.js";
+import { loadSchema } from "../../src/core/schema.js";
 
 let dir: string;
 let outside: string;
@@ -435,6 +436,19 @@ describe("fix round 1", () => {
         "Run giraffe ui to fix values.",
       ].join("\n"),
     );
+  });
+
+  it("does not report a header @proxy (varlock allows it at the root), and the defaults still stay sensitive", () => {
+    const files = { "src/a.ts": "process.env.A\n", ".env.example": "A=\n", ".env": "A=1\n" };
+    const r = runCheck(project({ ...files, ".env.schema": "# @defaultSensitive=false @proxy\n\nA=\n" }));
+    expect(r.headerDecoratorIssues).toEqual([]);
+    expect(formatCheck(r)).not.toContain("schema header");
+    expect(loadSchema(findProject(dir)).map((i) => i.sensitive)).toEqual([true]);
+    // only the exact name at the root: another case, or a detached block, is still a mistake varlock rejects
+    fs.writeFileSync(path.join(dir, ".env.schema"), "# @Proxy\n\nA=\n");
+    expect(runCheck(findProject(dir)).headerDecoratorIssues).toEqual(["@Proxy (an item decorator in the schema header)"]);
+    fs.writeFileSync(path.join(dir, ".env.schema"), "A=\n\n# @proxy\n\nB=\n");
+    expect(runCheck(findProject(dir)).headerDecoratorIssues).toEqual(["@proxy (in a comment block detached from any item)"]);
   });
 
   it("reports an item decorator in the header and a decorator in a detached comment block", () => {

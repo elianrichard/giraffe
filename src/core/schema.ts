@@ -236,6 +236,7 @@ export function schemaHeaderIssues(bytes: Uint8Array): string[] {
   const out: string[] = [];
   for (const b of file.orphanCommentBlocks) for (const d of b.decoratorsArray) out.push(`@${d.name} (in a comment block detached from any item)`);
   for (const d of file.decoratorsArray) {
+    if (d.name === "proxy") continue; // varlock allows it at the root as well as on an item; headerDefaults still stays sensitive
     if (ITEM_ONLY_LOWER.has(d.name.toLowerCase())) out.push(`@${d.name} (an item decorator in the schema header)`);
     else if (!ROOT_DECORATORS.includes(d.name) && nearMissOf(d.name, ROOT_DECORATORS)) {
       out.push(`@${d.name} (not a recognised header decorator)`);
