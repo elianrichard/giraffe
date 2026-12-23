@@ -17,9 +17,34 @@ means nobody has tried it.
   orchestrate. Split it, with no change in behaviour, as its own reviewed piece of work.
 - After an approved change is written but cannot be recorded (`LOG_FAILED`), the browser route does not run its approval
   callback. The MCP server then keeps treating the key as secret until it restarts, which fails safe. After a rename,
-  the mark does not move to the new name. The old value is still withheld where it appears, but a value under 8
-  characters would be shown if the schema already called the renamed key not secret.
+  the mark does not move to the new name. If the schema already calls the renamed key not secret, a value under 8
+  characters is shown, and so is any value entered or rotated later, whatever its length. Smallest fix: catch
+  `LOG_FAILED` in `src/ui/routes/changes.ts`, call the approval callback when the change kind is `rename`, then rethrow.
 - `package.json` has no `private` flag and no prepublish check, so nothing stops an early `npm publish`.
+
+- Release safety (found in the final re-review): merging the Changesets version pull request reaches `npm publish` in
+  `.github/workflows/release.yml`. Today that should fail (no npm token, trusted publishing not set up, the name
+  `giraffe` is taken), but this was reasoned, not tested. Add a guard before the first push to `main`: for example
+  `if: needs.version.outputs.has-changesets == 'false' && vars.NPM_PUBLISH_ENABLED == 'true'` on the publish job, and a
+  checklist line to set that variable. Setting `"private": true` also blocks a manual publish, but then
+  `.changeset/config.json` needs `"privatePackages": { "version": true, "tag": false }` or versioning stops too.
+- An approval that landed but could not be logged drops the pending entry while the log's last line for that id still
+  says `pending`, so `list_env` keeps reporting `pending_user_approval` and the change cannot be undone from giraffe.
+- The `LOG_FAILED` copy (`src/ui/copy.ts`) says the change "may have been made" even for a reject or a stale approval,
+  where it was discarded. Suggested wording: "The change log couldn't be written. Check your schema to see whether the
+  change was made."
+- An unreadable `.giraffe/changes.jsonl` now blocks value saves with the "changed nothing" text. It fails safe and
+  "changed nothing" is true, but the reason is wrong. Suggested wording: "giraffe can't use its state folder (.giraffe):
+  something in it is not a plain file or can't be read. Nothing was changed."
+- `docs/threat-model.md` (lines 27 and 126-128) says symlinks and odd names are refused for "writes". Value saves refuse
+  them, but an approved key rename or its undo goes through `resolveAllowedPath` and edits the linked file. Say "value
+  saves" and mention renames.
+- A tracked `.claude/settings.local.json` makes plain `giraffe init` exit 1 (`src/cli/init.ts`), even when the user
+  never turns the sandbox on, and the advice says the file "stays on disk", which is true only locally: teammates who
+  pull that commit lose their copy.
+- `src/agent/limits.ts:22` says the MCP server "never returns a whole secret value"; scope it to "for a secret key"
+  (a non-secret URL that contains a 7-character password is shown in full).
+- `README.md` and `docs/threat-model.md` say `npipe://` in general; the code accepts only `npipe:////./pipe/<name>`.
 
 ### Core: schema, values and files
 
