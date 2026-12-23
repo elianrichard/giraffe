@@ -835,15 +835,18 @@ function plainOrAbsent(path: string): "plain" | "absent" | "other" {
  * through, so no value file can receive a log line. Same file format as before (one JSON object per line).
  *
  * Every caller holds `.giraffe/lock` (read-modify-write: an append outside the lock could lose a concurrent one).
+ *
+ * ANY failure here is LOG_FAILED, never STATE_UNSAFE: most callers append after their effect landed, and STATE_UNSAFE
+ * tells the user that nothing was changed (final review B1).
  */
 function appendLog(project: Project, entry: ChangeLogEntry): void {
-  const dir = stateDir(project, true)!;
-  const path = stateFile(dir, "changes.jsonl");
-  const old = readState(path) ?? Buffer.alloc(0); // STATE_UNSAFE for anything but a regular single-link file
-  const sep = old.length > 0 && old[old.length - 1] !== 0x0a ? "\n" : ""; // a torn last line never swallows this entry
-  const next = Buffer.concat([old, Buffer.from(`${sep}${JSON.stringify(entry)}\n`)]);
-  stateHooks.beforeLogWrite?.(path);
   try {
+    const dir = stateDir(project, true)!;
+    const path = stateFile(dir, "changes.jsonl");
+    const old = readState(path) ?? Buffer.alloc(0); // refuses anything but a regular single-link file
+    const sep = old.length > 0 && old[old.length - 1] !== 0x0a ? "\n" : ""; // a torn last line never swallows this entry
+    const next = Buffer.concat([old, Buffer.from(`${sep}${JSON.stringify(entry)}\n`)]);
+    stateHooks.beforeLogWrite?.(path);
     atomicWriteFile(path, next, 0o600, () => stateHooks.beforeLogCommit?.(path));
   } catch {
     fail("LOG_FAILED");
@@ -976,6 +979,9 @@ function withLock<T>(project: Project, fn: (dir: string) => T, opts: LockOptions
     sleep(25);
   }
   try {
+    // Final review B1: a log that is a plain file but cannot be READ (mode 000, another owner) passes the lstat checks
+    // above, and the append after the write would then fail. Read it now, under the lock, before `fn` changes anything.
+    readState(stateFile(dir, "changes.jsonl"));
     return fn(dir);
   } finally {
     try {
@@ -1535,7 +1541,8 @@ const STALE_CODES = new Set<SchemaChangeCode>(["INVALID_INPUT", "INVALID_TEXT", 
  * USER-ONLY (never expose through MCP). Apply a held change as the user. Nothing stored is trusted: the change is
  * re-validated and re-planned against the CURRENT schema. If it no longer fits (key gone, now exists, cannot be edited
  * safely, input invalid) the entry is REJECTED (removed, logged `rejected` reason STALE) and STALE is thrown. Transient
- * failures (I/O, concurrent modification, lock) leave it pending. `expectedHash` (REQUIRED) is the changeHash the user
+ * failures (I/O, concurrent modification, lock) leave it pending. A change that landed but could not be recorded, or could
+ * not be removed from the pending list, throws LOG_FAILED (the entry is dropped when possible). `expectedHash` (REQUIRED) is the changeHash the user
  * was shown: if the stored entry no longer hashes to it, CHANGED is thrown and nothing is applied or removed.
  */
 export function approvePending(project: Project, id: string, expectedHash: string, opts: LockOptions = {}): void {
@@ -1567,8 +1574,20 @@ export function approvePending(project: Project, id: string, expectedHash: strin
       appendLog(project, { id, at: new Date().toISOString(), actor: "user", change: logged, status: "rejected", reason: "STALE" });
       return fail("STALE");
     }
-    apply(live, dir, id, "user", change, { path: prepared.path, id: prepared.id }, prepared.bytes, prepared.plan);
-    drop();
+    let logFailed: SchemaChangeError | undefined;
+    try {
+      apply(live, dir, id, "user", change, { path: prepared.path, id: prepared.id }, prepared.bytes, prepared.plan);
+    } catch (e) {
+      // LOG_FAILED means the change LANDED: the entry must not stay approvable. Any other failure keeps it pending.
+      if (!(e instanceof SchemaChangeError) || e.code !== "LOG_FAILED") throw e;
+      logFailed = e;
+    }
+    try {
+      drop();
+    } catch {
+      fail("LOG_FAILED"); // applied, but still listed as pending: never "nothing was changed"
+    }
+    if (logFailed) throw logFailed;
   }, opts);
 }
 
@@ -1643,7 +1662,13 @@ export function undoChange(project: Project, id: string, expectedHash: string, o
       }
     } catch (e) {
       const err = guardError(e);
-      if (err.code === "INCONSISTENT") appendLog(project, { id, at: new Date().toISOString(), actor: "user", change: c, status: "applied", reason: "UNDO_INCONSISTENT" });
+      if (err.code === "INCONSISTENT") {
+        try {
+          appendLog(project, { id, at: new Date().toISOString(), actor: "user", change: c, status: "applied", reason: "UNDO_INCONSISTENT" });
+        } catch {
+          // the typed error below is what matters
+        }
+      }
       throw err;
     }
     appendLog(project, { id, at: new Date().toISOString(), actor: "user", change: c, status: "undone", ...(durable ? {} : { durable: false }) });

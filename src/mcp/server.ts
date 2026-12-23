@@ -23,6 +23,7 @@
 //    use, so the static import graph of the MCP entry holds neither (Task 18's budget; test/mcp/import-graph.test.ts).
 //  - Nothing is ever written to stdout except protocol (the transport does that), and nothing is logged.
 
+import { readFileSync } from "node:fs";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { GITIGNORE_CAPPED_NOTE, gitignoreWarningsAsync, NoSchemaError, projectAtRoot, type Project } from "../core/project.js";
@@ -76,7 +77,9 @@ export const MCP_TEXT = {
     "giraffe could not open the browser page. Ask the user to run `giraffe ui` in a terminal and enter the values there (or `giraffe set KEY`), then call await_value. A key that already had a value is reported \"set\" only when it is saved in the page giraffe mcp opens, so for such a key ask the user instead.",
   WITHHELD_TEXT: "(withheld: this line held text giraffe does not show)",
   HELD_SENSITIVE:
-    "These keys were secret (or undeclared) earlier in this session and the schema now says they are not. giraffe keeps them hidden until the user approves that change in giraffe's browser page.",
+    "These keys were secret (or undeclared) earlier in this session and the schema now says they are not. giraffe keeps them hidden until the user approves that change in giraffe's browser page (the page giraffe mcp opened; a page from `giraffe ui` does not count).",
+  UNLISTED_NAMES:
+    "Some keys are not listed because their names are not plain names (letters, digits and _, not starting with a digit). giraffe cannot work with them. Ask the user to look at .env.schema.",
   change: {
     INVALID_INPUT:
       "The schema change is malformed. Use one kind (add, remove, rename, set-description, set-sensitive, set-constraint) with exactly the fields that kind takes.",
@@ -90,6 +93,8 @@ export const MCP_TEXT = {
     TOO_MANY_PENDING: "Too many schema changes are waiting for the user's approval. Ask the user to review them in giraffe ui.",
     LOCKED: "Another giraffe process is changing the schema. Try again in a moment.",
     CONCURRENT: "The schema changed while giraffe was editing it. Nothing was changed; try again.",
+    LOG_FAILED:
+      "The change may have been made, or may be waiting for the user's approval, but giraffe could not record it. Call list_env to see the current schema before trying again.",
   } as Readonly<Partial<Record<SchemaChangeCode, string>>>,
 } as const;
 
@@ -228,6 +233,10 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 const hasOnly = (o: Record<string, unknown>, allowed: string[]) => Object.keys(o).every((k) => allowed.includes(k));
 
+/** The package version, as `giraffe --version` prints it. Resolves to the package root from both src/mcp and dist/mcp. */
+const packageVersion = (): string =>
+  (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
+
 export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): GiraffeMcp {
   const now = deps.now ?? Date.now;
   const pollMs = deps.pollMs ?? DEFAULT_POLL_MS;
@@ -243,7 +252,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
   let uiStarting: Promise<UiState> | null = null;
   let closed = false;
 
-  const server = new Server({ name: "giraffe", version: "0.0.0" }, { capabilities: { tools: {} } });
+  const server = new Server({ name: "giraffe", version: packageVersion() }, { capabilities: { tools: {} } });
   server.onerror = () => {}; // never logged: an error can quote a message
 
   // ----- project, ratchet and guard ----------------------------------------------------------------
@@ -259,8 +268,10 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
    *    is still withheld wherever it appears in value-derived text.
    * Lifted only by onApproved: the USER approved, in the browser page this process started, the change that makes that
    * one key non-sensitive. No MCP tool can approve (approvePending is not reachable from src/mcp). A restart lifts all.
-   * Not caught: tampering before this process started (seeded from the schema as it is then). A legitimate flip in the
-   * user's own editor needs a restart. Both fail safe (the value stays hidden).
+   * NOT caught: tampering before this process started. The ratchet is seeded from the schema as it is then, so a key
+   * already marked non-secret is shown in full. (docs/threat-model.md, "The schema decides".)
+   * A legitimate flip in the user's own editor needs a restart to show; only that direction fails safe (the value stays
+   * hidden until then).
    */
   const heldKeys = new Set<string>();
   const heldSecrets = new Set<string>();
@@ -423,7 +434,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
    * `decided_by_user`: whether the user approved, rejected, or approved something that no longer applied (STALE, which
    * can depend on value-file content) is one status, so the log is no oracle on value files (Task 11 carry 4).
    */
-  const aiChanges = (project: Project): Array<{ id: ValueDerived; kind: Constant; status: Constant }> | null => {
+  const aiChanges = (project: Project): Array<{ id: Constant; kind: Constant; status: Constant }> | null => {
     let log: ReturnType<typeof readChangeLog>;
     try {
       log = readChangeLog(project);
@@ -442,7 +453,7 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
       }
       g.statuses.push(e.status);
     }
-    const out: Array<{ id: ValueDerived; kind: Constant; status: Constant }> = [];
+    const out: Array<{ id: Constant; kind: Constant; status: Constant }> = [];
     for (const [id, g] of byId) {
       if (!g.ai) continue;
       const last = g.statuses.at(-1);
@@ -455,7 +466,9 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
           : last === "undone"
             ? "undone_by_user"
             : "not_applied";
-      out.push({ id: new ValueDerived(id), kind: C(g.kind), status: C(status) }); // the id is read from a state file
+      // The id comes from a state file but passed UUID above. Checking it against the secrets would let a forged id that
+      // holds one withhold all of list_env, so it is Constant (final review M6).
+      out.push({ id: C(id), kind: C(g.kind), status: C(status) });
     }
     return out.slice(-MAX_CHANGES);
   };
@@ -464,12 +477,16 @@ export function createGiraffeMcp(root: string, deps: GiraffeMcpDeps = {}): Giraf
   const listEnvTool = () => {
     const project = fresh();
     const v = view(project);
+    // The schema parser accepts names such as `A.B` or `MY-KEY`; the output gate does not (KeyName), and one of them would
+    // withhold the whole result. Leave them out, with a fixed note and no count (check_env filters the same way).
+    const entries = v.entries.filter((e) => KEY.test(e.key));
+    const unlisted = entries.length < v.entries.length;
     return {
       guard: v.guard,
       result: {
-        keys: v.entries.map((e) => entryOut(e, v.guard, v.fromSchema).out),
-        ...heldOut(v.held),
-        notes: v.notes.map(line),
+        keys: entries.map((e) => entryOut(e, v.guard, v.fromSchema).out),
+        ...heldOut(v.held.filter((k) => KEY.test(k))),
+        notes: [...v.notes.map(line), ...(unlisted ? [C(MCP_TEXT.UNLISTED_NAMES)] : [])],
         schemaChanges: aiChanges(project),
       },
     };

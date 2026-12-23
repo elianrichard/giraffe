@@ -2,14 +2,14 @@
 //
 // PROVENANCE CLASSES (Task 14 fix round 1). Every string in an MCP result is tagged, by the field or position it is
 // built for, never by what the string says:
-//  - Constant:    giraffe's own fixed text, enum values, labels and lines rebuilt from an allowlist of templates.
-//                 Never checked.
+//  - Constant:    giraffe's own fixed text, enum values, labels, lines rebuilt from an allowlist of templates, and
+//                 change-log ids that passed the UUID check. Never checked.
 //  - AiWritable:  text the AI can write and read itself: `.env.schema` descriptions, types and decorator names, and
 //                 code-scan paths. Shown verbatim, never checked (controller ruling on concern 1: redacting it protects
 //                 nothing and would be a guessing oracle).
 //  - KeyName:     a key name, in a key position. Never checked: a key named like a secret changes nothing anywhere else.
 //  - ValueDerived: anything read from a value file or a lower layer that may carry value text (a non-sensitive value,
-//                 a value-file decorator name, an id read from giraffe's state files). The builders check it with
+//                 a value-file decorator name). The builders check it with
 //                 SecretGuard.leaks and withhold the WHOLE field on a hit; this gate rejects the whole result if one
 //                 still leaks. Nothing is ever partly redacted.
 //  - Anything untagged (a raw string) fails closed: the whole result is rejected.

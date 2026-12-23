@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 
 const SENTINEL = "Zq8Xv2Lm9Tr4Wp7Ks3Nd6Hy1Bf5Gc0";
+const BUILD_VERSION = "9.8.7-smoke";
 let build: string;
 let project: string;
 let child: ChildProcessWithoutNullStreams | undefined;
@@ -18,7 +19,9 @@ beforeAll(() => {
   execFileSync("npx", ["tsc", "-p", "tsconfig.build.json", "--outDir", path.join(build, "dist")], { stdio: "ignore" });
   fs.cpSync(path.resolve("src/ui/public"), path.join(build, "dist/ui/public"), { recursive: true, filter: (f) => !f.endsWith(".d.ts") });
   fs.symlinkSync(path.resolve("node_modules"), path.join(build, "node_modules"));
-  fs.writeFileSync(path.join(build, "package.json"), fs.readFileSync(path.resolve("package.json")));
+  // a version the repository's own package.json does not have, so a hard-coded one in the server cannot pass
+  const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(path.join(build, "package.json"), JSON.stringify({ ...pkg, version: BUILD_VERSION }));
   project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-mcpsmoke-")));
   fs.writeFileSync(path.join(project, ".env.schema"), "# Stripe key\n# @sensitive\nSTRIPE_KEY=\n\n# Port\n# @sensitive=false\nPORT=\n");
   fs.writeFileSync(path.join(project, ".env"), `STRIPE_KEY=${SENTINEL}\nPORT=8080\n`);
@@ -49,7 +52,8 @@ describe("giraffe mcp over stdio (compiled)", () => {
       throw new Error(`no response ${id}`);
     };
     send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "smoke", version: "0" } } });
-    await waitFor(1);
+    const init = (await waitFor(1)) as { result?: { serverInfo?: { name: string; version: string } } };
+    expect(init.result?.serverInfo).toEqual({ name: "giraffe", version: BUILD_VERSION });
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
     send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     const list = (await waitFor(2)) as { result: { tools: Array<{ name: string }> } };
