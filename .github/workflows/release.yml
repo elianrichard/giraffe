@@ -44,7 +44,9 @@ jobs:
   publish:
     name: Publish to npm
     needs: version
-    if: needs.version.outputs.has-changesets == 'false'
+    # Publishing stays off until the repository owner sets the repository variable NPM_PUBLISH_ENABLED to `true`, after
+    # the pre-publish checklist in docs/follow-ups.md is done. Unset means this job is skipped.
+    if: needs.version.outputs.has-changesets == 'false' && vars.NPM_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read

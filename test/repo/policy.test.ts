@@ -224,6 +224,14 @@ describe("workflows", () => {
     expect(rel).not.toMatch(/NPM_TOKEN|NODE_AUTH_TOKEN/);
     expect(rel).toMatch(/branches:\s*\[\s*main\s*\]/);
   });
+
+  it("release.yml's publish job only runs when the owner has set NPM_PUBLISH_ENABLED to true", () => {
+    const rel = read(`${WORKFLOW_DIR}/release.yml`);
+    const publishJob = rel.split(/^ {2}publish:\s*$/m)[1] ?? "";
+    const cond = /^ {4}if: (.+)$/m.exec(publishJob)?.[1] ?? "";
+    expect(cond).toContain("needs.version.outputs.has-changesets == 'false'");
+    expect(cond).toContain("vars.NPM_PUBLISH_ENABLED == 'true'");
+  });
 });
 
 describe("naming: an unofficial companion to varlock", () => {

@@ -22,12 +22,11 @@ means nobody has tried it.
   `LOG_FAILED` in `src/ui/routes/changes.ts`, call the approval callback when the change kind is `rename`, then rethrow.
 - `package.json` has no `private` flag and no prepublish check, so nothing stops an early `npm publish`.
 
-- Release safety (found in the final re-review): merging the Changesets version pull request reaches `npm publish` in
-  `.github/workflows/release.yml`. Today that should fail (no npm token, trusted publishing not set up, the name
-  `giraffe` is taken), but this was reasoned, not tested. Add a guard before the first push to `main`: for example
-  `if: needs.version.outputs.has-changesets == 'false' && vars.NPM_PUBLISH_ENABLED == 'true'` on the publish job, and a
-  checklist line to set that variable. Setting `"private": true` also blocks a manual publish, but then
-  `.changeset/config.json` needs `"privatePackages": { "version": true, "tag": false }` or versioning stops too.
+- Release safety: the publish job in `.github/workflows/release.yml` now has a guard. It runs only when no changesets are
+  pending and the repository variable `NPM_PUBLISH_ENABLED` is `true`, so publishing is off until the owner sets that
+  variable (a test in `test/repo/policy.test.ts` pins the guard). The guard itself has never run on GitHub Actions.
+  Setting `"private": true` would also block a manual publish, but then `.changeset/config.json` needs
+  `"privatePackages": { "version": true, "tag": false }` or versioning stops too.
 - An approval that landed but could not be logged drops the pending entry while the log's last line for that id still
   says `pending`, so `list_env` keeps reporting `pending_user_approval` and the change cannot be undone from giraffe.
 - The `LOG_FAILED` copy (`src/ui/copy.ts`) says the change "may have been made" even for a reject or a stale approval,
@@ -291,7 +290,7 @@ These are in the [design](superpowers/specs/2026-12-21-env-manager-design.md) bu
 - [ ] Turn on branch protection for `main`.
 - [ ] Move `npm ci` and `npm test` out of the release job that holds `id-token: write`.
 - [ ] Before anything is pushed to `main`, finish the items above. A push to `main` starts `release.yml`, whose publish job
-      runs `npm publish` when no changesets are pending. It can be a real publish once trusted publishing is set up.
+      runs `npm publish` only when no changesets are pending and `NPM_PUBLISH_ENABLED` is `true`.
 - [ ] Turn on the repository features CodeQL and dependency review need.
 - [ ] Run every workflow once and fix what breaks. None has ever run, including the inputs and outputs of the actions they
       use. Expect Windows to fail first. The real-terminal tests have not run on Linux.
@@ -307,3 +306,4 @@ These are in the [design](superpowers/specs/2026-12-21-env-manager-design.md) bu
 - [ ] Run real Claude Code sessions with the configuration `giraffe init` writes: in a normal checkout, a linked worktree
       and the desktop app, with the sandbox on and off.
 - [ ] Check that `NOTICE`, `LICENSE` and the `files` list in `package.json` still agree with what `npm pack` contains.
+- [ ] Set the repository variable `NPM_PUBLISH_ENABLED` to `true` only after every other item is done.
