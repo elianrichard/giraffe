@@ -24,3 +24,4 @@ d3f06c3351b4c287b9b49752fab474d5d7e9e268:test/core/schema-edit.test.ts:generic-a
 d726cf6bf312d70b875c2135c72f30a39dcf8a27:test/core/example.test.ts:stripe-access-token:37
 d726cf6bf312d70b875c2135c72f30a39dcf8a27:test/core/example.test.ts:stripe-access-token:75
 e25e745b19d40f3ad9903e1ce688c703b84039d1:test/core/guarded-write.test.ts:generic-api-key:35
+14c4ff68f0b7121622002a931937cc1bf9be5f1e:test/mcp/final-review.test.ts:generic-api-key:12
