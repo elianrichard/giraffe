@@ -279,11 +279,7 @@ These are in the [design](superpowers/specs/2026-12-21-env-manager-design.md) bu
 
 ## Before the first publish
 
-- [ ] Replace `OWNER` in every file that contains it: `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `README.md`, `SECURITY.md`,
-      `SUPPORT.md`, `package.json`, `.github/ISSUE_TEMPLATE/config.yml` and
-      `docs/superpowers/specs/2026-12-21-env-manager-design.md`. Find them again with
-      `grep -rl OWNER . --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=.superpowers` (it also lists this
-      file, and `dist/` if it is built).
+- [x] `OWNER` is replaced with `elianrichard` in every file that carried it (done when the repository was created).
 - [ ] Choose the npm name (`giraffe` is taken) and update `package.json`, the docs and the tests that mention it.
 - [ ] Enable GitHub private vulnerability reporting. SECURITY.md depends on it.
 - [ ] Set up npm trusted publishing for the repository and `release.yml`.

@@ -16,7 +16,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/OWNER/giraffe.git"
+    "url": "git+https://github.com/elianrichard/giraffe.git"
   },
   "scripts": {
     "bench": "npm run build && node bench/run.ts",

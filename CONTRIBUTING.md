@@ -8,7 +8,7 @@ requests are easiest to review. Known gaps and deferred work are listed in [docs
 You need Node 22 or newer and git.
 
 ```sh
-git clone https://github.com/OWNER/giraffe.git
+git clone https://github.com/elianrichard/giraffe.git
 cd giraffe
 npm ci --ignore-scripts
 ```

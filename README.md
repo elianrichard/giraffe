@@ -8,7 +8,7 @@ secret values.
 giraffe is an **unofficial companion to varlock**. It reads and edits varlock's `.env.schema` format and the `.env`
 files next to it. It is not part of the varlock project and is not endorsed by its maintainers.
 
-[![CI](https://github.com/OWNER/giraffe/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/giraffe/actions/workflows/ci.yml)
+[![CI](https://github.com/elianrichard/giraffe/actions/workflows/ci.yml/badge.svg)](https://github.com/elianrichard/giraffe/actions/workflows/ci.yml)
 License: Apache-2.0. Status: 0.x, not yet published to npm.
 
 - [What it is and is not](#what-it-is-and-is-not)
@@ -85,7 +85,7 @@ giraffe is not on npm yet, and the npm name `giraffe` belongs to an unrelated pa
 npm. Until the first release, install from source (Node 22 or newer):
 
 ```sh
-git clone https://github.com/OWNER/giraffe.git
+git clone https://github.com/elianrichard/giraffe.git
 cd giraffe
 npm ci --ignore-scripts
 npm run build

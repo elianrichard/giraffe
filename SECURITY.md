@@ -5,7 +5,7 @@ giraffe handles secrets, so security reports get priority over everything else.
 ## Reporting a vulnerability
 
 Report privately through GitHub's private vulnerability reporting:
-https://github.com/OWNER/giraffe/security/advisories/new
+https://github.com/elianrichard/giraffe/security/advisories/new
 
 Please do not open a public issue, pull request or discussion for a vulnerability. Never include a real secret in a
 report; use a made-up value that shows the problem.

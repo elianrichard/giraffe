@@ -1,6 +1,6 @@
 # Getting help
 
-- **Questions and how-to:** open an [issue](https://github.com/OWNER/giraffe/issues). Read the
+- **Questions and how-to:** open an [issue](https://github.com/elianrichard/giraffe/issues). Read the
   [README](README.md) and [docs/threat-model.md](docs/threat-model.md) first; many "why can Claude still..." questions
   are answered there.
 - **Bugs:** open an issue with the bug report form. Include `giraffe --version`, `node --version`, your OS and the
