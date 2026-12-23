@@ -16,8 +16,10 @@ means nobody has tried it.
 - `src/core/schema-edit.ts` is over 1,600 lines and does five jobs: validate, classify, plan, keep state and
   orchestrate. Split it, with no change in behaviour, as its own reviewed piece of work.
 - After an approved change is written but cannot be recorded (`LOG_FAILED`), the browser route does not run its approval
-  callback. The MCP server then keeps treating the key as secret, or does not move that mark to the new name after a
-  rename, until it restarts. Not lifting the mark fails safe; the rename case needs a closer look.
+  callback. The MCP server then keeps treating the key as secret until it restarts, which fails safe. After a rename,
+  the mark does not move to the new name. The old value is still withheld where it appears, but a value under 8
+  characters would be shown if the schema already called the renamed key not secret.
+- `package.json` has no `private` flag and no prepublish check, so nothing stops an early `npm publish`.
 
 ### Core: schema, values and files
 
@@ -51,6 +53,21 @@ Reading and listing:
   about 1.3 seconds.
 - Internal listing entries are built by removing fields from schema items. An allowlist would be safer when a field is
   added.
+- `inferFromPrefix` and an item-level `@defaultSensitive` are ignored when deciding what is secret. The key then stays
+  secret by default.
+- `@sensitive=false` still counts when the same item also has a decorator giraffe does not know. `simple-object(...)`
+  types with arguments do not parse.
+- The lists of decorators and types giraffe trusts match varlock 1.26.0 and parser 0.6.4. The README claims support for
+  later 1.x versions, so check the lists again for each one.
+- When the current environment is unknown, giraffe cannot tell that an environment-specific file overrides a value.
+- giraffe leaves `.env.example` out of its scans, but varlock would load it for an environment named `example`.
+- The protections against swapping a file for a link while it is read were checked with tests that force the timing, by
+  reading, and with one probe by their author. Nobody else has tested them at run time. They do not cover a swapped
+  parent folder, and Windows uses a weaker check.
+- The helpers `redact`, `redactError` and `createRedactor` in `src/core/mask.ts` have no callers. Remove them or decide
+  on a use. If they are used: the streaming one holds unlimited text and is slow on long overlapping runs, and errors
+  lose their subclass.
+- `check` decides its exit code by comparing its own printed text, and reads value files twice.
 
 Writing:
 
@@ -64,6 +81,7 @@ Writing:
   check also compares only parsed items, not blank lines, dividers or commented-out keys.
 - A rename resolves a value file that is a symlink inside the project and edits the file it points to.
 - Any non-ASCII `.env*` file name blocks every write and reveal, and so does a `.env.d/` folder.
+- If closing or removing a temp file fails, that error can hide the first one.
 
 Schema changes, the log and approvals:
 
@@ -83,11 +101,18 @@ Schema changes, the log and approvals:
 - Emoji with a variation selector are refused in descriptions.
 - Duplicated code to merge: the key-name pattern, line splitting and end-of-line detection, BOM detection, the
   duplicate-key message, and the two functions that decide where a file may be created.
+- Constraints and set-sensitive are still allowed on composite types with numeric elements, and on very short values in
+  the schema. `VARLOCK_*` references hold more changes than needed, and names inside a single-quoted `exec('...')` are
+  not seen.
+- The log can say `LOG_FAILED` when the entry was written but the folder sync failed. On Windows, replacing a log that
+  another program has open may fail.
+- Unapplied environment files make giraffe hold all renames and several other changes, which is broad.
 
 `.env.example`:
 
 - A `.env.example` that starts with a BOM needs `--force`. A hand edit below giraffe's header line is overwritten.
 - Bidirectional control characters in a description from your own schema are copied into the comments.
+- A plugin type marked `@sensitive=false` still gets its `@example` written out.
 
 Messages:
 
@@ -119,6 +144,11 @@ Messages:
 - `giraffe set`: Ctrl-C at the yes/no question exits 1, not 130; a line typed more than 150 ms after the value can reach
   the shell; a byte-order mark counts as a space in the yes/no answer; link and odd-name refusals come only after you
   typed the value; when another file overrides the saved value, the `.gitignore` and durability notes are not shown.
+- The size limit for a value cannot be reached over HTTP, because the request limit is met first.
+- The page asks git again on every state request when git fails. A new `.gitignore` can take 5 seconds to show.
+- The launch page can stay in the temp folder for about 65 seconds. Request and connection errors have small gaps: a
+  `100 Continue` is sent before the declared length is checked.
+- `.ENV` and similar names are called environment-specific in some places and unusually named in others.
 
 ### MCP server
 
@@ -132,6 +162,8 @@ Messages:
 - A description edit on a key that is not secret is held for approval, although the design calls it safe.
 - Shortly after hundreds of quick `list_env` calls the process used 155 to 210 MB. The live heap stayed flat, so this
   looks like delayed garbage collection.
+- `timeoutSeconds: null` is treated as the default instead of being refused.
+- If a shell declares a key not secret and you then type a secret for it, the agent sees the whole value.
 
 ### Init and the Claude Code setup
 
@@ -154,6 +186,12 @@ Messages:
   existing keys, prints some paths without cleaning control characters, can print the worktree note several times, and
   gives a wrong reason for a settings file over 2 MB.
 - Git older than 2.13 can report a nested project as a linked worktree. The result is "unverified", never "configured".
+- If a later file is refused after the shared files were written, `init` prints only the error. It does not say what was
+  already written.
+- A project path reached through a symlink could be taken for a linked worktree. The current caller always passes the
+  real path.
+- On macOS the sandbox entry `./.env.*` also stops sandboxed commands from writing `.env.example`.
+- Claude Code's docs disagree about which settings files may hold sandbox settings. giraffe has not checked this.
 
 ### Docker and varlock parity
 
@@ -165,6 +203,7 @@ Messages:
 - The note about handing values to docker is printed before docker accepts the file.
 - `giraffe check --docker --help` works only when `--help` is the only argument.
 - The endpoint pin was checked on macOS with docker 29.8.2. A Windows named pipe was never tried.
+- The quoting rules come from one version of docker and compose. Retest them when either changes.
 
 ### Repository, tests and CI
 
@@ -183,6 +222,9 @@ Messages:
 - `bench/compare.ts` can say that no metric is slower when it skipped some. A comment in `bench/generate-fixtures.ts`
   about `--out` is wrong. `list_env` is close to its budget (16.8 ms of 20 ms), which the benchmark notes do not say.
 - The budget limits are loose, up to about 12 times the measured time. The CI comparison is what should catch a slowdown.
+- CodeQL and dependency review need repository features turned on. The checksum of the gitleaks download in `ci.yml` was
+  not checked against its publisher.
+- The full suite ran once on Linux, before the last changes. Tests added since then ran only on macOS.
 
 ### Missing documentation
 
@@ -223,6 +265,9 @@ These are in the [design](superpowers/specs/2026-12-21-env-manager-design.md) bu
 - [ ] Set up npm trusted publishing for the repository and `release.yml`.
 - [ ] Turn on branch protection for `main`.
 - [ ] Move `npm ci` and `npm test` out of the release job that holds `id-token: write`.
+- [ ] Before anything is pushed to `main`, finish the items above. A push to `main` starts `release.yml`, whose publish job
+      runs `npm publish` when no changesets are pending. It can be a real publish once trusted publishing is set up.
+- [ ] Turn on the repository features CodeQL and dependency review need.
 - [ ] Run every workflow once and fix what breaks. None has ever run, including the inputs and outputs of the actions they
       use. Expect Windows to fail first. The real-terminal tests have not run on Linux.
 - [ ] Decide what to do with `.gitleaksignore` if history is rewritten. Its fingerprints contain commit SHAs, so a squash
