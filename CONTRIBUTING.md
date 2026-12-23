@@ -26,7 +26,7 @@ Install scripts are never needed; always install with `--ignore-scripts`.
 | `npm run build` | Compiles to `dist/` and copies the browser page |
 
 Run `npm test`, `npm run lint` and `npm run typecheck` before opening a pull request. CI runs the same commands on
-Linux, macOS and Windows with Node 22 and 24.
+Linux and macOS with Node 22 and 24.
 
 ## Tests that skip, and why
 
@@ -68,14 +68,18 @@ fake and add its fingerprint with a comment.
 
 ## Linux and Windows
 
-Development happened on macOS. Windows has never been run: expect failures there on the first CI run (for example, the
-docker test shims are shebang scripts and some tests use POSIX file modes), and please report what you see.
+Development happened on macOS. Windows is not supported yet and is not in the CI matrix: the suite ran there on 2026-12-23 and
+191 of 1508 tests failed. [docs/follow-ups.md](docs/follow-ups.md#windows-support) lists what failed and what has to
+pass before Windows goes back in. Keep the Windows skip guards that tests already have.
 
 Linux, run once on 2026-12-23 at commit df4626a: a throwaway `git archive` copy piped into a local `node:24-alpine`
 container (Node 24.24.0, git 2.56.1 added with `apk`, no bash or python3), `npm ci --ignore-scripts`, tests as the
 non-root `node` user. Result: 1422 passed, 38 skipped, 0 failed; lint and typecheck clean. The 38 skips are the 32
 real-terminal tests (no python3 or bash in that image) and the 6 real docker tests (no docker inside the container).
-So the real-terminal tests have not yet run on Linux; the first Ubuntu CI run will be their first.
+The real-terminal tests first ran on Linux in the first Ubuntu CI run (2026-12-23) and passed.
+
+When a test needs "a different file at the same path", move the old file aside instead of deleting it. Some Linux
+filesystems (ext4) can give a deleted file's inode number to the next file, which then looks like the same file.
 
 ## Reporting security problems
 

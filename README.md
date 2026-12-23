@@ -41,6 +41,9 @@ giraffe is not:
 It supports varlock `>=1.26.0 <2` (the schema format, read with varlock's parser `@env-spec/parser`). It has not been
 run against the varlock CLI itself. Agent setup covers Claude Code only.
 
+It runs on macOS and Linux. Windows is not supported yet. The code has platform checks for it, but it has never passed
+the test suite there; tracking in [docs/follow-ups.md](docs/follow-ups.md#windows-support).
+
 ## Limits: read this first
 
 giraffe narrows what an agent sees. It does not make your secrets unreachable. This is the line `giraffe init` and
@@ -196,8 +199,7 @@ These were never checked for real. Treat them as unknown until they are:
 - the browser hand-off (`open` on macOS) opening the right tab in a real default browser;
 - a real Claude Code session using the configuration `giraffe init` generates;
 - the real varlock CLI: its `@sensitive` default at runtime, its value-file load order and its JSON output;
-- git older than 2.13;
-- Windows (the CI matrix includes it, but it has never run).
+- git older than 2.13.
 
 ## More
 

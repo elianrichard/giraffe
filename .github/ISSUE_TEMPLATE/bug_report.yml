@@ -27,7 +27,7 @@ body:
     id: os
     attributes:
       label: OS
-      description: For example macOS 26.2, Ubuntu 24.04, Windows 11.
+      description: For example macOS 26.2 or Ubuntu 24.04. Windows is not supported yet.
     validations:
       required: true
   - type: input

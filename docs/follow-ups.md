@@ -88,6 +88,20 @@ Reading and listing:
 - The protections against swapping a file for a link while it is read were checked with tests that force the timing, by
   reading, and with one probe by their author. Nobody else has tested them at run time. They do not cover a swapped
   parent folder, and Windows uses a weaker check.
+- The identity check on a file that giraffe is about to replace (`guardedWrite` with `identity`, `src/core/guarded-write.ts`)
+  compares only device and inode. Some Linux filesystems reuse a deleted file's inode at once: the first Ubuntu CI run
+  showed a deleted and recreated file passing as the same one. It did not happen on btrfs, tmpfs or overlay on btrfs.
+  - Impact, from reading the code: a lost update, not a leak. `readRegularNoFollow` keeps the file open until it has
+    checked the name, so the inode cannot be reused during a read and a value file's bytes cannot be taken for the
+    schema's that way. Every caller also compares the contents with what it planned from, and `guardedWrite` reads and
+    compares them again. What remains is a replacement between that last comparison and the check just before the rename:
+    it is overwritten. An edit in place at that moment keeps the inode and is lost the same way on every platform, and
+    someone who can do either can already write the file.
+  - Recommended: keep the file open from the read until the rename. An open file's inode cannot be reused, so this has no
+    false refusals (check that a rename over an open file works before relying on it on Windows).
+  - Alternative: also compare `ctimeNs`, `mtimeNs` and size (`bigint` stats). This also catches edits in place, but it
+    refuses when only metadata changed (`chmod`, a new hard link, some backup and sync tools). Size and `mtimeNs`
+    alone refuse less often, but `mtimeNs` can be set back.
 - The helpers `redact`, `redactError` and `createRedactor` in `src/core/mask.ts` have no callers. Remove them or decide
   on a use. If they are used: the streaming one holds unlimited text and is slow on long overlapping runs, and errors
   lose their subclass.
@@ -248,7 +262,36 @@ Messages:
 - The budget limits are loose, up to about 12 times the measured time. The CI comparison is what should catch a slowdown.
 - CodeQL and dependency review need repository features turned on. The checksum of the gitleaks download in `ci.yml` was
   not checked against its publisher.
-- The full suite ran once on Linux, before the last changes. Tests added since then ran only on macOS.
+- Tests that simulate "a different file" must keep the old file's inode allocated (move it aside, do not delete it). Two
+  tests were changed for this. The fix could not be tried on a filesystem that reuses inodes; the next Ubuntu CI run is
+  the check.
+
+### Windows support
+
+Windows is not supported yet. The code has platform checks for it, but the suite has never passed there. On the first CI
+run (2026-12-23, commit ce2b95b), Node 22 and Node 24 gave the same result: 191 failed, 1263 passed, 54 skipped.
+`windows-latest` was then removed from the matrix in `.github/workflows/ci.yml`. What the logs showed, per Node version:
+
+- 95 tests fail with `TypeError: Invalid URL` (`ERR_INVALID_URL`, input `'undefined'`), nearly all in `boot`
+  (`test/ui/harness.ts`), because the browser opener was never called. The likely cause is in the product, not the test:
+  `ensureLaunchParent` and `writeLaunchFile` (`src/ui/launch-file.ts`) require mode 0700, which Windows does not report
+  for a folder, so every launch is refused. If so, `giraffe ui` cannot open its page on Windows. Not confirmed on a
+  Windows machine. Start here.
+- 3 fail with `ERR_INVALID_ARG_TYPE` (path `undefined`) in `test/mcp/fix1.test.ts`, which looks like the same cause: no
+  launch page was written. One fails with `lstat ENOENT` on the launch folder in `test/agent/claude-setup-fix1.test.ts`;
+  its cause is not known.
+- 2 fail with `spawnSync npx ENOENT` (`test/cli/check-docker.test.ts`, `test/mcp/stdio-smoke.test.ts`). Windows needs
+  `npx.cmd` or a shell.
+- 5 expected `LOG_FAILED` and got no error, 4 expected `STATE_UNSAFE` and got none, and one stopped with "Another giraffe
+  process is changing the schema" (`LOCKED`) where a rollback was expected.
+- 3 call `process.getuid`, which Windows does not have.
+- Many docker and varlock tests fail because their test shims are shebang scripts, which Windows cannot run.
+- Others expect POSIX file modes (0600, got 0666) or compare a short path (`RUNNER~1`) with the long one.
+
+Plan: decide what replaces mode 0700 and 0600 on Windows (an access-control-list check, or relying on the per-user temp
+folder), fix the launch folder, then the test shims and `npx`, then go through the rest one by one, since a failure to
+report an error may be a real gap. Add `windows-latest` back to the matrix, and change the README, CONTRIBUTING.md, the
+threat model and `test/repo/policy.test.ts` with it, once the suite passes there.
 
 ### Missing documentation
 
@@ -288,8 +331,10 @@ These are in the [design](superpowers/specs/2026-12-21-env-manager-design.md) bu
 - [ ] Before anything is pushed to `main`, finish the items above. A push to `main` starts `release.yml`, whose publish job
       runs `npm publish` only when no changesets are pending and `NPM_PUBLISH_ENABLED` is `true`.
 - [ ] Turn on the repository features CodeQL and dependency review need.
-- [ ] Run every workflow once and fix what breaks. None has ever run, including the inputs and outputs of the actions they
-      use. Expect Windows to fail first. The real-terminal tests have not run on Linux.
+- [ ] Run every workflow once and fix what breaks. `ci.yml` first ran on 2026-12-23: one test failed on Ubuntu (fixed since,
+      not yet run again there) and Windows failed (see [Windows support](#windows-support)). `release.yml` failed on its
+      first run because GitHub Actions is not permitted to create pull requests in this repository (a repository
+      setting), and its publish job has never run.
 - [ ] Decide what to do with `.gitleaksignore` if history is rewritten. Its fingerprints contain commit SHAs, so a squash
       merge or a rebase makes them stale and the gitleaks job fails. The alternative is a `.gitleaks.toml` allowlist
       limited to `test/**`.

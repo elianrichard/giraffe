@@ -1,4 +1,4 @@
-# Untested: written on 2026-12-22 and never run on GitHub Actions (it cannot run locally). Read the first run's logs.
+# Windows is not in the test matrix: giraffe does not support it yet (docs/follow-ups.md, "Windows support").
 # Actions are pinned to full commit SHAs (the tag is the trailing comment); Dependabot proposes updates.
 name: CI
 
@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
         node: [22, 24]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,7 +33,6 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       # Real-docker tests skip with a printed reason unless a local image is already present; CI never pulls one.
-      # The pty tests skip on Windows (no pty) with a printed reason.
       - run: npm test
 
   lint:

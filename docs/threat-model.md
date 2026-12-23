@@ -100,6 +100,11 @@ process opened, or the process restarts. The limits of that:
   sees the value. This direction fails safe: the value stays hidden until then.
 - If a value file is itself moved onto the name `.env.schema`, there is one name and one link, so giraffe cannot tell it
   from a real schema and reads its text as schema text. Only the write deny on `.env.schema` covers this.
+- Before giraffe replaces the schema, it checks that the file is still the one it read. The identity check compares
+  device and inode; on some Linux filesystems (such as ext4) a deleted file's inode can be reused immediately, so a
+  file that was deleted and recreated can pass as the same one. giraffe also compares the contents, so what is left is
+  a moment just before the final rename in which such a replacement is overwritten and lost; it is not shown to the
+  agent.
 
 Widening schema changes proposed through MCP (marking a secret non-secret, loosening masking, adding a secret to what
 a service receives, or changing any validation constraint on a secret that has a value) are decided by their effect,
@@ -220,4 +225,5 @@ file, and reports statuses only.
 These were never checked for real and are listed here so nobody assumes otherwise: the save-login prompts of Chrome,
 Firefox and Zen; the `open` hand-off to the real default browser; a real Claude Code session against the configuration
 `giraffe init` generates; the real varlock CLI (runtime `@sensitive` default, load order, JSON output); git older than
-2.13; Windows.
+2.13. Windows is not supported yet: the test suite ran there on 2026-12-23 and failed (see
+[follow-ups](follow-ups.md#windows-support)).

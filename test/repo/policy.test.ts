@@ -202,10 +202,13 @@ describe("workflows", () => {
 
   it("ci.yml runs the matrix, lint, typecheck, tests, gitleaks, CodeQL, dependency review and npm audit", () => {
     const ci = read(`${WORKFLOW_DIR}/ci.yml`);
-    for (const s of ["ubuntu-latest", "macos-latest", "windows-latest", "npm ci --ignore-scripts", "npm run lint", "npm run typecheck", "npm test", "gitleaks", "github/codeql-action/init@", "github/codeql-action/analyze@", "actions/dependency-review-action@", "npm audit"]) {
+    for (const s of ["ubuntu-latest", "macos-latest", "npm ci --ignore-scripts", "npm run lint", "npm run typecheck", "npm test", "gitleaks", "github/codeql-action/init@", "github/codeql-action/analyze@", "actions/dependency-review-action@", "npm audit"]) {
       expect(ci, s).toContain(s);
     }
     expect(ci).toMatch(/node(-version)?:\s*\[\s*22\s*,\s*24\s*\]/);
+    // Windows is not supported yet (docs/follow-ups.md, "Windows support"): the matrix and the docs change together
+    expect(ci).toMatch(/^ {8}os: \[ubuntu-latest, macos-latest\]$/m);
+    expect(read("README.md")).toContain("Windows is not supported yet.");
   });
 
   it("the bench job never blocks, never writes the history from a pull request, and downloads no binary", () => {
