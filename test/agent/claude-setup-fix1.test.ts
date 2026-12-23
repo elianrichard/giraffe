@@ -10,12 +10,15 @@ import { ClaudeSetupError, formatSetupStatus, planClaudeSetup, setupIncomplete, 
 import { LIMITS_DETAILS } from "../../src/agent/limits.js";
 import { findProject } from "../../src/core/project.js";
 import { launchParentName } from "../../src/ui/launch-file.js";
+import { isolateGit } from "../git-env.js";
 
 let base: string; // a fresh temp folder; the project is `dir` (base itself, or base/pkg in a git repo)
 let dir: string;
 let home: string;
 let tmp: string;
 let env: SetupEnv;
+let gitHome: string;
+let restoreGit: () => void;
 const p = (...n: string[]) => path.join(dir, ...n);
 const readJson = (f: string) => JSON.parse(fs.readFileSync(f, "utf8")) as Record<string, any>;
 const shared = () => readJson(p(".claude", "settings.json"));
@@ -32,6 +35,9 @@ function project(files: Record<string, string>) {
 }
 
 beforeEach(() => {
+  // a global excludes file that already ignores .claude/settings.local.json would change what the setup writes
+  gitHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-fix1-git-")));
+  restoreGit = isolateGit(gitHome);
   base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-fix1-")));
   dir = base;
   home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "giraffe-fix1-home-")));
@@ -39,7 +45,8 @@ beforeEach(() => {
   env = { userSettingsPath: path.join(home, "settings.json"), platform: "darwin", tmpDir: tmp };
 });
 afterEach(() => {
-  for (const d of [base, home, tmp]) fs.rmSync(d, { recursive: true, force: true });
+  restoreGit();
+  for (const d of [base, home, tmp, gitHome]) fs.rmSync(d, { recursive: true, force: true });
 });
 
 describe("C1: creating .env is denied even when the project has no .env", () => {
