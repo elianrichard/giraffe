@@ -8,7 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { atomicWriteFile } from "../../src/core/atomic-write.js";
 import { runCheck } from "../../src/core/check.js";
-import { guardedWrite } from "../../src/core/guarded-write.js";
+import { guardedWrite, WriteGuardError } from "../../src/core/guarded-write.js";
 import { findProject, NoSchemaError, resolveAllowedPath } from "../../src/core/project.js";
 import { loadSchema } from "../../src/core/schema.js";
 import { listPendingChanges, submitAiChange } from "../../src/core/schema-edit.js";
@@ -89,13 +89,21 @@ for (const [name, swap] of Object.entries(swaps)) {
 describe("the write path", () => {
   it("guardedWrite with an expected identity refuses when the file at the path is no longer that file", () => {
     const first = readRegularNoFollow(p(".env.schema"));
-    fs.rmSync(p(".env.schema"));
+    // moved aside, not deleted: ext4 can give a deleted file's inode to the very next file, which would then be "the same"
+    fs.renameSync(p(".env.schema"), p("moved-aside"));
     fs.writeFileSync(p(".env.schema"), SCHEMA); // same bytes, a different inode
-    expect(() =>
+    expect(fs.lstatSync(p(".env.schema")).ino).not.toBe(first.ino);
+    let err: unknown;
+    try {
       guardedWrite(p(".env.schema"), (o) => ({ bytes: new Uint8Array([...o, 0x0a]), span: { start: 7, oldLines: 0, newLines: 1 } }), {
         identity: { dev: first.dev, ino: first.ino },
-      }),
-    ).toThrow();
+      });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(WriteGuardError);
+    expect((err as WriteGuardError).code).toBe("CONCURRENT_MODIFICATION");
+    expect(fs.readFileSync(p(".env.schema"), "utf8")).toBe(SCHEMA);
   });
 
   it.skipIf(process.platform === "win32")("rename(2) replaces a link at the target name and never writes through it (the lstat->rename residual)", () => {

@@ -125,10 +125,16 @@ describe("every reader, through the race", () => {
 describe("snapshots are created only after the schema's identity is re-verified", () => {
   it("the name is replaced after every verified read: no snapshot directory is ever created, .env.local untouched", () => {
     const project = findProject(dir);
+    let kept = 0;
     secureReadHooks.afterCheck = (file) => {
-      if (path.basename(file) === ".env.schema") regularOver(fs.readFileSync(file, "utf8")); // same bytes, new inode
+      if (path.basename(file) !== ".env.schema") return;
+      // same bytes, new inode; every replaced file is kept, so a freed inode can never come back at the name (ext4)
+      const text = fs.readFileSync(file, "utf8");
+      fs.renameSync(file, p(`kept-${kept++}`));
+      regularOver(text);
     };
     expect(() => submitAiChange(project, { kind: "add", key: "NEW_KEY", description: "probe", sensitive: true })).toThrow();
+    expect(kept).toBeGreaterThan(0);
     expect(fs.existsSync(p(".giraffe/snapshots"))).toBe(false);
     expect(fs.readFileSync(p(".env.local"), "utf8")).toBe(LOCAL);
   });
