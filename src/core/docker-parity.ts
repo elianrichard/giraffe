@@ -21,8 +21,11 @@
 //    `Env` in the container-create request to whatever endpoint the CLI uses (DOCKER_HOST, DOCKER_CONTEXT, or the
 //    `currentContext` of ~/.docker/config.json). Before any compose or docker call that could reach a daemon, the
 //    active endpoint is probed under the same minimal environment (`docker context inspect`, which reflects
-//    DOCKER_HOST and DOCKER_CONTEXT); anything but `unix://` or `npipe://`, or a failed probe, skips compose and docker
-//    run with a fixed note (the endpoint text is never echoed).
+//    DOCKER_HOST and DOCKER_CONTEXT); anything but `unix://` or a pipe on this machine (`npipe:////./pipe/<name>`), or a
+//    failed probe, skips compose and docker run with a fixed note (the endpoint text is never echoed).
+//  - PINNED (final review B3): every docker call after the probe gets `-H <probed host>` first, so a context switched
+//    between the probe and `docker run` cannot send the values elsewhere. `-H` overrides DOCKER_CONTEXT, DOCKER_HOST and
+//    the config file's currentContext, for the compose plugin too (checked with the docker 29.8.2 CLI on macOS).
 //  - `docker compose config` runs only on the temp Compose file giraffe writes (it holds only `${KEY}` references
 //    under generated names), in a fresh 0700 directory removed in `finally`. A user's compose file is never read.
 //  - `docker run` uses `--rm --pull never --network none --log-driver none` (plus a read-only, capability-free container) and only an
@@ -110,7 +113,9 @@ const KEY_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const IMAGE_REF = /^[A-Za-z0-9][A-Za-z0-9._\-/:@]{0,254}$/;
 // No DOCKER_CERT_PATH / DOCKER_TLS_VERIFY: those exist only for a TLS (remote) daemon, which is never used.
 const ENV_ALLOWLIST = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"] as const;
-const LOCAL_ENDPOINT = /^(unix|npipe):\/\/[^\s]+$/;
+// A unix socket, or a named pipe on THIS machine: `npipe:////server/pipe/x` is a UNC path to another host. The pipe name
+// is one segment: Windows resolves `..` in `\\.\pipe\..\UNC\server\...`, which would leave this machine again.
+const LOCAL_ENDPOINT = /^(?:unix:\/\/[^\s]+|npipe:\/\/\/\/\.\/pipe\/[^\s/\\]+)$/;
 const MAX_BUFFER = 4 * 1024 * 1024;
 const TIMEOUT = { probe: 15_000, compose: 60_000, run: 120_000, varlock: 60_000 } as const;
 
@@ -145,6 +150,9 @@ function runTool(cmd: string, args: string[], cwd: string, timeout: number): Out
     return { ok: false, absent: (e as { code?: unknown }).code === "ENOENT" };
   }
 }
+
+/** A docker call pinned to the endpoint the probe approved. Every docker call after the probe goes through here. */
+const runDocker = (host: string, args: string[], cwd: string, timeout: number): Outcome => runTool("docker", ["-H", host, ...args], cwd, timeout);
 
 /** Parse JSON without letting the error (which quotes the input) escape. */
 function parseJson(text: string): unknown {
@@ -190,7 +198,7 @@ function baselineOf(bytes: Buffer): Map<string, string | null> {
 const compare = (seen: string | undefined, want: string): ParityStatus => (seen === undefined ? "missing" : seen === want ? "same" : "differs");
 
 /** compose: `${KEY}` under a generated name, and `${KEY+1}` to tell set-but-empty from unset. */
-function composeStatuses(valuePath: string, keys: string[], baseline: Map<string, string | null>, notes: string[]): Map<string, ParityStatus> {
+function composeStatuses(host: string, valuePath: string, keys: string[], baseline: Map<string, string | null>, notes: string[]): Map<string, ParityStatus> {
   const out = new Map<string, ParityStatus>();
   const shadow = new Set(Object.keys(minimalEnv()));
   const checkable: string[] = [];
@@ -219,7 +227,7 @@ function composeStatuses(valuePath: string, keys: string[], baseline: Map<string
       lines.push(`      "G${i}": "\${${k}}"`, `      "S${i}": "\${${k}+1}"`);
     });
     writeFileSync(file, `${lines.join("\n")}\n`, { mode: 0o600, flag: "wx" });
-    const r = runTool("docker", ["compose", "-p", "giraffe-parity", "-f", file, "--project-directory", tmp, "--env-file", valuePath, "config", "--format", "json"], tmp, TIMEOUT.compose);
+    const r = runDocker(host, ["compose", "-p", "giraffe-parity", "-f", file, "--project-directory", tmp, "--env-file", valuePath, "config", "--format", "json"], tmp, TIMEOUT.compose);
     const doc = r.ok ? parseJson(r.stdout) : undefined;
     const services = isRecord(doc) ? doc.services : undefined;
     const svc = isRecord(services) ? services.p : undefined;
@@ -245,8 +253,8 @@ function composeStatuses(valuePath: string, keys: string[], baseline: Map<string
 }
 
 /** docker run: `env` as the entrypoint of the user's local image, reading the file with --env-file. */
-function dockerRunStatuses(valuePath: string, image: string, keys: string[], baseline: Map<string, string | null>, notes: string[], cwd: string): Map<string, ParityStatus> | null {
-  const inspect = runTool("docker", ["image", "inspect", "--format", "{{.Id}}", "--", image], cwd, TIMEOUT.probe);
+function dockerRunStatuses(host: string, valuePath: string, image: string, keys: string[], baseline: Map<string, string | null>, notes: string[], cwd: string): Map<string, ParityStatus> | null {
+  const inspect = runDocker(host, ["image", "inspect", "--format", "{{.Id}}", "--", image], cwd, TIMEOUT.probe);
   if (!inspect.ok) {
     notes.push(PARITY_NOTES.imageNotLocal);
     return null;
@@ -259,7 +267,7 @@ function dockerRunStatuses(valuePath: string, image: string, keys: string[], bas
     "--entrypoint", "env", "--env-file", valuePath, "--", image,
   ];
   notes.push(PARITY_NOTES.runDisclosure);
-  const r = runTool("docker", args, cwd, TIMEOUT.run);
+  const r = runDocker(host, args, cwd, TIMEOUT.run);
   const out = new Map<string, ParityStatus>();
   if (!r.ok) {
     notes.push(PARITY_NOTES.runFailed);
@@ -279,18 +287,21 @@ function dockerRunStatuses(valuePath: string, image: string, keys: string[], bas
 }
 
 /**
- * True only when the docker CLI, under the minimal environment, would talk to a local socket. `docker context inspect`
- * with no name inspects the CURRENT context, which reflects DOCKER_HOST and DOCKER_CONTEXT. Fails closed.
- * Exported so the real-docker tests gate on exactly this check.
+ * The endpoint the docker CLI would use under the minimal environment, or null unless it is a local socket. `docker
+ * context inspect` with no name inspects the CURRENT context, which reflects DOCKER_HOST and DOCKER_CONTEXT. Fails closed.
+ * The caller pins every later call to it (runDocker); it is never printed.
  */
-export function endpointIsLocal(cwd: string): boolean {
+function localEndpoint(cwd: string): string | null {
   const r = runTool("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], cwd, TIMEOUT.probe);
-  if (!r.ok) return false;
+  if (!r.ok) return null;
   const host = r.stdout.trim();
-  if (!LOCAL_ENDPOINT.test(host)) return false;
+  if (!LOCAL_ENDPOINT.test(host)) return null;
   const env = process.env.DOCKER_HOST; // belt and braces: the CLI would use this one
-  return env === undefined || env === "" || LOCAL_ENDPOINT.test(env);
+  return env === undefined || env === "" || LOCAL_ENDPOINT.test(env) ? host : null;
 }
+
+/** Whether the docker endpoint is a local socket. Exported so the real-docker tests gate on exactly this check. */
+export const endpointIsLocal = (cwd: string): boolean => localEndpoint(cwd) !== null;
 
 /** Keys of value files varlock applies AFTER this one (they override it), read the same secure way. Null: unknown. */
 function overriddenKeys(project: Project, valueFile: string): Set<string> | null {
@@ -369,13 +380,14 @@ export function runParityReport(project: Project, valueFile: string, options: Pa
   let compose = new Map<string, ParityStatus>();
   let run: Map<string, ParityStatus> | null = null;
   const docker = runTool("docker", ["--version"], project.root, TIMEOUT.probe);
-  if (!docker.ok && docker.absent) notes.push(PARITY_NOTES.noDocker);
-  else if (!endpointIsLocal(project.root)) notes.push(PARITY_NOTES.endpointNotLocal);
+  const host = !docker.ok && docker.absent ? undefined : localEndpoint(project.root);
+  if (host === undefined) notes.push(PARITY_NOTES.noDocker);
+  else if (host === null) notes.push(PARITY_NOTES.endpointNotLocal);
   else {
-    if (runTool("docker", ["compose", "version"], project.root, TIMEOUT.probe).ok) compose = composeStatuses(valuePath, keys, baseline, notes);
+    if (runDocker(host, ["compose", "version"], project.root, TIMEOUT.probe).ok) compose = composeStatuses(host, valuePath, keys, baseline, notes);
     else notes.push(PARITY_NOTES.noCompose);
     if (image === undefined) notes.push(PARITY_NOTES.noImage);
-    else run = dockerRunStatuses(valuePath, image, keys, baseline, notes, project.root);
+    else run = dockerRunStatuses(host, valuePath, image, keys, baseline, notes, project.root);
   }
   let varlock = new Map<string, ParityStatus>();
   if (options.varlock === true) varlock = varlockStatuses(project, valueFile, keys, baseline, notes);

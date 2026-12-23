@@ -10,7 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { runCheckCommand } from "../../src/cli/check.js";
 import { PARITY_NOTES } from "../../src/core/docker-parity.js";
 import { VARLOCK_DISCLOSURE } from "../../src/cli/check.js";
-import { Shim } from "../core/docker-shim.js";
+import { callsAfterProbe, Shim } from "../core/docker-shim.js";
 
 const SENTINEL = "s3ntinel_cli_Kp4Wd7_DO_NOT_LEAK";
 let dir: string;
@@ -137,5 +137,8 @@ describe("giraffe check --docker (built CLI, child process)", () => {
     expect(r.stdout).toContain(`docker parity note: ${PARITY_NOTES.composeFailed}`);
     expect(r.stdout + r.stderr).not.toContain(SENTINEL);
     expect(shim.log().some((e) => e.argv[0] === "run")).toBe(true); // the consumers really ran
+    const pinned = callsAfterProbe(shim.log());
+    expect(pinned.length).toBeGreaterThanOrEqual(4);
+    for (const e of pinned) expect(e.host, e.argv.join(" ")).toBe(shim.probedHost());
   }, 60_000);
 });

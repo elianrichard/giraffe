@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PARITY_NOTES, ParityRefusedError, endpointIsLocal, runParity, runParityReport, type ParityResult } from "../../src/core/docker-parity.js";
 import { findProject, type Project } from "../../src/core/project.js";
 import { encodeValue } from "../../src/core/quoting.js";
-import { Shim } from "./docker-shim.js";
+import { callsAfterProbe, callsAfterProbeOfEachRun, Shim } from "./docker-shim.js";
 
 const SENTINEL = "s3ntinel_Zq9vX2_DO_NOT_LEAK";
 
@@ -34,10 +34,14 @@ afterEach(() => {
     else process.env[k] = v;
   }
   delete process.env.GIRAFFE_PARITY_CANARY;
+  // B3: in EVERY shim test that probed an endpoint, every docker call after the probe carries the probed host
+  const log = shim?.log() ?? [];
+  const probed = shim?.probedHost();
   shim?.cleanup();
   shim = undefined;
   fs.rmSync(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
+  if (log.some((e) => e.argv[0] === "context")) for (const e of callsAfterProbeOfEachRun(log)) expect(e.host, `not pinned: ${e.argv.join(" ")}`).toBe(probed);
 });
 
 function project(files: Record<string, string>): Project {
@@ -456,6 +460,52 @@ describe("runParity with a fake docker on PATH", () => {
         delete process.env.DOCKER_HOST;
         delete process.env.DOCKER_CERT_PATH;
       }
+    });
+  });
+
+  describe("final review B3: every docker call after the probe is pinned to the probed endpoint", () => {
+    const HOST = "unix:///tmp/giraffe-probed-endpoint.sock"; // not the shim's default, so a constant cannot pass
+    const kinds = (es: ReturnType<typeof callsAfterProbe>) =>
+      es.map((e) => (e.argv[0] === "compose" ? (e.argv.includes("config") ? "compose config" : "compose version") : e.argv[0] === "image" ? "image inspect" : e.argv[0]));
+
+    it.each([HOST, "npipe:////./pipe/docker_engine"])("%s: compose version, compose config, image inspect and run all get -H first", (host) => {
+      const s = useShim();
+      s.configure({ contextInspect: { stdout: `${host}\n` }, composeConfig: { values: { A: "1" } }, run: { env: { A: "1" } } });
+      const { results } = runParityReport(project({ ".env": "A=1\n" }), ".env", { image: "img" });
+      expect(results[0]).toMatchObject({ compose: "same", dockerRun: "same" });
+      const after = callsAfterProbe(s.log());
+      expect(kinds(after).sort()).toEqual(["compose config", "compose version", "image inspect", "run"]);
+      for (const e of after) expect(e.host, e.argv.join(" ")).toBe(host);
+    });
+
+    it.each([
+      ["compose config fails", { composeConfig: { exit: 1 }, run: { exit: 1 } }, 4],
+      ["compose is absent", { composeVersion: { exit: 1 }, run: { env: { A: "1" } } }, 3],
+      ["the image is not local", { composeConfig: { values: { A: "1" } }, inspect: { exit: 1 } }, 3],
+    ] as Array<[string, Parameters<Shim["configure"]>[0], number]>)("also when %s", (_n, cfg, count) => {
+      const s = useShim();
+      s.configure({ ...cfg, contextInspect: { stdout: `${HOST}\n` } });
+      runParityReport(project({ ".env": "A=1\n" }), ".env", { image: "img" });
+      const after = callsAfterProbe(s.log());
+      expect(after).toHaveLength(count);
+      for (const e of after) expect(e.host, e.argv.join(" ")).toBe(HOST);
+    });
+
+    it.each([
+      "npipe:////10.0.0.5/pipe/docker_engine", // UNC: another machine's pipe
+      "npipe:////server/pipe/docker_engine",
+      "npipe:////./pipe/../UNC/10.0.0.5/pipe/docker_engine",
+      "npipe:////./pipe/..\\UNC\\server\\pipe\\docker_engine",
+      "npipe:////./pipe/",
+      "npipe://docker_engine",
+      "unix://",
+    ])("%s is not a local endpoint: nothing runs after the probe", (host) => {
+      const s = useShim();
+      s.configure({ contextInspect: { stdout: `${host}\n` }, composeConfig: { values: { A: "1" } }, run: { env: { A: "1" } } });
+      const { results, notes } = runParityReport(project({ ".env": "A=1\n" }), ".env", { image: "img" });
+      expect(results[0]).toMatchObject({ compose: "unavailable", dockerRun: "unavailable" });
+      expect(notes).toContain(PARITY_NOTES.endpointNotLocal);
+      expect(callsAfterProbe(s.log())).toEqual([]);
     });
   });
 

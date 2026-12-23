@@ -12,7 +12,7 @@ import { runExampleCommand } from "../../src/cli/example.js";
 import { type Io, registerCommand, run } from "../../src/cli/index.js";
 import { runInitCommand } from "../../src/cli/init.js";
 import { runSetCommand } from "../../src/cli/set.js";
-import { Shim } from "../core/docker-shim.js";
+import { callsAfterProbe, Shim } from "../core/docker-shim.js";
 import { RUNTIME_DEPENDENCIES } from "../support/runtime-deps.js";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
@@ -412,6 +412,7 @@ describe("no error text produced by the CLI contains a seeded secret value", () 
       expect(code).not.toBe(0);
       expect(shim.log().some((e) => e.name === "varlock")).toBe(varlock);
       expect(shim.log().some((e) => e.argv[0] === "run")).toBe(true); // the consumers really ran
+      for (const e of callsAfterProbe(shim.log())) expect(e.host, e.argv.join(" ")).toBe(shim.probedHost()); // on the probed endpoint
       expect(text()).not.toContain(SENTINEL);
     });
 
