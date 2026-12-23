@@ -2,7 +2,7 @@
 // GIT_TIMEOUT_MS per file, so nothing a server route reaches may import this module (test/ui/api-fix2.test.ts scans
 // the import closure of src/ui). Servers use gitignoreWarningsAsync in project.ts.
 import { execFileSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import * as path from "node:path";
 import { GIT_TIMEOUT_MS, gitEnv, type Project } from "./project.js";
 
@@ -88,7 +88,43 @@ export function gitLayout(cwd: string): { top: string; linkedWorktree: boolean }
   }
 }
 
-/** Whether git ignores `rel` (relative to `cwd`): true, false, or null when that cannot be checked. Never throws. */
+/**
+ * Whether `cwd` or a folder above it has a `.git` entry of any kind (a folder, or the file of a linked worktree or
+ * submodule). Tells "not in git" from "git could not answer" when gitLayout is null. An entry that cannot be checked
+ * counts as present. Never throws.
+ */
+export function hasGitEntry(cwd: string): boolean {
+  for (let dir = path.resolve(cwd); ; ) {
+    try {
+      lstatSync(path.join(dir, ".git"));
+      return true;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return true;
+    }
+    const up = path.dirname(dir);
+    if (up === dir) return false;
+    dir = up;
+  }
+}
+
+/**
+ * Whether git TRACKS `rel` (relative to `cwd`; it is in the index, whatever .gitignore says): true, false, or null when
+ * that cannot be checked. Never throws.
+ */
+export function gitTracks(cwd: string, rel: string): boolean | null {
+  try {
+    gitSync(cwd, ["ls-files", "--error-unmatch", "--", rel]);
+    return true;
+  } catch (e) {
+    return (e as { status?: number }).status === 1 ? false : null;
+  }
+}
+
+/**
+ * Whether the ignore rules match `rel` (relative to `cwd`): true, false, or null when that cannot be checked. True says
+ * nothing about a file git already tracks (see gitTracks). Never throws.
+ */
 export function gitIgnores(cwd: string, rel: string): boolean | null {
   try {
     execFileSync("git", ["-c", "core.fsmonitor=false", "check-ignore", "-q", "--no-index", "--", rel], {

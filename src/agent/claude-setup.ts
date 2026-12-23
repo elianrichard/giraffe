@@ -29,7 +29,7 @@ import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { gitIgnores, gitLayout } from "../core/gitignore-sync.js";
+import { gitIgnores, gitLayout, gitTracks, hasGitEntry } from "../core/gitignore-sync.js";
 import { WriteGuardError, guardedWrite } from "../core/guarded-write.js";
 import { refusedValueFileNames, type Project } from "../core/project.js";
 import { readRegularNoFollow } from "../core/secure-read.js";
@@ -73,6 +73,8 @@ export interface SetupStatus {
   notes: string[];
   /** The project is inside a linked git worktree: the sandbox states and strict mode are unverified. */
   worktree: boolean;
+  /** There is a `.git` entry but git could not say what the layout is: the sandbox states and strict mode are unverified. */
+  layoutUnknown: boolean;
 }
 
 /** Injectable for tests. Defaults: the real user settings path, platform and temp directory. */
@@ -102,7 +104,11 @@ export interface ClaudeSetupPlan {
 
 /** What giraffe says about a linked git worktree (docs/settings.md: "In a worktree, it uses the file at the main checkout's root"). */
 export const WORKTREE_NOTE =
-  "This project is in a linked git worktree. Claude Code uses the main checkout's .claude/settings.local.json; its docs say it also reads a copy left in the starting folder and that a value in the main checkout's file wins, which giraffe has not confirmed in a real session. giraffe writes only this project's copy and reports the sandbox as unverified.";
+  "This project is in a linked git worktree. Claude Code uses the main checkout's .claude/settings.local.json; its docs say it also reads a copy left in the starting folder and that a value in the main checkout's file wins, which giraffe has not confirmed in a real session. giraffe writes only this project's copy and reports the sandbox as unverified. Sessions started from the Claude desktop app read the main checkout's .claude/settings.json and .mcp.json; run giraffe init there too.";
+
+/** What giraffe says when there is a `.git` entry but git is missing, timed out, refused or printed something unexpected. */
+export const LAYOUT_UNKNOWN_NOTE =
+  "giraffe could not read this project's git layout (git is missing, timed out, refused, or gave an unexpected answer). It cannot tell whether this is a linked worktree, which .claude/settings.local.json Claude Code reads, or whether git ignores or tracks that file, so it reports the sandbox as unverified. Check that git works here, make sure .claude/settings.local.json is not committed, and run giraffe init --verify again.";
 
 /** A refusal with fixed text only (never file content, never a value). */
 export class ClaudeSetupError extends Error {
@@ -280,14 +286,15 @@ const isInside = (outer: string, inner: string) => inner === outer || inner.star
  * git repository"): the repository root, except outside git, on Windows, when the repository root is the home folder,
  * or when the repository root or its .git or .claude entry is not owned by this user; then next to .claude/settings.json.
  */
-function localSettingsDir(root: string, env: Env): { dir: string; worktree: boolean } {
-  const here = { dir: root, worktree: false };
+function localSettingsDir(root: string, env: Env): { dir: string; worktree: boolean; unknown: boolean } {
+  const here = { dir: root, worktree: false, unknown: false };
   if (env.platform === "win32") return here;
   const layout = env.gitRoot !== undefined ? (env.gitRoot === null ? null : { top: env.gitRoot, linkedWorktree: false }) : gitLayout(root);
-  if (layout === null) return here;
+  // null: not in git, or git could not answer. Only the first is a known layout (the gitRoot: null seam always means it).
+  if (layout === null) return { ...here, unknown: env.gitRoot === undefined && hasGitEntry(root) };
   // a linked worktree: Claude Code uses the MAIN checkout's file (plus the starting-directory copy). giraffe never
   // writes the worktree root's file (Claude Code does not use it) and writes only this project's copy.
-  if (layout.linkedWorktree) return { dir: root, worktree: true };
+  if (layout.linkedWorktree) return { dir: root, worktree: true, unknown: false };
   let real: string;
   try {
     real = realpathSync.native(layout.top);
@@ -308,8 +315,22 @@ function localSettingsDir(root: string, env: Env): { dir: string; worktree: bool
       // absent: fine
     }
   }
-  return { dir: real, worktree: false };
+  return { dir: real, worktree: false, unknown: false };
 }
+
+/**
+ * What can be said about git and the user's local file in `dir`. `ignored` alone is not enough for "not committed": the
+ * ignore rules also match a file that is already in the index.
+ */
+function localFileGit(dir: string): { tracked: boolean; ignored: boolean | null; uncommitted: boolean } {
+  const tracked = gitTracks(dir, LOCAL_REL);
+  const ignored = gitIgnores(dir, LOCAL_REL);
+  // `ignored: false` is fine here: apply() adds the .gitignore line together with the file
+  return { tracked: tracked === true, ignored, uncommitted: hasGitEntry(dir) ? tracked === false && ignored !== null : true };
+}
+
+const untrackAdvice = (nested: boolean) =>
+  `run \`git rm --cached ${LOCAL_REL}\` in ${nested ? "the repository root" : "this project's root"} and commit that (the file itself stays on disk)`;
 
 /** `Edit(//abs)` is an absolute path in a permission rule; a sandbox entry uses the plain absolute path. */
 const absEditRule = (abs: string) => `Edit(/${abs})`;
@@ -481,8 +502,9 @@ export function planClaudeSetup(project: Project, opts: { enableSandbox?: boolea
   const mcpChanged = !hasGiraffe;
 
   // the user's own local file (sandbox consent only)
-  const { dir: localDir, worktree } = localSettingsDir(root, env);
+  const { dir: localDir, worktree, unknown } = localSettingsDir(root, env);
   const nested = localDir !== root;
+  const inGit = localFileGit(localDir);
   const localRel = nested ? "the repository root's .claude/settings.local.json" : worktree ? "this project's .claude/settings.local.json" : LOCAL_REL;
   const localPath = join(localDir, ".claude", "settings.local.json");
   let local: Loaded | undefined; // read strictly only with consent; a soft read decides what to propose otherwise
@@ -525,7 +547,7 @@ export function planClaudeSetup(project: Project, opts: { enableSandbox?: boolea
     pushList(lo, ["sandbox", "filesystem", "denyWrite"], localWrite);
     localChanged = localWanted;
     // keep the local file out of commits (Claude Code adds it to git excludes only when it creates the file itself)
-    if (gitIgnores(localDir, ".claude/settings.local.json") === false) {
+    if (inGit.ignored === false) {
       const gpath = join(localDir, ".gitignore");
       let g: Loaded;
       try {
@@ -562,15 +584,17 @@ export function planClaudeSetup(project: Project, opts: { enableSandbox?: boolea
   }
   if (localChanged) {
     if (lines.length) lines.push("");
-    lines.push(`Turning the sandbox on (you agreed to this separately): changes to ${localRel} (your own file, not committed):`);
+    lines.push(`Turning the sandbox on (you agreed to this separately): changes to ${localRel} (your own file${inGit.uncommitted ? ", not committed" : ""}):`);
     if (keys.length) section("sandbox", keys);
     section("permissions.deny", localDeny);
     section("sandbox.filesystem.denyRead", localRead);
     section("sandbox.filesystem.denyWrite", localWrite);
+    if (inGit.tracked) lines.push(`  git already tracks this file, so these per-user settings would be committed: ${untrackAdvice(nested)}.`);
+    else if (!inGit.uncommitted) lines.push("  giraffe could not check whether git ignores or tracks this file: make sure it is not committed.");
   }
   if (ignore) {
     if (lines.length) lines.push("");
-    lines.push(`Proposed change to ${nested ? "the repository root's .gitignore" : ".gitignore"} (so the local file is never committed):`, `    + ${GITIGNORE_LINE}`);
+    lines.push(`Proposed change to ${nested ? "the repository root's .gitignore" : ".gitignore"} (${inGit.uncommitted ? "so the local file is never committed" : "it has no effect on a file git already tracks"}):`, `    + ${GITIGNORE_LINE}`);
   }
   if (w.uncoverable.length) {
     if (lines.length) lines.push("");
@@ -584,18 +608,26 @@ export function planClaudeSetup(project: Project, opts: { enableSandbox?: boolea
     }
   }
   if (worktree && opts.enableSandbox) notes.push(WORKTREE_NOTE);
+  if (unknown && opts.enableSandbox) notes.push(LAYOUT_UNKNOWN_NOTE);
   if (hasGiraffe && !sameEntry(servers![MCP_SERVER_NAME])) notes.push(`${MCP_REL} already has a "giraffe" server with a different command; giraffe leaves it as it is.`);
   if (notes.length) lines.push(...(lines.length ? [""] : []), ...notes);
 
   const sandboxProposal =
     !opts.enableSandbox && localWanted
       ? [
-          `Separately, giraffe can turn the Claude Code sandbox on for this project (asked on its own; --yes alone never does this). It writes to ${localRel}, your own file (git-ignored: giraffe adds it to .gitignore if needed), never to the shared ${SETTINGS_REL}:`,
+          `Separately, giraffe can turn the Claude Code sandbox on for this project (asked on its own; --yes alone never does this). It writes to ${localRel}, your own file (${
+            inGit.tracked
+              ? `git already tracks it, so it would be committed: first ${untrackAdvice(nested)}`
+              : inGit.uncommitted
+                ? "git-ignored: giraffe adds it to .gitignore if needed"
+                : "giraffe could not check whether git ignores or tracks it: make sure it is not committed"
+          }), never to the shared ${SETTINGS_REL}:`,
           ...keys.map((e) => `    + ${e.display}`),
           ...localRead.map((e) => `    + sandbox.filesystem.denyRead: ${e.display}`),
           ...(nested ? [`    + a rule protecting ${localRel} itself`] : []),
           "  With the sandbox on, commands Claude runs (tests, dev servers) cannot read or write the value files either, and strict mode stops Claude from retrying a blocked command outside the sandbox. Restart Claude Code afterwards.",
           ...(worktree ? [`  ${WORKTREE_NOTE}`] : []),
+          ...(unknown ? [`  ${LAYOUT_UNKNOWN_NOTE}`] : []),
         ].join("\n")
       : null;
 
@@ -739,10 +771,14 @@ export function verifyClaudeSetup(project: Project, envIn?: SetupEnv): SetupStat
   if (local.state === "bad" && claudeDirOk) problems.push(`${LOCAL_REL} cannot be read or is not valid settings JSON.`);
 
   // a project below the git repository root: Claude Code keeps the local file at the repository root (it wins there)
-  const { dir: localDir, worktree } = localSettingsDir(root, env);
+  const { dir: localDir, worktree, unknown } = localSettingsDir(root, env);
   const nested = localDir !== root;
   const notes: string[] = [];
   if (worktree) notes.push(WORKTREE_NOTE);
+  if (unknown) notes.push(LAYOUT_UNKNOWN_NOTE);
+  if (localFileGit(localDir).tracked) {
+    problems.push(`git already tracks ${nested ? "the repository root's " : ""}${LOCAL_REL}, your own per-user settings file, so it is committed whatever .gitignore says: ${untrackAdvice(nested)}.`);
+  }
   const repoLocalAbs = join(localDir, ".claude", "settings.local.json");
   let repoLocal: Read = { state: "absent" };
   if (nested) {
@@ -822,6 +858,7 @@ export function verifyClaudeSetup(project: Project, envIn?: SetupEnv): SetupStat
   const state = (list: "denyRead" | "denyWrite", required: string[], anyOf: string[][] = []): SandboxState => {
     if (env.platform !== "darwin" && env.platform !== "linux") return "unverified";
     if (worktree) return "unverified"; // the main checkout's local file can override this project's copy
+    if (unknown) return "unverified"; // it may be a linked worktree
     if (proj.state === "bad" || local.state === "bad" || repoLocal.state === "bad" || !enabled.known || !fsDisabled.known) return "unverified";
     if (enabled.value !== true || fsDisabled.value === true) return "not-configured";
     const have = sandboxEntries(list);
@@ -844,13 +881,14 @@ export function verifyClaudeSetup(project: Project, envIn?: SetupEnv): SetupStat
     writeDenyMissing,
     sandboxReadDeny,
     sandboxWriteDeny,
-    strictMode: !worktree && strict.known && strict.value === false,
+    strictMode: !worktree && !unknown && strict.known && strict.value === false,
     mcpRegistered,
     mcpDifferentCommand: entry !== undefined && !mcpRegistered,
     uncoverable,
     problems,
     notes,
     worktree,
+    layoutUnknown: unknown,
   };
 }
 
@@ -862,7 +900,7 @@ export function setupIncomplete(s: SetupStatus): boolean {
 const SANDBOX_TEXT: Record<SandboxState, string> = {
   configured: "set in your settings files (sandbox.enabled is true and the entries are there). giraffe cannot tell whether the sandbox is running: check /sandbox or /status in Claude Code.",
   "not-configured": "not set (the sandbox or its filesystem isolation is off in your settings, or giraffe's entries are missing).",
-  unverified: "unverified (a settings file could not be read, or this platform has no Bash sandbox).",
+  unverified: "unverified (a settings file could not be read, git could not say whether this project is in a linked worktree, or this platform has no Bash sandbox).",
 };
 
 /** How a fixed (non value file) path is named in output. */
@@ -890,7 +928,7 @@ export function formatSetupStatus(s: SetupStatus): string {
   const wt = "unverified: this project is in a linked git worktree, and the main checkout's .claude/settings.local.json can override this project's sandbox settings.";
   out.push(`- Sandbox read deny: ${s.worktree ? wt : SANDBOX_TEXT[s.sandboxReadDeny]}`);
   out.push(`- Sandbox write deny: ${s.worktree ? wt : SANDBOX_TEXT[s.sandboxWriteDeny]}`);
-  out.push(`- Strict sandbox mode (no retries outside the sandbox): ${s.worktree ? "unverified (linked git worktree)." : s.strictMode ? "on in your settings." : "off."}`);
+  out.push(`- Strict sandbox mode (no retries outside the sandbox): ${s.worktree ? "unverified (linked git worktree)." : s.layoutUnknown ? "unverified (git could not say whether this project is in a linked worktree)." : s.strictMode ? "on in your settings." : "off."}`);
   out.push(
     `- giraffe MCP server in ${MCP_REL}: ${
       s.mcpRegistered
