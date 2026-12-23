@@ -1,6 +1,6 @@
 {
   "name": "giraffe",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Env file management for humans and AI agents. An unofficial companion to varlock.",
   "type": "module",
   "license": "Apache-2.0",
