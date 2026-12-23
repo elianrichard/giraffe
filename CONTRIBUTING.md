@@ -1,7 +1,7 @@
 # Contributing to giraffe
 
 Thanks for helping. giraffe handles secrets, so the bar for tests and for honest docs is high. Small, focused pull
-requests are easiest to review.
+requests are easiest to review. Known gaps and deferred work are listed in [docs/follow-ups.md](docs/follow-ups.md).
 
 ## Setup
 
@@ -76,7 +76,6 @@ container (Node 24.24.0, git 2.56.1 added with `apk`, no bash or python3), `npm 
 non-root `node` user. Result: 1422 passed, 38 skipped, 0 failed; lint and typecheck clean. The 38 skips are the 32
 real-terminal tests (no python3 or bash in that image) and the 6 real docker tests (no docker inside the container).
 So the real-terminal tests have not yet run on Linux; the first Ubuntu CI run will be their first.
-
 
 ## Reporting security problems
 
