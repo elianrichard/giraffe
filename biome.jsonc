@@ -4,7 +4,7 @@
   // bury real changes in review.
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
   "files": {
-    "includes": ["src/**", "test/**", "*.ts", "!.claude", "!.superpowers", "!dist", "!test/fixtures"]
+    "includes": ["src/**", "test/**", "bench/**", "*.ts", "!.claude", "!.superpowers", "!dist", "!test/fixtures"]
   },
   "formatter": { "enabled": false },
   "assist": { "enabled": false },

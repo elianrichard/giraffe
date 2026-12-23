@@ -211,15 +211,17 @@ Where giraffe differs from varlock and the difference is deliberate: giraffe sho
 
 ## Performance targets
 
-These are estimates, not sourced numbers; calibrate them on the first baseline run and then keep them as the budget.
+The measured columns are the first baseline (2026-12-23, `bench/README.md`: Apple M5, macOS arm64, Node 22.23.2; `hyperfine` was not installed, so the CLI rows come from the harness's fallback loop with fewer runs). The ceiling columns are the original estimates. Every measured time is under its ceiling, and the ceilings stay as the budget because one fast laptop says nothing about slower machines.
 
-| Metric | p50 | p95 |
-|---|---|---|
-| `giraffe --version` | 80 ms | 150 ms |
-| `giraffe check`, 500 / 5,000 / 50,000 files | 0.5 s / 2 s / 12 s | 1 s / 3 s / 20 s |
-| MCP cold start to first tool response | 500 ms | 1 s |
-| `list_env` (up to 500 variables) | 20 ms | 50 ms |
-| UI form save | 100 ms | 200 ms |
+| Metric | Measured p50 | Measured p95 | Ceiling p50 | Ceiling p95 |
+|---|---|---|---|---|
+| `giraffe --version` | 20 ms | 21 ms | 80 ms | 150 ms |
+| `giraffe check`, 500 / 5,000 / 50,000 files | 0.09 s / 0.16 s / 0.97 s | 0.10 s / 0.16 s / 1.04 s | 0.5 s / 2 s / 12 s | 1 s / 3 s / 20 s |
+| MCP cold start to first tool response | 131 ms | 133 ms | 500 ms | 1 s |
+| `list_env` (500 variables) | 17 ms | 20 ms | 20 ms | 50 ms |
+| UI form save | 33 ms | 48 ms | 100 ms | 200 ms |
+
+Measured memory: 111 MB peak on the 50,000-file check. The MCP server settles at about 70 MB ten seconds after its first `list_env`, but holds 155 to 210 MB right after 100 to 500 back-to-back `list_env` calls, and in one of the runs it was still at 156 MB ten seconds later. The 80 MB idle budget below is therefore met after light use only.
 
 Budgets: runtime dependencies stay at three (`@env-spec/parser`, `@modelcontextprotocol/sdk`, `zod`), which is stricter than a general guideline; unpacked size 5 MB or less; idle memory 80 MB or less; peak memory on a 50,000-file check 300 MB or less; the MCP entry point must not import the UI or scanner modules, and heavy modules load lazily. Hard CI gates cover only deterministic metrics (dependency count, packed size, import count). Timing is compared against a rolling median of recent main-branch runs on the same runner and only warns on pull requests, to avoid flaky failures. Measure with `hyperfine` for the CLI, a script that times an MCP `initialize` and `tools/call` over stdio, and `vitest bench` for in-process paths.
 

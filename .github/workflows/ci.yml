@@ -52,6 +52,42 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
 
+  # Not a gate: timing on shared runners is noisy. Never make this a required check. See bench/README.md.
+  bench:
+    name: Benchmarks (warn only)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Install hyperfine (signed package from the runner's Ubuntu archive)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends hyperfine
+      # The newest history saved by a push to main; pull requests can read main's caches but never write them.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bench-history
+          key: bench-history-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bench-history-${{ runner.os }}-${{ runner.arch }}-
+      - run: npm run bench -- --json "$RUNNER_TEMP/bench.json"
+      - name: Compare with the median of recent main runs
+        if: github.event_name == 'pull_request'
+        run: node bench/compare.ts --history "$RUNNER_TEMP/bench-history/history.json" "$RUNNER_TEMP/bench.json"
+      - name: Add this run to the history
+        if: github.event_name == 'push'
+        run: node bench/compare.ts --history "$RUNNER_TEMP/bench-history/history.json" --record "$RUNNER_TEMP/bench.json"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push'
+        with:
+          path: ${{ runner.temp }}/bench-history
+          key: bench-history-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+
   audit:
     name: npm audit
     runs-on: ubuntu-latest

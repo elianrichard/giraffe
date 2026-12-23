@@ -18,6 +18,7 @@
     "url": "git+https://github.com/OWNER/giraffe.git"
   },
   "scripts": {
+    "bench": "npm run build && node bench/run.ts",
     "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').cpSync('src/ui/public', 'dist/ui/public', { recursive: true, filter: (f) => !f.endsWith('.d.ts') })\"",
     "lint": "biome lint",
     "test": "vitest run",

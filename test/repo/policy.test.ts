@@ -13,6 +13,7 @@ import { type Io, registerCommand, run } from "../../src/cli/index.js";
 import { runInitCommand } from "../../src/cli/init.js";
 import { runSetCommand } from "../../src/cli/set.js";
 import { Shim } from "../core/docker-shim.js";
+import { RUNTIME_DEPENDENCIES } from "../support/runtime-deps.js";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8");
@@ -67,7 +68,8 @@ function jobOfLine(text: string): (string | null)[] {
 
 describe("dependencies and package metadata", () => {
   it("runtime dependencies are exactly @env-spec/parser, @modelcontextprotocol/sdk, zod", () => {
-    expect(Object.keys(pkg.dependencies ?? {}).sort()).toEqual(["@env-spec/parser", "@modelcontextprotocol/sdk", "zod"]);
+    expect(Object.keys(pkg.dependencies ?? {}).sort()).toEqual([...RUNTIME_DEPENDENCIES].sort());
+    expect(RUNTIME_DEPENDENCIES).toEqual(["@env-spec/parser", "@modelcontextprotocol/sdk", "zod"]);
     expect(pkg.optionalDependencies ?? {}).toEqual({});
     expect(pkg.peerDependencies ?? {}).toEqual({});
     expect(pkg.bundleDependencies ?? pkg.bundledDependencies ?? []).toEqual([]);
@@ -204,6 +206,15 @@ describe("workflows", () => {
       expect(ci, s).toContain(s);
     }
     expect(ci).toMatch(/node(-version)?:\s*\[\s*22\s*,\s*24\s*\]/);
+  });
+
+  it("the bench job never blocks, never writes the history from a pull request, and downloads no binary", () => {
+    const text = read(`${WORKFLOW_DIR}/ci.yml`);
+    const jobs = jobOfLine(text);
+    const bench = text.split(/\r?\n/).filter((_, i) => jobs[i] === "bench").join("\n");
+    expect(bench).toMatch(/^ {4}continue-on-error: true$/m);
+    expect(bench).toMatch(/uses: actions\/cache\/save@\S+ # \S+\n\s+if: github\.event_name == 'push'/);
+    expect(bench).not.toMatch(/\bcurl\b|\bwget\b|secrets\./);
   });
 
   it("release.yml publishes with provenance through trusted publishing (no stored token)", () => {
